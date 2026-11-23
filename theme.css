@@ -72,7 +72,7 @@ button.accent { background: var(--pri); border-color: var(--pri); color: var(--o
 select { background: var(--key); }
 
 /* Segment switches: keys in a row, the one that's on lit. */
-.seg-btn button.on, .pats button.on, .prm .seg-btn button.on, .chip.on, .sp-chips .chip.on, .lib-types .chip.on {
+.seg-btn button.on, .pats button.on, .prm .seg-btn button.on, .chip.on, .sp-insts .chip.on, .lib-types .chip.on {
   background: var(--pri); color: var(--on-pri); border-color: var(--pri);
 }
 

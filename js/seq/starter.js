@@ -130,7 +130,7 @@ function writers({ scale, mood, rng }) {
 }
 
 // Level, pan, sends and ducking per job (factory sounds are already at similar levels).
-const MIX = {
+export const MIX = {
   beat: { vol: 100 }, perc: { vol: 80, reverb: 0.12 }, bass: { vol: 98, duck: 0.3 }, pad: { vol: 74, duck: 0.25, reverb: 0.15 },
   chords: { vol: 82, reverb: 0.1 }, arp: { vol: 80, reverb: 0.15, delay: 0.12 }, lead: { vol: 88, reverb: 0.18, delay: 0.15 },
   held: { vol: 78, reverb: 0.1 }, spot: { vol: 84, reverb: 0.25 },
@@ -141,11 +141,14 @@ const SAY = { beat: 'the beat', perc: 'percussion round it', bass: 'the bass lin
   held: tr => holdsChord(tr) ? 'a chord held each bar (it plays itself)' : 'one key held each bar (it plays itself)', spot: 'once every four bars' };
 
 // sounds: [{ name, type, patch }]. Returns { song, notes: [one line per track], lost }.
-export function starterSong({ title, sounds = [], seed = Date.now() }) {
+// A sound may name its `role` (drums, bass, lead, chords, pad, arp) to be given that job whatever its
+// type; `mood` ({ name, bpm: [lo, hi], swing: [lo, hi], style, density, scales }) sets the feel
+// instead of it being guessed from the sounds (the New song dialog's genres).
+export function starterSong({ title, sounds = [], seed = Date.now(), mood: asked = null }) {
   const rng = seeded(seed), r = (lo, hi) => lo + Math.floor(rng() * (hi - lo + 1)), pick = list => list[Math.floor(rng() * list.length)];
   const all = sounds.map(s => ({ ...s, traits: soundTraits(s.patch, s.type) }));
   // The job each sound gets.
-  const jobOf = s => s.traits.kit ? 'beat' : s.traits.self ? 'held' : s.traits.spot ? 'spot' : s.traits.role;
+  const jobOf = s => s.traits.kit ? 'beat' : s.traits.self ? 'held' : ['bass', 'lead', 'chords', 'pad', 'arp'].includes(s.role) ? s.role : s.traits.spot ? 'spot' : s.traits.role;
   for (const s of all) s.job = jobOf(s);
   let seenKit = false;
   for (const s of all) if (s.job === 'beat') { if (seenKit) s.job = 'perc'; seenKit = true; }
@@ -158,7 +161,7 @@ export function starterSong({ title, sounds = [], seed = Date.now() }) {
   const list = chosen.sort((a, b) => ORDER.indexOf(a.job) - ORDER.indexOf(b.job) || all.indexOf(a) - all.indexOf(b));
   // A mood: slow if most of the pitched sounds are slow to speak or long to ring.
   const pitched = list.filter(s => !s.traits.kit), dreamy = pitched.filter(s => s.traits.slow || s.traits.tail).length;
-  const mood = pitched.length && dreamy * 2 > pitched.length ? MOODS.find(m => m.name === 'slow') : pick(MOODS.filter(m => m.name !== 'slow'));
+  const mood = asked || (pitched.length && dreamy * 2 > pitched.length ? MOODS.find(m => m.name === 'slow') : pick(MOODS.filter(m => m.name !== 'slow')));
   const scale = { root: pick(ROOTS), type: pick(mood.scales) };
   const song = M.newSong();
   Object.assign(song, { name: String(title || 'Untitled').slice(0, 60), bpm: r(...mood.bpm), swing: r(...mood.swing), scale, tracks: [], song: [] });

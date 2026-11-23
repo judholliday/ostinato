@@ -11,6 +11,16 @@ built in a cloud session on the public repo (no hardware or user data needed).
    see CLAUDE.md). Possible next: chords per section on the timeline, more automation targets
    (sends, pan, effect settings). ☁︎
 
+## Jam tab: next (agreed Nov 2026, after the first version)
+
+- ~~→ Sequencer~~ (built Nov 2026: see CLAUDE.md, Jam notes).
+- ~~Macro knobs~~ (built Nov 2026: see CLAUDE.md, Macros). Possible next: hand-written macros for the
+  factory sounds that deserve better than the automatic ones, macro sliders on Sequencer tracks, a
+  fourth knob for level, macros as automation targets. ☁︎
+- ~~Loop, Clear, layers and moments from the controller~~ (built Nov 2026: Pads). Possible next: moments on keys, layers 5–8 and moments 5+ as pad actions, pads that light up.
+- Loop the last 1 / 2 / 4 / 8 bars (the clock running), for when you played longer than you meant.
+- Other time signatures; XL and MIDI gear as a layer's sound; audio of a jam (render or record).
+
 ## More ideas, not ordered
 
 - Chord and key detection of Capture takes ("what did I play?"), and turning them into a chord track.

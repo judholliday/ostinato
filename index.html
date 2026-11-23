@@ -14,13 +14,14 @@
 </head>
 <body>
   <!--
-    Hosts Ostinato's views and shows one at a time: Sequencer, Sound Lab, Capture and Instruments
+    Hosts Ostinato's views and shows one at a time: Sequencer, Jam, Sound Lab, Capture and Instruments
     (for now, the microKORG XL editor). All stay loaded, so the sequencer keeps playing, Capture
     keeps capturing and the XL editor keeps following the synth while you switch.
     The pages ask to switch with postMessage({ type: 'switch-view', view }) and are told which
     view is showing with { type: 'view', view }.
   -->
   <iframe id="sequencer" title="Sequencer" allow="midi" hidden></iframe>
+  <iframe id="jam" title="Jam" allow="midi" hidden></iframe>
   <iframe id="lab" title="Sound Lab" allow="midi" hidden></iframe>
   <iframe id="capture" title="Capture" allow="midi; microphone" hidden></iframe>
   <iframe id="instruments" title="Instruments: microKORG XL" allow="midi" hidden></iframe>
@@ -28,7 +29,7 @@
     // The travel version (anywhere but this Mac's own server; see js/core/mode.js) has no XL
     // editor: it needs the synth and the server. It works offline once loaded (sw.js).
     const STATIC = new URLSearchParams(location.search).has('static') || !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
-    const frames = Object.fromEntries(['sequencer', 'lab', 'capture', 'instruments'].map(id => [id, document.getElementById(id)]));
+    const frames = Object.fromEntries(['sequencer', 'jam', 'lab', 'capture', 'instruments'].map(id => [id, document.getElementById(id)]));
     if (STATIC) {
       frames.instruments.remove();
       delete frames.instruments;
@@ -39,7 +40,7 @@
     try { localStorage.removeItem('mkxl.qwerty.chords'); } catch { /* storage unavailable */ }
     // A fresh address each time, so a browser never restores an out-of-date copy of a page.
     const fresh = `${location.search ? `${location.search}&` : '?'}v=${Date.now()}`;
-    const pages = { sequencer: 'sequencer.html', lab: 'lab.html', capture: 'recorder.html', instruments: 'editor.html' };
+    const pages = { sequencer: 'sequencer.html', jam: 'jam.html', lab: 'lab.html', capture: 'recorder.html', instruments: 'editor.html' };
     for (const [id, f] of Object.entries(frames)) f.src = `${pages[id]}${fresh}`;
     // Older names for the views (bookmarks, and pages that still ask for them).
     const ALIASES = { editor: 'instruments', recorder: 'capture' };

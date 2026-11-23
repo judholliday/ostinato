@@ -5,9 +5,10 @@ import * as M from './model.js';
 import { Engine, LOOKAHEAD_MS } from './engine.js';
 import * as synth from './testsynth.js';
 import { demoSong } from './demo.js';
+import { openNewSong } from './newsongui.js';
 import { randomIdea } from './generate.js';
 import { starterSong } from './starter.js';
-import { FACTORY } from '../lab/sounds.js';
+import { FACTORY, typeOf } from '../lab/sounds.js';
 import { STYLES, styleById } from './styles.js';
 import { mutate, cross } from './breed.js';
 import { writeMidi, renderSong as songToMidi } from './midifile.js';
@@ -27,7 +28,8 @@ import { storage, placeOf, stemOf } from '../core/storage.js';
 import { STATIC } from '../core/mode.js';
 import { QWERTY, QWERTY_LABEL, attachQwerty, qwertyRange, setQwertyScale } from '../core/qwerty.js';
 import { LabSynth, FxChain } from '../lab/engine.js';
-import { rackOf, SYNC, MODULES } from '../lab/patch.js';
+import { rackOf, SYNC, MODULES, turnKnob } from '../lab/patch.js';
+import { macroForCC } from '../core/knobs.js';
 import { FACTORY_RACKS } from '../lab/racks.js';
 import { Tap, cut, encodeWav } from '../rec/audio.js';
 
@@ -1430,10 +1432,10 @@ function trackHTML(ti) {
 function pickTrackSound(ti, anchor) {
   const t = song.tracks[ti];
   openSoundPicker({
-    anchor, title: `Sound for ${t.name}`, instruments: ['synth'], outputs,
+    anchor, title: `Sound for ${t.name}`, instruments: ['synth'], outputs, type: t.inst ? typeOf(t.inst.patch) : undefined,
     current: t.inst ? `inst:${t.inst.name}` : `voice:${t.voice}`,
     isCurrent: e => t.inst && e.name === t.inst.name && JSON.stringify(e.sound.patch) === JSON.stringify(t.inst.patch),
-    extra: [{ label: 'Test voices', items: M.VOICES.map(v => ({ key: `voice:${v}`, name: v, note: 'simple test sound', sound: { kind: 'voice', voice: v } })) }],
+    extra: [{ label: 'Test voices', items: M.VOICES.map(v => ({ key: `voice:${v}`, name: v, note: 'test sound', sound: { kind: 'voice', voice: v } })) }],
     onPick(item) {
       const s = item.sound;
       edit(ti, () => { if (s.kind === 'voice') { t.voice = s.voice; t.inst = null; } else t.inst = M.cleanInst({ name: s.name, patch: s.patch }); }, { coalesce: true });
@@ -1685,6 +1687,7 @@ function setCC(ti, l, cell, y, clear) {
 }
 
 // Knob turns from MIDI in: Learn picks up the controller; while recording they go into a lane.
+let knobTimer = null;
 function onCC(cc, value, at) {
   if (cc === 64 || cc === 0 || cc === 32 || cc >= 120) return; // pedal, bank select, channel modes
   if (learning) {
@@ -1693,6 +1696,20 @@ function onCC(cc, value, at) {
     if (lane && !pat.cc.some(x => x !== lane && x.cc === cc)) { lane.cc = cc; changed(); toast(`Lane set to ${ccName(cc)}.`, 'ok'); }
     renderTrack(ti);
     return;
+  }
+  // A computer track's sound: the knob's macro (Tone, Mood, Shape; core/knobs.js), or a setting the
+  // sound learned in the Sound Lab. It changes this song's copy of the sound, heard at once; the
+  // song itself is updated a moment after the knob stops (every message would be a lot of work).
+  const kt = song.tracks[sel.t];
+  if (kt?.out === M.COMPUTER && kt.inst) {
+    const list = turnKnob(kt.inst.patch, cc, value, macroForCC);
+    if (list) {
+      const l = labSynths.get(sel.t);
+      if (l) { for (const [id, key, val] of list) l.synth.setParam(id, key, val); l.json = JSON.stringify(kt.inst.patch); }
+      clearTimeout(knobTimer);
+      knobTimer = setTimeout(() => changed({ coalesce: true }), 200);
+      return;
+    }
   }
   if (!rec.on || !engine.playing) return;
   const ti = sel.t, t = song.tracks[ti], p = engine.positionAt(ti, at);
@@ -2724,6 +2741,16 @@ function songFromSounds({ title, sounds = [], parts = false }) {
   reply(`Started "${s.name}" with ${s.tracks.length} tracks${sounds.length > list.length ? ` (the first ${list.length} sounds; a song has ${M.MAX_TRACKS} tracks at most)` : ''}.`, true);
 }
 
+// The Jam tab made a song of a jam (jam/tosong.js): opened as a new, unsaved song.
+function songFromJam({ song: made, notes = [] }) {
+  const reply = (text, ok = false) => soundChannel?.postMessage({ type: 'song-made', text, ok });
+  if (dirty) { reply(`The Sequencer has unsaved changes to "${song.name}". Save them first, then try again.`); return; }
+  try { load(made, null, true); } catch (err) { reply(`Couldn't make the song: ${err.message}`); return; }
+  prefs.mode = 'song'; savePrefs(); engine.setMode('song'); renderTop(); paintSong(); // so Play runs the sections
+  parent.postMessage({ type: 'switch-view', view: 'sequencer' }, location.origin);
+  reply(`"${song.name}" is a song now: ${song.tracks.length} track${song.tracks.length === 1 ? '' : 's'}, ${song.song.length} section${song.song.length === 1 ? '' : 's'}. ${notes.join(' ')} It isn't saved yet, and the jam is unchanged.`, true);
+}
+
 // Capture put a clip into a saved song and asks to see it: opened unless that would lose changes.
 async function openSongFor(file) {
   const reply = (text, ok = false) => soundChannel?.postMessage({ type: 'take-result', text, ok });
@@ -2815,6 +2842,7 @@ function onRecorderMessage(m) {
     case 'open-song': openSongFor(m.file); return true;
     case 'sequences-changed': refreshOpenList(); return true;
     case 'new-song-from-sounds': songFromSounds(m); return true;
+    case 'song-from-jam': songFromJam(m); return true;
     // Capture making an audio file: the master effects, and a track's settings if it plays on one.
     case 'rack-edit': onRackEdit(m); return true;
     case 'get-mix': soundChannel?.postMessage({ type: 'mix', masterFx: song.masterFx || null, track: song.tracks[m.ti] ? trackCopy(m.ti) : null }); return true;
@@ -3605,7 +3633,18 @@ async function save() {
 const discardOk = () => !dirty || confirm(`Discard unsaved changes to "${song.name}"?`);
 
 $('#save').onclick = save;
-$('#new').onclick = () => { if (discardOk()) load(M.newSong(), null); };
+// New: the New song dialog (seq/newsongui.js). What it makes opens as a new, unsaved song in Play
+// song mode, so Play runs its sections.
+$('#new').onclick = () => openNewSong({
+  dirty: () => dirty, songName: () => song.name, save, toast,
+  ai: () => ({ available: aiAvailable, problem: aiProblem }),
+  empty: () => load(M.newSong(), null),
+  load(made) {
+    stop();
+    load(made, null, true);
+    prefs.mode = 'song'; savePrefs(); engine.setMode('song'); renderTop(); paintSong();
+  },
+});
 $('#open').onchange = async e => {
   const file = e.target.value;
   e.target.value = '';

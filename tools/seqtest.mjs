@@ -979,4 +979,87 @@ function run(song, { ms, mode = 'loop', pool = () => [] } = {}) {
   const same = seed => JSON.stringify(starterSong({ title: 'x', sounds: [{ name: 'Sub Bass', type: 'Bass', patch: FACTORY.find(p => p.name === 'Sub Bass') }], seed }).song);
   assert.equal(same(4), same(4), 'the same seed gives the same song');
 }
+
+{
+  // The New song dialog's thinking (seq/newsong.js) and the demo song.
+  const { GENRES, lineUp, soundFor, songRequest, songFromAnswer, ROLE_TYPES } = await import('../js/seq/newsong.js');
+  const { starterSong } = await import('../js/seq/starter.js');
+  const { demoSong } = await import('../js/seq/demo.js');
+  const { FACTORY, COLLECTIONS, typeOf } = await import('../js/lab/sounds.js');
+  const { ROLES, SCALES } = await import('../js/seq/model.js');
+  const { STYLES } = await import('../js/seq/styles.js');
+  const { renderSong } = await import('../js/seq/midifile.js');
+  const sounds = FACTORY.map(p => ({ name: p.name, type: typeOf(p), patch: p, mine: false }));
+  let seed = 7;
+  const rng = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (const g of GENRES) {
+    assert.ok(g.tracks.length >= 3 && g.tracks.every(r => ROLES[r]), `${g.name}: its tracks are roles`);
+    assert.ok(g.mood.scales.every(t => SCALES[t]) && g.mood.bpm[0] <= g.mood.bpm[1], g.name);
+    assert.ok(['four', 'boombap', 'half', ''].includes(g.mood.style) || STYLES.some(x => x.id === g.mood.style), `${g.name}: ${g.mood.style} is a drum style`);
+    assert.ok(g.from.every(t => COLLECTIONS.some(c => c.title === t)), `${g.name}: its collections exist`);
+    for (let k = 0; k < 4; k++) {
+      const rows = lineUp(g, { sounds, collections: COLLECTIONS, rng });
+      assert.equal(rows.length, g.tracks.length, `${g.name}: a sound for every track`);
+      assert.ok(rows.every(r => ROLE_TYPES[r.role].includes(r.sound.type)), `${g.name}: each sound suits its role`);
+      assert.equal(new Set(rows.map(r => r.sound.name)).size, rows.length, `${g.name}: no sound twice`);
+      const { song } = starterSong({ title: g.name, mood: g.mood, seed: k + 1, sounds: rows.map(r => ({ name: r.sound.name, type: r.sound.type, patch: r.sound.patch, role: r.role })) });
+      assert.equal(song.tracks.length, rows.length);
+      assert.ok(song.bpm >= g.mood.bpm[0] && song.bpm <= g.mood.bpm[1], `${g.name}: its tempo`);
+      assert.ok(song.tracks.every(t => t.patterns.A.steps.length), `${g.name}: every track has a part`);
+      assert.deepEqual(normalizeSong(song), song);
+    }
+  }
+  assert.equal(soundFor('bass', { sounds, rng }).type, 'Bass');
+  const req = songRequest({ message: 'x', genre: GENRES[0], rows: lineUp(GENRES[0], { sounds, collections: COLLECTIONS, rng }), sounds });
+  assert.ok(req.sounds.Bass.includes('Sub Bass') && req.plan.tracks.length === GENRES[0].tracks.length && req.plan.genre === 'House');
+
+  // An answer from the AI, with things wrong in it: a sound that doesn't exist, a kit on a bass
+  // track, a step past the pattern's end, a section naming a pattern that wasn't written, a track
+  // with nothing in it.
+  const step = (i, notes, len = 1) => ({ i, notes, vel: 100, gate: 60, len });
+  const answer = {
+    title: 'Paper Lanterns', summary: 'A test.', bpm: 300, swing: 55, key: 'Bb', scale: 'dorian', chords: 'Bbm | Eb | Ab | Bbm',
+    tracks: [
+      { name: 'Beat', role: 'drums', sound: '909 Kit', follow: 'fit', patterns: [{ name: 'A', length: 16, steps: [{ i: 0, notes: [36, 42], vels: [120, 60], vel: 120, gate: 30, len: 1 }, step(4, [38]), step(40, [36])] }] },
+      { name: 'Low', role: 'bass', sound: '808 Kit', follow: 'move', patterns: [{ name: 'A', length: 16, steps: [step(0, [34], 2), step(8, [41])] }, { name: 'B', length: 32, steps: [step(0, [34], 4)] }] },
+      { name: 'Nothing', role: 'pad', sound: 'Soft Pad', follow: 'fit', patterns: [{ name: 'A', length: 16, steps: [] }] },
+      { name: 'Tune', role: 'lead', sound: 'No Such Sound', follow: 'none', patterns: [{ name: 'A', length: 64, steps: [step(0, [70], 4), step(8, [73], 4)] }] },
+      { name: 'Deep', role: 'bass', sound: 'Talk Box Bass', follow: 'move', patterns: [{ name: 'A', length: 16, steps: [step(0, [34])] }] },
+    ],
+    sections: [{ name: 'Intro', bars: 4, plays: ['A', '-', 'A', '-', '-'] }, { name: 'Main', bars: 8, plays: ['A', 'B', 'A', 'A', 'A'] }, { name: 'Odd', bars: 99, plays: ['C', 'C', '-', 'B', '-'] }],
+  };
+  const made = songFromAnswer(answer, { sounds, rng });
+  const t = made.song.tracks;
+  assert.deepEqual(t.map(x => x.name), ['Beat', 'Low', 'Tune', 'Deep'], 'the track with nothing written is left out');
+  assert.equal(made.song.bpm, 220);
+  assert.deepEqual(made.song.scale, { root: 10, type: 'dorian' });
+  assert.equal(made.song.chords, 'Bbm | Eb | Ab | Bbm');
+  assert.equal(t[0].inst.name, '909 Kit');
+  assert.equal(t[0].follow ?? null, null, 'drums never follow the chords');
+  assert.deepEqual(t[0].patterns.A.steps.map(s => s.i), [0, 4], 'a step past the end is dropped');
+  assert.deepEqual(t[0].patterns.A.steps[0].nv, { 42: 60 }, 'per-drum velocities are kept');
+  assert.equal(typeOf(t[1].inst.patch), 'Bass', 'a kit on a bass track is replaced by a bass');
+  assert.equal(t[1].follow, 'move');
+  assert.ok(t[2].inst && typeOf(t[2].inst.patch) === 'Lead', 'an unknown sound is replaced by one of the right kind');
+  assert.deepEqual(t[3].patterns.A.steps[0].notes, [46], 'a sound set an octave down is written an octave up, to sound as asked');
+  assert.equal(made.notes.length, 3);
+  assert.deepEqual(made.song.song.map(s => [s.name, s.bars, s.play]), [['Intro', 4, ['A', null, null, null]], ['Main', 8, ['A', 'B', 'A', 'A']]],
+    'sections line up with the tracks that were kept, and one that plays nothing is dropped');
+  assert.deepEqual(normalizeSong(made.song), made.song);
+  assert.throws(() => songFromAnswer({ tracks: [] }, { sounds }));
+
+  // The demo: clean, every track has its sound and plays somewhere, pitched parts are in key.
+  const demo = demoSong();
+  assert.deepEqual(normalizeSong(demo), demo, 'the demo is already clean');
+  assert.equal(demo.tracks.length, 6);
+  const inKey = n => SCALES[demo.scale.type].includes(((n - demo.scale.root) % 12 + 12) % 12);
+  demo.tracks.forEach((x, ti) => {
+    assert.ok(x.inst?.patch, `demo: ${x.name} has its sound`);
+    assert.ok(demo.song.some(sec => sec.play[ti]), `demo: ${x.name} plays somewhere`);
+    if (x.role !== 'drums') for (const p of Object.values(x.patterns)) for (const s of p.steps) assert.ok(s.notes.every(inKey), `demo: ${x.name} is in key`);
+  });
+  assert.equal(demo.song.reduce((a, s) => a + s.bars, 0), 36);
+  const played = renderSong(demo).tracks.map(x => x.notes.length);
+  assert.ok(played.every(k => k > 10) && played.reduce((x, y) => x + y) > 600, `the demo plays (${played})`);
+}
 console.log('ok — sequencer model and engine');

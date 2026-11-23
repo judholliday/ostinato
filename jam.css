@@ -1,0 +1,87 @@
+/* The Jam tab: the loop keys, moments and layers. Colours and type come from theme.css. */
+.jam { padding-bottom: 60px; }
+#jam-name { font-size: 16px; font-weight: 600; width: 220px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+.dirty { color: var(--warn); font-size: 12px; }
+.dirty[hidden] { display: none; }
+.click-key.on .led { background: var(--lcd-text); box-shadow: 0 0 6px var(--lcd-text); }
+
+.jam-panel { display: flex; flex-wrap: wrap; align-items: center; gap: 16px 28px; padding: 16px 18px; margin: 4px 0 14px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.jam-big { display: flex; gap: 12px; align-items: stretch; }
+/* The two big keys, coloured as on the keyboard that inspired this: orange Clear, yellow Loop. */
+.jam-key { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; height: 72px; border-radius: 36px;
+  border: 1px solid rgba(0, 0, 0, .35); color: #1a1a1a; cursor: pointer;
+  box-shadow: inset 0 -4px 0 rgba(0, 0, 0, .25), inset 0 1px 0 rgba(255, 255, 255, .4), 0 1px 3px rgba(0, 0, 0, .3); }
+.jam-key b { font: 700 15px/1 var(--display); text-transform: uppercase; letter-spacing: .14em; }
+.jam-key small { font: 500 11px/1.1 var(--display); min-height: 12px; opacity: .8; max-width: 90%; text-align: center; }
+.jam-key:active { transform: translateY(2px); box-shadow: inset 0 1px 4px rgba(0, 0, 0, .4); }
+.jam-clear { width: 96px; background: var(--g1); }
+.jam-loop { width: 190px; background: var(--g2); }
+.jam-loop .led { position: absolute; top: 9px; right: 22px; width: 8px; height: 8px; border-radius: 50%; background: rgba(0, 0, 0, .28); }
+.jam-loop.waiting .led { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+
+.jam-moments { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1; min-width: 260px; }
+.jam-h { font: 600 11px var(--display); text-transform: uppercase; letter-spacing: .1em; color: var(--muted); cursor: help; }
+.moment-keys { display: flex; flex-wrap: wrap; gap: 5px; }
+.moment-keys:empty::after { content: 'none saved yet'; font-size: 12px; color: var(--muted); }
+.moment { min-width: 34px; height: 34px; padding: 0 8px; border-radius: 4px; font: 20px/1 var(--lcd-font); background: var(--key); border: 1px solid rgba(0, 0, 0, .35); box-shadow: var(--bevel); }
+.moment.on { background: var(--lcd); color: var(--lcd-text); text-shadow: 0 0 6px color-mix(in srgb, var(--lcd-text) 55%, transparent); }
+.moment.next { outline: 2px dashed var(--lcd-text); outline-offset: 1px; animation: rec-blink 1s steps(2) infinite; }
+
+.jam-layers { display: flex; flex-direction: column; gap: 8px; }
+.layer { display: grid; grid-template-columns: 34px minmax(170px, 230px) 1fr; gap: 10px 14px; align-items: center; padding: 10px 12px; cursor: pointer;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; border-left: 5px solid var(--lc, var(--line)); }
+.layer.on { background: var(--panel-2); box-shadow: 0 0 0 2px var(--lc, var(--accent)); }
+.layer.muted .layer-loops { opacity: .4; }
+.layer-num { position: relative; width: 34px; height: 34px; display: grid; place-items: center; border-radius: 4px; font: 22px/1 var(--lcd-font);
+  background: var(--key); border: 1px solid rgba(0, 0, 0, .35); box-shadow: var(--bevel); }
+.layer-num .led { position: absolute; top: -4px; right: -4px; width: 8px; height: 8px; border-radius: 50%; background: var(--led-off); border: 1px solid rgba(0, 0, 0, .4); }
+.layer.waiting .layer-num .led { background: var(--accent); box-shadow: 0 0 6px var(--accent); }
+.layer-id { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.layer-id input.layer-name { font-weight: 600; font-size: 14px; background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 1px 4px; width: 100%; text-transform: uppercase; letter-spacing: .08em; }
+.layer-id input.layer-name:hover, .layer-id input.layer-name:focus { border-color: var(--line); background: var(--panel-2); }
+.layer-ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.layer-sound { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.layer-ctl input[type=range] { width: 70px; accent-color: var(--lc, var(--accent)); }
+.layer-ctl .mute.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.layer-loops { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-height: 46px; }
+.layer-empty { font-size: 12px; color: var(--muted); }
+.jloop { position: relative; height: 46px; border-radius: 4px; overflow: hidden; background: var(--lcd); border: 1px solid rgba(0, 0, 0, .5); }
+.jloop svg { display: block; width: 100%; height: 100%; }
+.jloop rect { fill: var(--lc, var(--lcd-text)); }
+.jloop .ph { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; opacity: .85; left: 0; display: none; }
+.playing .jloop .ph { display: block; }
+.jloop .len { position: absolute; left: 4px; bottom: 2px; font: 13px/1 var(--lcd-font); color: var(--lcd-text); opacity: .8; pointer-events: none; }
+.jloop .x { position: absolute; top: 2px; right: 2px; padding: 0 5px; font-size: 11px; line-height: 16px; border-radius: 3px; background: rgba(0, 0, 0, .55); color: #fff; border: 0; opacity: 0; }
+.jloop:hover .x, .jloop .x:focus { opacity: 1; }
+.layer-x { opacity: .6; }
+.add-row { margin: 10px 0 14px; }
+@media (max-width: 760px) { .layer { grid-template-columns: 34px 1fr; } .layer-loops { grid-column: 1 / -1; } }
+
+/* Tone, Mood and Shape of the selected layer's sound */
+.jam-macros { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 22px; padding: 8px 14px; margin-bottom: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.jam-macros .jam-h { min-width: 60px; cursor: help; }
+.jam-macro { display: inline-flex; align-items: center; gap: 8px; font: 600 11px var(--display); text-transform: uppercase; letter-spacing: .1em; }
+.jam-macro input[type=range] { width: 130px; accent-color: var(--accent); }
+.jam-macro .macro-cc { font: 11px var(--mono, ui-monospace, monospace); min-width: 58px; text-transform: none; letter-spacing: 0; }
+.jam-macro .learning { outline: 2px solid var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+
+/* Controller pads set to jam actions */
+#pads-btn.on { background: var(--panel-2); }
+#pads-sum { font: 11px var(--mono, ui-monospace, monospace); color: var(--ok); }
+.jam-pads { padding: 10px 14px; margin: 4px 0 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.jam-pads[hidden] { display: none; }
+.jam-pads .hint { margin: 0 0 8px; }
+.pads-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 6px; }
+.pad-act { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 5px 8px; text-align: left; }
+.pad-act b { font: 600 11px var(--display); text-transform: uppercase; letter-spacing: .08em; }
+.pad-act span { font: 11px var(--mono, ui-monospace, monospace); color: var(--muted); }
+.pad-act.set span { color: var(--ok); }
+.pad-act.learning { outline: 2px solid var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+
+.jam-fit { display: flex; flex-direction: column; gap: 5px; }
+
+/* The selected loop and its timing */
+.jam-looptools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-height: 40px; padding: 6px 14px; margin-bottom: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.jloop { cursor: pointer; }
+.jloop.sel { outline: 2px solid var(--lcd-text); outline-offset: 1px; }

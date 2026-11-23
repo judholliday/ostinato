@@ -1,4 +1,4 @@
-// The top bar every page shares: the view tabs (Sequencer · Sound Lab · Capture · Instruments),
+// The top bar every page shares: the view tabs (Sequencer · Jam · Sound Lab · Capture · Instruments),
 // a badge on Capture when new takes are waiting there (⌥R goes to Capture and back), and
 // ⇅ Transfer, which exports or imports your songs, Lab instruments, patterns and clips
 // (core/transfer.js). The travel version has no Instruments tab (the XL editor needs the server).
@@ -6,7 +6,7 @@ import { icon, fillIcons } from './icons.js';
 import { STATIC } from './mode.js';
 import { exportBundle, readBundle, importBundle } from './transfer.js';
 
-export const VIEWS = [['sequencer', 'Sequencer'], ['lab', 'Sound Lab'], ['capture', 'Capture'], ['instruments', 'Instruments']];
+export const VIEWS = [['sequencer', 'Sequencer'], ['jam', 'Jam'], ['lab', 'Sound Lab'], ['capture', 'Capture'], ['instruments', 'Instruments']];
 
 fillIcons(document); // <span data-icon> in the page's own HTML
 
@@ -59,9 +59,10 @@ if (nav && top !== self) {
   xfer.before(lcd);
   show();
   // Play, Stop, Rec and the position on every tab but the Sequencer (which has its own): they
-  // drive the sequencer, so playback is never more than a click away.
+  // drive the sequencer, so playback is never more than a click away. (Not on the Jam tab, whose
+  // own Play and Stop sit in the same place and run its loops.)
   let tp = null;
-  if (here !== 'sequencer' && ch) {
+  if (here !== 'sequencer' && here !== 'jam' && ch) {
     tp = Object.assign(document.createElement('div'), { className: 'top-transport' });
     tp.innerHTML = `<button class="tkey" data-t="play" title="Play the sequencer"><i class="led"></i>${icon('play')}</button><button class="tkey" data-t="stop" title="Stop"><i class="led"></i>${icon('stop')}</button>
       <button class="tkey" data-t="rec" title="Record what you play on your MIDI keyboard into the sequencer's selected track (while playing)"><i class="led"></i>${icon('rec')}</button><span class="pos lcd-pos">—</span>`;

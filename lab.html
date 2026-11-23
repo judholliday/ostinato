@@ -33,14 +33,13 @@
     <div id="unsaved-bar" class="link-bar unsaved-bar" hidden></div>
     <div class="lib-head">
       <b title="Ostinato Synth sounds: the factory ones and yours">Sounds</b><span id="lib-count" class="hint"></span><span class="spacer"></span>
+      <button class="small" id="lib-browse" title="Browse every sound in a big panel: a tile for each type and collection, the sounds in a grid">Browse…</button>
       <button class="small" id="new-sound" title="Start a new sound from Init">+ New</button>
       <button class="ghost small" id="lib-hide" title="Hide the library">⟨</button>
     </div>
     <input id="lib-search" type="search" placeholder="Search sounds" autocomplete="off" spellcheck="false" aria-label="Search sounds">
-    <div class="lib-filters">
-      <select id="lib-which" aria-label="Which sounds" title="Which sounds to list: all of them, yours, the factory ones, or a collection"></select>
-      <select id="lib-type" aria-label="Type" title="Only one type of sound"></select>
-    </div>
+    <select id="lib-which" aria-label="Which sounds" title="Which sounds to list: all of them, yours, the factory ones, or a collection"></select>
+    <div class="lib-types" id="lib-types" aria-label="Type"></div>
     <div class="lib-coll-bar" id="lib-coll-bar" hidden></div>
     <div class="lib-list" id="lib-list" tabindex="0" aria-label="Sounds"></div>
     <label class="lib-audition hint" title="Play a short note each time you pick a sound"><input type="checkbox" id="lib-audition"> Play a note when I pick one (↑ ↓ step)</label>
@@ -49,6 +48,7 @@
   <p id="about" class="about hint" hidden></p>
   <section class="filebar">
     <button class="ghost small" id="lib-show" title="Show the sound library">☰ Sounds</button>
+    <button class="ghost small" id="lib-browse-2" title="Browse every sound in a big panel" hidden>Browse…</button>
     <input id="inst-name" maxlength="40" spellcheck="false" autocomplete="off" aria-label="Instrument name">
     <label class="field" title="The kind of sound: the library groups sounds by it">Type <select id="inst-type"></select></label>
     <span id="origin" class="hint"></span>
@@ -85,6 +85,8 @@
       <div class="scope-pane"><span class="scope-h">Spectrum <span class="hint" id="spec-hint">bass to treble</span></span>
         <span class="seg-btn spec-mode"><button data-spec="now" title="How loud each frequency is right now">Now</button><button data-spec="time" title="A spectrogram: time left to right, frequency bottom to top, brighter = louder">Over time</button></span><canvas id="scope-spec"></canvas></div>
     </div>
+    <h2 class="section-head">Macros <span class="hint plain">Three controls every sound has, so the same knobs on your controller work on all of them. Each moves one or more of the settings below.</span></h2>
+    <div id="macros" class="macros"></div>
     <h2 class="section-head">Modules</h2>
     <div id="modules" class="modules"></div>
     <div class="add-row">

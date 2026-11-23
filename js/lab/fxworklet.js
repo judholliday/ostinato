@@ -498,6 +498,7 @@ registerProcessor('ost-string', StringVoice);
 // 22 notes each from A0; AudioParams, not port messages, which arrived too late in offline renders
 // so every note's own string rang along as a bright, harmonic copy). Stereo: bass to the left,
 // treble to the right, a little, as a piano is heard from the keyboard.
+const DC_K = 2 * Math.PI * 3 / sampleRate;
 class Resonance extends AudioWorkletProcessor {
   static get parameterDescriptors() { return [{ name: 'amount', defaultValue: 0.5, automationRate: 'k-rate' }, { name: 'ring', defaultValue: 1, automationRate: 'k-rate' }, { name: 'pedal', defaultValue: 0, automationRate: 'k-rate' }, { name: 'open', defaultValue: 0, automationRate: 'k-rate' }, ...[0, 1, 2, 3].map(i => ({ name: 'held' + i, defaultValue: 0, automationRate: 'k-rate' }))]; }
   constructor() {
@@ -509,7 +510,7 @@ class Resonance extends AudioWorkletProcessor {
       // little: taken off the delay line, so each string stays in tune.
       const f = 440 * 2 ** ((note - 69) / 12), c = 0.45 * Math.min(1, 200 / f), w = 2 * Math.PI * f / sampleRate; // duller than a played string: they're heard through the board, not struck
       const len = sampleRate / f - lpDelay(c, w), N = Math.floor(len), mag = (1 - c) / Math.sqrt(1 - 2 * c * Math.cos(w) + c * c);
-      this.strings.push({ note, f, N, frac: len - N, c, mag, buf: new Float32Array(N + 2), w: 0, lp: 0, g: 1, energy: 0, pan: (note - 21) / 87 });
+      this.strings.push({ note, f, N, frac: len - N, c, mag, buf: new Float32Array(N + 2), w: 0, lp: 0, dc: 0, g: 1, energy: 0, pan: (note - 21) / 87 });
     }
     this.lastRing = -1; this.lastPedal = null;
   }
@@ -526,10 +527,14 @@ class Resonance extends AudioWorkletProcessor {
       this.lastRing = ring; this.lastPedal = this.pedal;
     }
     L.fill(0); if (R !== L) R.fill(0);
-    if (!x0) return true;
+    // With nothing coming in (the last note has ended and its voice is gone, so the input has no
+    // channels) the strings still ring on. Stopping here cut the ring off dead, a pop after the
+    // last note, and what was left in the strings came back as another pop when the next note's
+    // voice appeared, just before the note itself.
+    const quiet = !x0;
     for (const s of this.strings) {
       const k = s.note - 21, open = this.pedal && !(Math.floor(held[Math.floor(k / 22)] / 2 ** (k % 22)) % 2);
-      if (!open && s.energy < 1e-12) continue; // damped and silent
+      if ((!open || quiet) && s.energy < 1e-12) continue; // silent, and nothing to set it ringing
       const feed = open ? amount : 0, size = s.buf.length, gl = 1 - s.pan * 0.6, gr = 0.4 + s.pan * 0.6;
       let e = 0;
       for (let i = 0; i < n; i++) {
@@ -537,7 +542,13 @@ class Resonance extends AudioWorkletProcessor {
         const a = s.buf[(s.w - s.N + size) % size], b = s.buf[(s.w - s.N - 1 + size) % size];
         const y = a + (b - a) * s.frac;
         s.lp = (1 - s.c) * y + s.c * s.lp;
-        const v = s.g * (open ? s.lp : s.lp * 0.97) + feed * (x0[i] + x1[i]) * 0.5;
+        // A string loop also resonates at 0 Hz (every pass adds what's left of the last), so the
+        // slightest offset or rumble in the input built up a DC level that took minutes to go:
+        // unheard, but it ate headroom and made any cut in the ring a loud click. \`dc\` follows the
+        // loop's slow average (3 Hz) and takes it out again.
+        let v = s.g * (open ? s.lp : s.lp * 0.97) + (quiet ? 0 : feed * (x0[i] + x1[i]) * 0.5);
+        s.dc += (v - s.dc) * DC_K;
+        v -= s.dc;
         s.buf[s.w] = v; s.w = (s.w + 1) % size;
         L[i] += v * gl; R[i] += v * gr;
         e += v * v;

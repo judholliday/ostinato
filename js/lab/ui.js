@@ -1,7 +1,8 @@
 // The Lab page: build and play instruments made of modules (see patch.js), save them to
 // data/instruments/, and share them with the sequencer. No framework.
 import { icon as uiIcon } from '../core/icons.js';
-import { MODULES, MAX_MODULES, SOURCES, RACK_EFFECTS, MAX_RACK, cleanRack, rackOf, visibleParams, zoneFor, normalizePatch, copyPatch, defaultParams, newId, paramOf, formatValue, toSlider, fromSlider, defaultTarget, ARP_MODES, ARP_RATES, cleanArp } from './patch.js';
+import { MODULES, MAX_MODULES, SOURCES, RACK_EFFECTS, MAX_RACK, cleanRack, rackOf, visibleParams, zoneFor, normalizePatch, copyPatch, defaultParams, newId, paramOf, formatValue, toSlider, fromSlider, defaultTarget, ARP_MODES, ARP_RATES, cleanArp, MACROS, MAX_MACRO_TARGETS, macrosOf, macroValue, setMacro, turnKnob } from './patch.js';
+import { knobMap, setKnob, macroForCC, knobCC } from '../core/knobs.js';
 import { LabSynth } from './engine.js';
 import { patchSVG, layout, shapePath, WAVE } from './patchview.js';
 import { portLabel } from '../core/midiports.js';
@@ -13,7 +14,7 @@ import { showAudioDelay } from '../core/audiodelay.js';
 import { FACTORY_RACKS, rackPatch } from './racks.js';
 import { FACTORY, TYPES, typeOf, COLLECTIONS, isCollection, collectionFile } from './sounds.js';
 import { PAD_GROUPS, padParam, KIT_NOTES, DEFAULT_PADS, cleanPad, varyPad, padLength, padSoundKey } from './drums.js';
-import { openSoundPicker } from '../core/soundpicker.js';
+import { openSoundPicker, closeSoundPicker, typeIcon } from '../core/soundpicker.js';
 import { LabSynth as RenderSynth, fileBuffer } from './engine.js';
 import { encodeWav } from '../rec/audio.js';
 import { zonesFor, noteInName } from '../rec/sampleinst.js';
@@ -72,6 +73,8 @@ let recordings = []; // your audio recordings (data/audio/): impulse responses f
 const undoStack = [], redoStack = [];
 let snapshot = null, lastPush = 0, workTimer = null, shareTimer = null;
 let learn = false, learnTarget = null;
+let macroPick = null; // the macro (Tone, Mood, Shape) waiting for a setting to be clicked
+let knobLearn = null; // the macro waiting for a controller knob to be turned
 
 const channel = 'BroadcastChannel' in window ? new BroadcastChannel('mkxl') : null;
 const reportSound = soundReporter(channel, 'lab'); // so the Recorder's takes keep the instrument
@@ -95,6 +98,7 @@ function changed({ coalesce = false, rebuild = false } = {}) {
   clearTimeout(shareTimer);
   shareTimer = setTimeout(share, 120);
   renderFileBar();
+  syncMacros();
 }
 
 // Tells other pages about the change: the Sequencer plays this instrument on tracks that use it, or,
@@ -220,6 +224,7 @@ function renderLibrary() {
   if (!patch) return;
   $('#lab-layout').classList.toggle('lib-hidden', !prefs.libOpen);
   $('#lib-show').hidden = prefs.libOpen;
+  $('#lib-browse-2').hidden = prefs.libOpen;
   $('#lib-count').textContent = ` ${FACTORY.length + mySounds().length}`;
   const coll = currentColl();
   if (prefs.libColl && !coll) prefs.libColl = ''; // deleted
@@ -229,8 +234,8 @@ function renderLibrary() {
   for (const e of inBank) counts.set(e.type, (counts.get(e.type) || 0) + 1);
   const types = [...counts.keys()].sort((a, b) => typeRank(a) - typeRank(b) || a.localeCompare(b));
   if (prefs.libType && !counts.has(prefs.libType)) types.push(prefs.libType); // keep the choice visible even at 0
-  $('#lib-type').innerHTML = `<option value="">All types</option>`
-    + types.map(t => `<option value="${esc(t)}" ${prefs.libType === t ? 'selected' : ''}>${esc(t)} (${counts.get(t) || 0})</option>`).join('');
+  // A tile per type: click one to list only that type, again for all of them.
+  $('#lib-types').innerHTML = types.map(t => `<button class="lib-tile${prefs.libType === t ? ' on' : ''}" data-type="${esc(t)}" title="${prefs.libType === t ? `Showing only ${esc(t)}: click for every type` : `Only ${esc(t)} (${counts.get(t) || 0})`}">${typeIcon(t)}<span>${esc(t)}</span></button>`).join('');
   const cur = currentKey();
   const sorted = [...shown].sort((a, b) => typeRank(a.type) - typeRank(b.type) || a.type.localeCompare(b.type) || (b.mine - a.mine) || a.name.localeCompare(b.name));
   const groups = new Map();
@@ -459,6 +464,7 @@ $('#library').addEventListener('click', e => {
   const b = e.target.closest('button');
   if (!b) return;
   if (b.dataset.collAct) { collectionAction(b.dataset.collAct); return; }
+  if (b.dataset.type !== undefined) { prefs.libType = prefs.libType === b.dataset.type ? '' : b.dataset.type; savePrefs(); renderLibrary(); return; }
   if (b.dataset.fold !== undefined) {
     const t = b.dataset.fold, f = prefs.libFolded;
     prefs.libFolded = f.includes(t) ? f.filter(x => x !== t) : [...f, t];
@@ -471,7 +477,20 @@ $('#lib-which').onchange = e => {
   if (kind === 'bank') { prefs.libBank = v; prefs.libColl = ''; } else prefs.libColl = v;
   prefs.libType = ''; savePrefs(); renderLibrary();
 };
-$('#lib-type').onchange = e => { prefs.libType = e.target.value; savePrefs(); renderLibrary(); };
+// Browse…: the big sound picker (the one the Sequencer, Jam and Capture use). A pick opens the sound.
+function browseSounds(anchor) {
+  openSoundPicker({ anchor, title: 'Sounds', instruments: ['synth'], current: currentKey(), type: currentKey() ? undefined : typeOf(patch),
+    onPick(item) {
+      if (dirty && item.key !== currentKey()) {
+        // The question about unsaved changes is in the library: show it, and get out of its way.
+        closeSoundPicker();
+        if (!prefs.libOpen) { prefs.libOpen = true; savePrefs(); }
+      }
+      openEntry(item.key);
+    } });
+}
+$('#lib-browse').onclick = e => browseSounds(e.currentTarget);
+$('#lib-browse-2').onclick = e => browseSounds(e.currentTarget);
 $('#lib-search').addEventListener('input', renderLibrary);
 $('#lib-audition').onchange = e => { prefs.audition = e.target.checked; savePrefs(); };
 $('#lib-hide').onclick = () => { prefs.libOpen = false; savePrefs(); renderLibrary(); };
@@ -514,7 +533,7 @@ function paramHTML(m, spec) {
   const help = spec.help ? ` title="${esc(spec.help)}"` : '';
   if (spec.kind === 'file') return fileHTML(spec, v, `data-act="file" data-id="${m.id}" data-key="${spec.key}"`, help);
   if (spec.kind === 'choice') return choiceHTML(spec, v, `data-act="choice" data-id="${m.id}" data-key="${spec.key}"`, help);
-  return `<div class="prm${learn ? ' learnable' : ''}${learnTarget === target ? ' learning' : ''}" data-target="${target}"${help}>
+  return `<div class="prm${learn || (macroPick && !spec.rebuild) ? ' learnable' : ''}${learnTarget === target ? ' learning' : ''}" data-target="${target}"${help}>
     <label>${spec.label}</label>
     <input type="range" min="0" max="1000" step="1" value="${Math.round(toSlider(spec, v) * 1000)}" data-act="num" data-id="${m.id}" data-key="${spec.key}">
     <span class="val">${esc(formatValue(spec, v))}</span>${cc !== undefined ? `<span class="cc" title="Turned by knob CC ${cc}${learn ? ' (click to forget)' : ''}" data-act="unlearn" data-cc="${cc}">CC ${cc}</span>` : ''}
@@ -930,7 +949,92 @@ function renderModules() {
   for (const m of patch.modules) { if (m.pads) drawPad(m); if (m.type === 'sampler' || m.type === 'granular') drawSample(m); }
   renderView();
   $('#learn').classList.toggle('on', learn);
+  renderMacros();
 }
+
+// ---- macros: Tone, Mood and Shape (patch.js) ----
+
+// The patch's own list for a macro, made from the automatic one the first time it's edited.
+function ownMacro(name) {
+  patch.macros ||= {};
+  patch.macros[name] ||= copyPatch(macrosOf(patch)[name]);
+  return patch.macros[name];
+}
+const dropMacroTargets = id => {
+  for (const name of Object.keys(patch.macros || {})) patch.macros[name] = patch.macros[name].filter(t => !t.to.startsWith(`${id}.`));
+};
+function renderMacros() {
+  const ms = macrosOf(patch), map = knobMap();
+  $('#macros').innerHTML = MACROS.map(([name, label]) => {
+    const list = ms[name], own = !!patch.macros?.[name], v = macroValue(patch, list);
+    const chips = list.map((t, i) => {
+      const [id, key] = t.to.split('.'), spec = paramOf(modOf(id)?.type, key);
+      if (!spec) return '';
+      return `<span class="macro-t" title="This setting moves from the first value (macro at the left) to the second (at the right)"><b>${esc(targetLabel(t.to))}</b> ${esc(formatValue(spec, t.lo))} → ${esc(formatValue(spec, t.hi))}
+        <button class="ghost small" data-mact="lo" data-i="${i}" title="Use the setting's value now as where the macro starts (left)">⇤ now</button><button class="ghost small" data-mact="hi" data-i="${i}" title="Use the setting's value now as where the macro ends (right)">now ⇥</button><button class="ghost small" data-mact="del" data-i="${i}" title="Take this setting out of the macro">✕</button></span>`;
+    }).join('');
+    return `<div class="macro" data-macro="${name}">
+      <label>${label}</label>
+      <input type="range" min="0" max="1000" step="1" value="${v === null ? 0 : Math.round(v * 1000)}" data-mact="value"${v === null ? ' disabled' : ''} aria-label="${label}">
+      <button class="small macro-cc${knobLearn === name ? ' learning' : ''}" data-mact="knob" title="The controller knob that turns ${label}, on every sound and in every tab. Click, then turn a knob, to change it; click twice for no knob">${knobLearn === name ? 'turn a knob…' : map[name] != null ? `CC ${map[name]}` : 'no knob'}</button>
+      <div class="macro-ts">${chips || '<span class="hint">moves nothing</span>'}
+        ${list.length < MAX_MACRO_TARGETS ? `<button class="small ghost${macroPick === name ? ' learning' : ''}" data-mact="add" title="Add a setting to this macro: click here, then click the setting's slider below">${macroPick === name ? 'now click a setting…' : '+ Setting'}</button>` : ''}
+        ${own ? '<button class="small ghost" data-mact="auto" title="Go back to the macro Ostinato works out from the sound">Make automatic</button>' : '<span class="hint" title="Worked out from the sound\'s modules. Change it and it becomes this sound\'s own, saved with it">automatic</span>'}</div>
+    </div>`;
+  }).join('');
+}
+// The macro sliders, moved to where the sound's settings are now (without rebuilding the row).
+function syncMacros() {
+  const ms = macrosOf(patch);
+  for (const el of document.querySelectorAll('#macros .macro')) {
+    const inp = el.querySelector('input'), v = macroValue(patch, ms[el.dataset.macro]);
+    if (inp !== document.activeElement && v !== null) inp.value = Math.round(v * 1000);
+  }
+}
+// Settings changed from outside their own sliders (a macro, a knob): to the synth and the page.
+function applyChanges(list) {
+  for (const [id, key, val] of list) {
+    const m = modOf(id), spec = paramOf(m.type, key);
+    synth.setParam(id, key, val);
+    refreshShape(m);
+    const row = document.querySelector(`.prm[data-target="${id}.${key}"]`);
+    if (row) { row.querySelector('input').value = Math.round(toSlider(spec, val) * 1000); row.querySelector('.val').textContent = formatValue(spec, val); }
+  }
+  changed({ coalesce: true });
+}
+$('#macros').addEventListener('input', e => {
+  const name = e.target.closest('.macro')?.dataset.macro;
+  if (name && e.target.dataset.mact === 'value') applyChanges(setMacro(patch, name, e.target.value / 1000));
+});
+$('#macros').addEventListener('click', e => {
+  const el = e.target.closest('[data-mact]'), name = e.target.closest('.macro')?.dataset.macro;
+  if (!el || !name || el.dataset.mact === 'value') return;
+  const i = +el.dataset.i;
+  switch (el.dataset.mact) {
+    case 'knob':
+      if (knobLearn === name) { setKnob(name, null); knobLearn = null; toast(`No knob turns ${name} now.`); } else { knobLearn = name; macroPick = null; toast('Turn the knob on your controller.'); }
+      renderModules();
+      return;
+    case 'add':
+      macroPick = macroPick === name ? null : name;
+      knobLearn = null; learn = false; learnTarget = null;
+      if (macroPick) toast('Click the slider of the setting this macro should move.');
+      renderModules();
+      return;
+    case 'auto': delete patch.macros[name]; if (!Object.keys(patch.macros).length) delete patch.macros; break;
+    case 'del': ownMacro(name).splice(i, 1); break;
+    case 'lo': case 'hi': {
+      const t = ownMacro(name)[i], [id, key] = t.to.split('.'), now = modOf(id).params[key];
+      if (now === (el.dataset.mact === 'lo' ? t.hi : t.lo)) { toast('Low and high can\'t be the same: move the setting first.'); return; }
+      t[el.dataset.mact] = now;
+      break;
+    }
+    default: return;
+  }
+  changed();
+  renderMacros();
+});
+addEventListener('storage', e => { if (e.key === 'mkxl.knobs') renderMacros(); }); // set in another tab
 
 // ---- the patch diagram ----
 
@@ -1196,6 +1300,7 @@ function removeModule(id) {
   patch.audio = patch.audio.filter(c => c.from !== id && c.to !== id);
   patch.mod = patch.mod.filter(c => c.from !== id && !c.to.startsWith(`${id}.`));
   for (const [k, t] of Object.entries(patch.cc)) if (t.startsWith(`${id}.`)) delete patch.cc[k];
+  dropMacroTargets(id);
   if (viewSel?.id === id) viewSel = null;
   changed({ rebuild: true });
   renderModules();
@@ -1358,6 +1463,16 @@ function choiceHTML(spec, v, attrs, help) {
     `<button ${attrs} data-v="${esc(c)}" class="${c === v ? 'on' : ''}">${esc(c)}</button>`).join('')}</span></div>`;
 }
 
+// A choice made: a button of the row clicked, or a pick from the menu.
+function setChoice(el) {
+  const m = modOf(el.dataset.id);
+  m.params[el.dataset.key] = el.dataset.v;
+  // Some settings (an oscillator's wave, a filter's slope...) change which nodes a note uses.
+  const structural = !!paramOf(m.type, el.dataset.key)?.rebuild;
+  if (!structural) synth.setParam(m.id, el.dataset.key, el.dataset.v);
+  changed({ rebuild: structural });
+  renderModules();
+}
 function routeChange(el) {
   // A slider let go that other settings depend on (a step sequence's Steps: how many step sliders
   // show): redraw, now the drag is over.
@@ -1366,7 +1481,11 @@ function routeChange(el) {
     if (m && rows !== undefined && rows !== visibleParams(m).length && !m.zones) { renderModules(); renderView(); }
     return false;
   }
-  if (el.tagName === 'SELECT' && (el.dataset.act === 'choice' || el.dataset.act === 'rack-choice')) { el.dataset.v = el.value; routeClick(el); return true; }
+  if (el.tagName === 'SELECT' && (el.dataset.act === 'choice' || el.dataset.act === 'rack-choice')) {
+    el.dataset.v = el.value;
+    if (el.dataset.act === 'choice') setChoice(el); else rackClick(el);
+    return true;
+  }
   if (el.dataset.act === 'rack-add' && el.value) {
     const m = modOf(el.dataset.id);
     m.rack.modules.push({ type: el.value, params: defaultParams(el.value) });
@@ -1459,8 +1578,23 @@ $('#modules').addEventListener('click', e => {
   const el = e.target.closest('[data-act]');
   // Learning: clicking a setting picks it as the target for the next knob turned.
   const row = e.target.closest('.prm[data-target]');
+  if (macroPick && row) {
+    const [id, key] = row.dataset.target.split('.'), m = modOf(id), spec = paramOf(m.type, key), list = ownMacro(macroPick), now = m.params[key];
+    if (spec.rebuild) { toast('That setting rebuilds the sound when it changes, so a macro can\'t move it.'); return; }
+    if (list.some(t => t.to === row.dataset.target)) toast('That setting is already in this macro.');
+    else {
+      // From where it is now up to its top (or, already at the top, from its bottom): adjust with ⇤ now / now ⇥.
+      list.push(now < spec.max ? { to: row.dataset.target, lo: now, hi: spec.max } : { to: row.dataset.target, lo: spec.min, hi: now });
+      changed();
+    }
+    macroPick = null;
+    renderModules();
+    return;
+  }
   if (learn && row && el?.dataset.act !== 'unlearn') { learnTarget = row.dataset.target; renderModules(); return; }
-  if (!el || routeClick(el) || rackClick(el)) return;
+  // A menu's pick arrives as a change (routeChange). A click on the menu itself is only it opening:
+  // acting on that set the setting to nothing and redrew the card, which closed the menu at once.
+  if (!el || el.tagName === 'SELECT' || routeClick(el) || rackClick(el)) return;
   switch (el.dataset.act) {
     case 'zones-clear': {
       const m = modOf(el.dataset.id);
@@ -1511,16 +1645,7 @@ $('#modules').addEventListener('click', e => {
       if (k) { m.pads[selPad(m)] = { ...k.pads[+el.dataset.n] }; padChanged(m, { play: true }); renderModules(); }
       break;
     }
-    case 'choice': {
-      const m = modOf(el.dataset.id);
-      m.params[el.dataset.key] = el.dataset.v;
-      // Some settings (an oscillator's wave, a filter's slope...) change which nodes a note uses.
-      const structural = !!paramOf(m.type, el.dataset.key)?.rebuild;
-      if (!structural) synth.setParam(m.id, el.dataset.key, el.dataset.v);
-      changed({ rebuild: structural });
-      renderModules();
-      break;
-    }
+    case 'choice': setChoice(el); break;
     case 'unlearn':
       delete patch.cc[el.dataset.cc];
       changed();
@@ -1695,6 +1820,7 @@ function unpackRack(m) {
     patch.audio.push(...ins.map(c => ({ from: c.from, to: ids[0] })), ...ids.slice(1).map((id, k) => ({ from: ids[k], to: id })), ...outs.map(c => ({ from: ids.at(-1), to: c.to })));
   } else patch.audio.push(...ins.flatMap(i => outs.map(o => ({ from: i.from, to: o.to }))));
   patch.cc = Object.fromEntries(Object.entries(patch.cc).filter(([, t]) => !t.startsWith(`${m.id}.`)));
+  dropMacroTargets(m.id);
   viewSel = null;
   changed({ rebuild: true });
   renderModules();
@@ -1795,6 +1921,7 @@ $('#panic').onclick = () => synth.allOff(true);
 $('#learn').onclick = () => {
   learn = !learn;
   learnTarget = null;
+  macroPick = knobLearn = null;
   if (learn) toast('Click a setting\'s slider, then turn a knob on your controller.');
   renderModules();
 };
@@ -1902,6 +2029,13 @@ function onCC(cc, v) {
     if (!sustain) { for (const n of sustained) synth.noteOff(n, ac.currentTime); sustained.clear(); }
     return;
   }
+  if (knobLearn && knobCC(cc)) {
+    setKnob(knobLearn, cc);
+    toast(`Knob CC ${cc} now turns ${MACROS.find(m => m[0] === knobLearn)[1]}, on every sound.`, 'ok');
+    knobLearn = null;
+    renderMacros();
+    return;
+  }
   if (learn && learnTarget) {
     for (const [k, t] of Object.entries(patch.cc)) if (t === learnTarget) delete patch.cc[k];
     patch.cc[cc] = learnTarget;
@@ -1913,17 +2047,9 @@ function onCC(cc, v) {
     return;
   }
   if (cc === 1) synth.setWheel(v / 127);
-  const target = patch.cc[cc];
-  if (!target) return;
-  const [id, key] = target.split('.'), m = modOf(id), spec = m && paramOf(m.type, key);
-  if (!spec) return;
-  const val = fromSlider(spec, v / 127);
-  m.params[key] = val;
-  synth.setParam(id, key, val);
-  refreshShape(m);
-  const row = document.querySelector(`.prm[data-target="${target}"]`);
-  if (row) { row.querySelector('input').value = Math.round(toSlider(spec, val) * 1000); row.querySelector('.val').textContent = formatValue(spec, val); }
-  changed({ coalesce: true });
+  // A macro's knob (set once for every sound, core/knobs.js), else a setting this sound learned.
+  const list = turnKnob(patch, cc, v, macroForCC);
+  if (list) applyChanges(list);
 }
 let ledTimer = null;
 function flashLed() {

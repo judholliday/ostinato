@@ -26,6 +26,7 @@ Serves the editor on http://localhost:8765 (Web MIDI needs a localhost origin) a
   GET  /api/sequences, POST /api/sequences, POST /api/sequences/delete
                      sequencer songs, stored as JSON in sequences/ (files are read as /sequences/<file>)
   POST /api/pattern  have the AI write sequencer patterns for one track; streams like /api/design
+  POST /api/song     have the AI write a whole new song (tracks, patterns, sections); streams the same way
   GET  /api/patterns, POST /api/patterns, POST /api/patterns/delete
                      the user's saved patterns (the sequencer's library), one JSON per pattern in my-patterns/
   GET  /api/clips, POST /api/clips, POST /api/clips/delete
@@ -73,6 +74,8 @@ PRESET_EXTS = ('.mkxl_all', '.mkxlp_all', '.syx')
 DESIGN_TIMEOUT = 360  # seconds
 PATTERN_TIMEOUT = 240
 PATTERN_PROMPT = ROOT / 'tools' / 'pattern_prompt.md'
+SONG_PROMPT = ROOT / 'tools' / 'song_prompt.md'
+SONG_TIMEOUT = 600
 
 DESIGN_ITEM = {
     'type': 'object',
@@ -118,6 +121,50 @@ def design_schemas(n):
     def convert(answer):
         return {'variations': [to_map(i) for i in answer['variations']]} if n > 1 else to_map(answer)
     return wrap(DESIGN_ITEM), wrap(API_DESIGN_ITEM), convert
+
+
+SONG_SCALES = ['major', 'minor', 'dorian', 'phrygian', 'mixolydian', 'harmonic minor', 'minor pentatonic', 'major pentatonic', 'blues']
+SONG_ROLES = ['drums', 'bass', 'lead', 'chords', 'pad', 'arp']
+
+
+def song_schema():
+    """A whole song: tempo, key, chords, tracks (each with a sound and one to three patterns) and
+    sections. The page checks it again (js/seq/newsong.js songFromAnswer)."""
+    step = {
+        'type': 'object',
+        'properties': {
+            'i': {'type': 'integer', 'minimum': 0, 'maximum': 63},
+            'notes': {'type': 'array', 'items': {'type': 'integer', 'minimum': 0, 'maximum': 127}, 'minItems': 1, 'maxItems': 6},
+            'vel': {'type': 'integer', 'minimum': 1, 'maximum': 127},
+            'gate': {'type': 'integer', 'minimum': 1, 'maximum': 100},
+            'len': {'type': 'integer', 'minimum': 1, 'maximum': 64},
+        },
+        'required': ['i', 'notes', 'vel', 'gate', 'len'],
+    }
+    pattern = {'type': 'object', 'required': ['name', 'length', 'steps'], 'properties': {
+        'name': {'type': 'string', 'enum': ['A', 'B', 'C']},
+        'length': {'type': 'integer', 'enum': [16, 32, 64]},
+        'steps': {'type': 'array', 'items': step, 'maxItems': 64}}}
+    track = {'type': 'object', 'required': ['name', 'role', 'sound', 'follow', 'patterns'], 'properties': {
+        'name': {'type': 'string'},
+        'role': {'type': 'string', 'enum': SONG_ROLES},
+        'sound': {'type': 'string'},
+        'follow': {'type': 'string', 'enum': ['none', 'move', 'fit']},
+        'patterns': {'type': 'array', 'items': pattern, 'minItems': 1, 'maxItems': 3}}}
+    section = {'type': 'object', 'required': ['name', 'bars', 'plays'], 'properties': {
+        'name': {'type': 'string'},
+        'bars': {'type': 'integer', 'minimum': 1, 'maximum': 16},
+        'plays': {'type': 'array', 'items': {'type': 'string', 'enum': ['A', 'B', 'C', '-']}, 'maxItems': 8}}}
+    return {'type': 'object', 'required': ['title', 'summary', 'bpm', 'swing', 'key', 'scale', 'chords', 'tracks', 'sections'], 'properties': {
+        'title': {'type': 'string'},
+        'summary': {'type': 'string'},
+        'bpm': {'type': 'integer', 'minimum': 50, 'maximum': 200},
+        'swing': {'type': 'integer', 'minimum': 50, 'maximum': 66},
+        'key': {'type': 'string', 'enum': ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B']},
+        'scale': {'type': 'string', 'enum': SONG_SCALES},
+        'chords': {'type': 'string'},
+        'tracks': {'type': 'array', 'items': track, 'minItems': 1, 'maxItems': 8},
+        'sections': {'type': 'array', 'items': section, 'minItems': 1, 'maxItems': 12}}}
 
 
 def pattern_schema(n, names, pool):
@@ -925,6 +972,17 @@ class Handler(SimpleHTTPRequestHandler):
             finally:
                 pattern_lock.release()
             return
+        if self.path == '/api/song':
+            ready, problem = providers.available()
+            if not ready:
+                return self._json(503, {'error': problem})
+            if not pattern_lock.acquire(blocking=False):
+                return self._json(409, {'error': 'The AI is already writing a pattern or a song. Wait for it to finish.'})
+            try:
+                self._song(req)
+            finally:
+                pattern_lock.release()
+            return
         if self.path != '/api/design':
             return self._json(404, {'error': 'not found'})
         try:
@@ -985,6 +1043,28 @@ class Handler(SimpleHTTPRequestHandler):
         out, _, error = providers.run({
             'system_file': PATTERN_PROMPT, 'prompt': prompt, 'schema': pattern_schema(n, names, bool(req.get('pool'))),
             'cwd': work, 'timeout': PATTERN_TIMEOUT, 'no_result': 'The AI did not return a pattern.'}, send)
+        send({'type': 'error', 'text': error} if error else {'type': 'result', 'output': out})
+
+    def _song(self, req):
+        """Writes a whole new song for the Sequencer's New song dialog: the page sends what was
+        typed, the dialog's plan (genre, line-up) and the names of the sounds there are."""
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/x-ndjson')
+        self.end_headers()
+        send = self._sender()
+        prompt = (
+            f"<request>\n{str(req.get('message') or '').strip()[:2000] or '(nothing typed: go by the plan below)'}\n</request>\n\n"
+            "The dialog's plan (the genre and line-up chosen there; what the request asks for comes first):\n"
+            f"{json.dumps(req.get('plan') or {}, separators=(',', ':'))[:8000]}\n\n"
+            'The sounds there are, by type (name a sound exactly as written here):\n'
+            f"{json.dumps(req.get('sounds') or {}, separators=(',', ':'))[:30000]}\n"
+        )
+        work = AI / 'patterns'  # an empty folder, so Claude Code picks up no project files or settings
+        work.mkdir(parents=True, exist_ok=True)
+        send({'type': 'step', 'text': 'Writing the song'})
+        out, _, error = providers.run({
+            'system_file': SONG_PROMPT, 'prompt': prompt, 'schema': song_schema(),
+            'cwd': work, 'timeout': SONG_TIMEOUT, 'no_result': 'The AI did not return a song.'}, send)
         send({'type': 'error', 'text': error} if error else {'type': 'result', 'output': out})
 
     def _design(self, message, req):

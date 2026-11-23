@@ -684,6 +684,7 @@ export function normalizePatch(raw, { nested = false } = {}) {
     const n = Number(k), [id, key] = String(v).split('.');
     if (Number.isInteger(n) && n >= 0 && n <= 119 && byId.has(id) && paramOf(byId.get(id).type, key)?.kind === 'num') cc[n] = `${id}.${key}`;
   }
+  const macros = cleanMacros(raw.macros, byId);
   const clampN = (v, lo, hi, d) => (Number.isFinite(Number(v)) ? Math.min(hi, Math.max(lo, Number(v))) : d);
   const patch = {
     format: FORMAT, version: VERSION,
@@ -700,6 +701,7 @@ export function normalizePatch(raw, { nested = false } = {}) {
     ...(cleanArp(raw.arp) ? { arp: cleanArp(raw.arp) } : {}),
     volume: clampN(raw.volume, 0, 1, 0.8),
     modules, audio, mod, cc,
+    ...(macros ? { macros } : {}),
   };
   if (!audio.some(c => c.to === 'out')) notes.push('Nothing is connected to the output, so it makes no sound.');
   return { patch, notes };
@@ -744,6 +746,105 @@ export const toSlider = (spec, v) => (spec.curve === 'log'
   ? Math.log(v / spec.min) / Math.log(spec.max / spec.min) : (v - spec.min) / (spec.max - spec.min));
 export const fromSlider = (spec, x) => cleanValue(spec, spec.curve === 'log'
   ? spec.min * (spec.max / spec.min) ** x : spec.min + x * (spec.max - spec.min));
+
+// ---- macros: Tone, Mood and Shape ----
+//
+// Three knobs every sound has, so a controller's knobs can be set up once (core/knobs.js) and do
+// something sensible on whatever sound is playing. A macro moves up to four settings, each between
+// its own low and high value:
+//
+//   patch.macros = { tone: [{ to: '<id>.<param>', lo, hi }], mood: [...], shape: [...] }
+//
+// A macro the patch doesn't define is automatic (autoMacros): Tone = brightness (the filter's
+// cutoff two octaves either way, a piano's hammer, FM depth…), Mood = how much of its reverb or
+// other space, Shape = how slowly it starts (or, where there's no attack to speak of, how long it
+// rings or how far out of tune). A macro's position isn't stored: it is wherever its first
+// setting is between low and high, so it is always true to the sound.
+export const MACROS = [['tone', 'Tone'], ['mood', 'Mood'], ['shape', 'Shape']];
+export const MAX_MACRO_TARGETS = 4;
+const macroSpec = (byId, to) => { const [id, key] = String(to).split('.'), m = byId.get(id), spec = m && paramOf(m.type, key); return spec?.kind === 'num' && !spec.rebuild ? { m, spec } : null; };
+
+function cleanMacros(raw, byId) {
+  if (!raw || typeof raw !== 'object') return null;
+  const out = {};
+  for (const [name] of MACROS) {
+    if (!Array.isArray(raw[name])) continue;
+    const list = [];
+    for (const t of raw[name]) {
+      const f = macroSpec(byId, t?.to);
+      if (!f || list.length >= MAX_MACRO_TARGETS || list.some(x => x.to === t.to)) continue;
+      const v = x => (Number.isFinite(Number(x)) ? Math.min(f.spec.max, Math.max(f.spec.min, Number(x))) : null);
+      const lo = v(t.lo), hi = v(t.hi);
+      if (lo === null || hi === null || lo === hi) continue;
+      list.push({ to: t.to, lo, hi });
+    }
+    out[name] = list;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+// Ranges don't depend on where the settings are now, so an automatic macro stays the same macro
+// as it's turned.
+export function autoMacros(patch) {
+  const on = patch.modules.filter(m => !m.off), all = type => on.filter(m => m.type === type);
+  const t = (m, key, lo, hi) => { const spec = paramOf(m.type, key), c = (v, d) => Math.min(spec.max, Math.max(spec.min, v ?? d)); return { to: `${m.id}.${key}`, lo: c(lo, spec.min), hi: c(hi, spec.max) }; };
+  const first = (...tries) => { for (const [type, make] of tries) { const ms = all(type).flatMap(make).filter(Boolean); if (ms.length) return ms.slice(0, MAX_MACRO_TARGETS); } return []; };
+  // An FM operator is a carrier when it doesn't feed another operator.
+  const carrier = m => !patch.audio.some(c => c.from === m.id && on.some(x => x.id === c.to && x.type === 'fmop'));
+  const fed = m => patch.audio.some(c => c.to === m.id && on.some(x => x.id === c.from && x.type === 'fmop')); // another operator modulates it
+  return {
+    // Brightness, wherever the sound keeps it; failing that, what colours it most.
+    tone: first(['filter', m => (m.params.type === 'lowpass' ? t(m, 'cutoff', 60, 18000) : null)], ['piano', m => t(m, 'hardness', 0.2, 1)], ['string', m => t(m, 'brightness')],
+      ['lpg', m => t(m, 'open')], ['fmop', m => (fed(m) ? t(m, 'fm', 0, 6) : null)], ['resonator', m => t(m, 'bright')], ['drums', m => t(m, 'tone')],
+      ['filter', m => t(m, 'cutoff', 60, 18000)], ['vowel', m => t(m, 'vowel')], ['organ', m => [t(m, 'bar7'), t(m, 'bar8'), t(m, 'bar9')]],
+      ['shaper', m => t(m, 'drive', 1, 20)], ['drive', m => t(m, 'amount')], ['eq', m => t(m, 'high', -12, 12)], ['crusher', m => t(m, 'bits', 16, 3)], ['ring', m => t(m, 'mix')],
+      ['delay', m => t(m, 'tone')], ['shimmer', m => t(m, 'tone')], ['reverb', m => t(m, 'damping', 1, 0)]),
+    // Space: how much of its reverb or other effect; a dry sound gets its most characterful setting.
+    mood: first(...['reverb', 'shimmer', 'delay', 'spectral', 'grains', 'chorus', 'phaser', 'flanger', 'soundboard'].map(type => [type, m => t(m, 'mix', 0, type === 'delay' ? 0.6 : 0.8)]),
+      ['tremolo', m => t(m, 'depth')], ['filter', m => t(m, 'resonance', 0, 14)], ['vowel', m => t(m, 'resonance')], ['drums', m => t(m, 'tune', -7, 7)],
+      ['granular', m => t(m, 'spread')], ['string', m => t(m, 'position')], ['fmop', m => (carrier(m) ? t(m, 'release', 0.02, 4) : null)], ['amp', m => t(m, 'release', 0.02, 4)]),
+    // How it starts: slow attack; where there's none to slow, how long it rings or how far out of tune.
+    shape: first(['amp', m => t(m, 'attack', 0.001, 2)], ['lpg', m => t(m, 'decay')], ['piano', m => t(m, 'detune', 0, 20)], ['string', m => t(m, 'decay', 0.3, 12)],
+      ['resonator', m => t(m, 'decay', 0.1, 10)], ['drums', m => t(m, 'decay')], ['fmop', m => (carrier(m) ? t(m, 'attack', 0.001, 2) : null)], ['granular', m => t(m, 'size')], ['organ', m => t(m, 'click')]),
+  };
+}
+// A patch's three macros: its own where it defines them, automatic otherwise.
+export function macrosOf(patch) {
+  const auto = autoMacros(patch);
+  return Object.fromEntries(MACROS.map(([name]) => [name, patch.macros?.[name] ?? auto[name]]));
+}
+const byIdOf = patch => new Map(patch.modules.map(m => [m.id, m]));
+// Where a macro is, 0–1 (null: it moves nothing).
+export function macroValue(patch, list) {
+  const f = list?.length ? macroSpec(byIdOf(patch), list[0].to) : null;
+  if (!f) return null;
+  const a = toSlider(f.spec, list[0].lo), b = toSlider(f.spec, list[0].hi);
+  return Math.min(1, Math.max(0, (toSlider(f.spec, f.m.params[f.spec.key]) - a) / (b - a)));
+}
+// Moves a macro to x (0–1): sets its settings in the patch and returns them as [[id, key, value]]
+// for the synth (setParam).
+export function setMacro(patch, name, x) {
+  const byId = byIdOf(patch), out = [];
+  for (const t of macrosOf(patch)[name] || []) {
+    const f = macroSpec(byId, t.to);
+    if (!f) continue;
+    const a = toSlider(f.spec, t.lo), b = toSlider(f.spec, t.hi);
+    f.m.params[f.spec.key] = fromSlider(f.spec, a + Math.min(1, Math.max(0, x)) * (b - a));
+    out.push([f.m.id, f.spec.key, f.m.params[f.spec.key]]);
+  }
+  return out;
+}
+// A controller knob (CC) turned while this sound plays: the macro the knob is set to (macroOf(cc),
+// from core/knobs.js), else a setting the sound itself learned (patch.cc). Returns the changes
+// as setMacro does, or null when the knob does nothing here.
+export function turnKnob(patch, cc, v, macroOf) {
+  const name = macroOf?.(cc);
+  if (name) { const out = setMacro(patch, name, v / 127); return out.length ? out : null; }
+  const f = patch.cc?.[cc] ? macroSpec(byIdOf(patch), patch.cc[cc]) : null;
+  if (!f) return null;
+  f.m.params[f.spec.key] = fromSlider(f.spec, v / 127);
+  return [[f.m.id, f.spec.key, f.m.params[f.spec.key]]];
+}
 
 // ---- starting points ----
 

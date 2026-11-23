@@ -4,7 +4,7 @@
 // instrument: 'synth' (Ostinato Synth, the Lab's engine) or a device id ('xl'); sound: as in
 // core/sounding.js ({ kind: 'lab', name, patch } or { kind: 'xl', name, data }).
 // Types are one vocabulary for all instruments (XL types like "Pluck & Stab" become "Pluck").
-import { FACTORY, typeOf } from '../lab/sounds.js';
+import { FACTORY, typeOf, COLLECTIONS } from '../lab/sounds.js';
 import { storage } from './storage.js';
 import { DEVICES } from './devices.js';
 import { STATIC } from './mode.js';
@@ -26,6 +26,16 @@ export async function synthSounds() {
     ...FACTORY.map(p => ({ key: `synth:f:${p.name}`, instrument: 'synth', name: p.name, type: typeOf(p), bank: 'Factory', mine: false,
       sound: { kind: 'lab', name: p.name, patch: p } })),
   ];
+}
+
+// Collections of Ostinato Synth sounds, yours first: [{ key, title, mine, has(entry) }].
+export async function soundCollections() {
+  let mine = [];
+  try { mine = (await storage.list('instruments')).filter(x => x.patch?.kind === 'collection'); } catch { /* none */ }
+  const of = (key, title, own, sounds) => ({ key, title, mine: own,
+    has: e => e.instrument === 'synth' && sounds.some(x => x.name === e.name && !!x.mine === !!e.mine) });
+  return [...mine.map(x => of(`m:${x.file}`, x.patch.title || x.name, true, x.patch.sounds || [])),
+    ...COLLECTIONS.map(c => of(`f:${c.title}`, c.title, false, c.sounds))];
 }
 
 // A device's sounds (the XL's presets and My Sounds), loaded once per page; none in the travel

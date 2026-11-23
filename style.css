@@ -637,27 +637,43 @@ p.set-hint { grid-column: auto; }
 .nav-badge[hidden] { display: none; }
 
 /* The sound picker (core/soundpicker.js) */
-.sound-picker { position: fixed; z-index: 50; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; background: var(--panel);
+.sound-picker { position: fixed; z-index: 50; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; background: var(--panel);
   border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 12px 32px rgba(0, 0, 0, .35); }
-.sp-head { display: flex; align-items: center; gap: 6px; }
-.sp-head .spacer { flex: 1; }
-.sp-search { width: 100%; }
-.sp-chips { display: flex; flex-wrap: wrap; gap: 4px; }
-.sp-chips .chip { padding: 2px 8px; font-size: 11px; border-radius: 10px; background: var(--panel-2); }
-.sp-chips .chip span { color: var(--muted); }
-.sp-chips .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
-.sp-chips .chip.on span { color: inherit; opacity: .8; }
-.sp-list { flex: 1; min-height: 120px; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; outline: none; }
-.sp-group { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 8px 0 2px; }
+.sp-head { display: flex; align-items: center; gap: 10px; }
+.sp-head b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; }
+.sp-search { flex: 1 1 160px; min-width: 120px; }
+.sp-insts { display: flex; flex-wrap: wrap; gap: 4px; }
+.sp-insts[hidden] { display: none; }
+.sp-insts .chip { padding: 2px 8px; font-size: 11px; border-radius: 10px; background: var(--panel-2); }
+.sp-insts .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.sp-body { flex: 1; min-height: 0; display: flex; gap: 10px; }
+.sp-side { flex: 0 0 178px; overflow-y: auto; display: flex; flex-direction: column; gap: 3px; padding-right: 4px; }
+.sp-side h4 { margin: 8px 0 2px; font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; }
+.sp-tile { display: grid; grid-template-columns: 22px 1fr auto; column-gap: 8px; align-items: center; text-align: left; flex: none;
+  padding: 5px 8px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; box-shadow: none; }
+.sp-tile svg { width: 22px; height: 22px; fill: none; stroke: var(--accent); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.sp-tile b { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.sp-tile span { font-size: 11px; color: var(--muted); }
+.sp-tile:hover, .sp-tile:focus-visible { border-color: var(--accent); outline: none; }
+.sp-tile.on { border-color: var(--accent); background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+.sp-list { flex: 1; min-width: 0; overflow-y: auto; outline: none; padding-right: 2px; }
+.sp-group { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 10px 0 4px; position: sticky; top: 0; background: var(--panel); padding: 2px 0; z-index: 1; }
+.sp-group span { opacity: .7; }
 .sp-group:first-child { margin-top: 0; }
-.sp-row { display: flex; align-items: baseline; gap: 8px; text-align: left; border: 0; background: transparent; padding: 4px 8px; border-radius: 6px; font-size: 13px; }
-.sp-row .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sp-row .note { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 55%; }
+.sp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(164px, 1fr)); gap: 2px 6px; }
+.sp-row { display: flex; align-items: baseline; gap: 6px; text-align: left; border: 0; background: transparent; padding: 5px 8px; border-radius: 6px; font-size: 13px; min-width: 0; }
+.sp-row .nm { flex: 1 1 auto; min-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sp-row .note { flex: 0 1 auto; min-width: 0; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sound-picker.mixed .sp-grid { grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
 .sp-row:hover { background: var(--panel-2); }
 .sp-row.on { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); font-weight: 600; }
 .sp-row.silent .nm { color: var(--muted); }
 .sp-empty { padding: 6px 0; }
-.sp-foot { font-size: 11px; }
+.sp-foot { font-size: 11px; margin: 0; }
+/* A narrow window: the left side becomes rows of tiles across the top. */
+.sound-picker.narrow .sp-body { flex-direction: column; }
+.sound-picker.narrow .sp-side { flex: 0 0 auto; max-height: 124px; flex-direction: row; flex-wrap: wrap; align-content: flex-start; }
+.sound-picker.narrow .sp-side h4 { flex-basis: 100%; margin: 2px 0 0; }
 .sound-btn-pick { max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* the spectrogram editor (core/spectroedit.js), on any page */

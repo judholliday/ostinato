@@ -1,6 +1,6 @@
 # Ostinato
 
-Build sounds, record them and sequence them, in the browser. Design sounds in the **Sound Lab**, write and loop patterns in the **Sequencer** (with AI ideas, chance, ratchets and controller lanes), and **Capture** everything you play, with the sound you played it on, then pick out the parts worth keeping as clips. Audio comes in from an interface such as a Focusrite Scarlett, or straight from Ostinato itself. It runs on this Mac with a small local server, or as a [travel version](#travel-version-no-server-works-offline) on any computer with Chrome or Edge.
+Build sounds, record them and sequence them, in the browser. Design sounds in the **Sound Lab**, build up loops by playing in the **Jam** tab, write and arrange patterns in the **Sequencer** (with AI ideas, chance, ratchets and controller lanes), and **Capture** everything you play, with the sound you played it on, then pick out the parts worth keeping as clips. Audio comes in from an interface such as a Focusrite Scarlett, or straight from Ostinato itself. It runs on this Mac with a small local server, or as a [travel version](#travel-version-no-server-works-offline) on any computer with Chrome or Edge.
 
 Hardware synths plug in under **Instruments**. The first is the **microKORG XL** (Ostinato began as a replacement for Korg's old Sound Editor, which no longer runs on current macOS), supported in depth: a full sound editor, an AI sound designer, factory and converted preset libraries, and XL tracks in the sequencer. It talks to the synth over USB using the SysEx protocol in Korg's official *microKORG XL MIDI Implementation*.
 
@@ -44,7 +44,7 @@ The editor finds the synth automatically and loads the current program. The XL a
 
 ## Sequencer
 
-Switch between **Sequencer**, **Sound Lab**, **Capture** and **Instruments** at the top of any page (or open http://localhost:8765/#sequencer). All stay running, so the sequencer keeps playing while you edit sounds, and Capture keeps capturing. It plays patterns to the XL, your other MIDI gear, or a built-in test sound on the computer.
+Switch between **Sequencer**, **Jam**, **Sound Lab**, **Capture** and **Instruments** at the top of any page (or open http://localhost:8765/#sequencer). All stay running, so the sequencer keeps playing while you edit sounds, and Capture keeps capturing. It plays patterns to the XL, your other MIDI gear, or a built-in test sound on the computer.
 
 - **Tracks** (up to 8): each has its own output and MIDI channel, four patterns (A–D), a step rate (1/32 to 1/4, including triplets), mute (M) and solo (S), and a **Vol** slider. For the computer sound it sets the track's loudness (100 is normal; above that boosts up to 4×); for MIDI gear it sends MIDI Volume (CC 7) when you move it, and at Play if it isn't at the default 100. Choose **Computer (test sound)** as the output to hear a track without any instruments connected; its **Sound** can be Bass, Pluck, Pad, Keys or **Drums** (a synthesised kit on the standard General MIDI drum notes, so library drum patterns play on it). Drum tracks show drum names (Kick, Snare, Hat…) on their steps.
 - **Drum tracks** (named like "Drums", or using the Drums sound) show a drum-machine grid instead: one row per drum, one column per step. Click or drag along a row to add or remove hits, ⇧-click a hit to accent it, click a drum's name to hear it, and **+ Add a drum** for more rows. Click a step number to open that step in the editor, which shows a kit of pads instead of a keyboard. Drums hitting on the same step share its velocity.
@@ -94,6 +94,32 @@ The same app runs as a plain website (e.g. on GitHub Pages) in Chrome or Edge, w
 - **⇅ Transfer** (top bar, on every page, home or travel) moves songs, Lab instruments, saved patterns and clips: **Export** where you've been working, **Import** the file where you're going. Songs and instruments replace ones with the same name; patterns and clips already there aren't added twice. Recordings travel separately: download them (⬇).
 - **It works offline** once it has been opened online once (for a plane), and picks up changes when you're back online.
 - **Not available:** the XL Sound Editor (it needs the synth) and the AI features (they need the server). A MIDI keyboard such as the MPK mini works if the computer allows USB MIDI.
+
+## Jam
+
+The **Jam** tab is a looper you play: no arming, no count-in.
+
+- **Layers:** each has its own sound (click its name to choose one) and level. Click a layer, or press **1**–**8**, and your keyboard plays it.
+- **Loop** (the yellow key, or **Enter**): what you just played on the layer starts repeating. Its light, and the layer's, are on while something is waiting to be looped. With nothing running, your first loop sets the tempo, and Loop marks where it starts again. Once the clock is running, loops are cut to whole bars, so a press a little late or early still gives what you meant.
+- **New loops sit in the longest one:** once something is looping, a new loop is as long as the longest loop running, and what you played comes back exactly where it fell against it, with the rest silent. Only the phrase you just played is taken: a key you tried on the layer earlier isn't part of it. Start anywhere in the loop; play on past the loop point and the end wraps round to the beginning; play for longer than the longest loop and yours is twice as long. Switch **New loops** to **As long as played** for a loop that runs from the bar you started in to the bar where you pressed (a two-bar riff repeating over a four-bar loop).
+- **Stack:** play something else on the same layer and press Loop again to put another loop on top. Each is drawn on its layer with a playhead; **✕** on a loop removes it.
+- **Clear** (orange, or **Backspace**): forgets what's waiting; with nothing waiting, removes the layer's newest loop. **M** mutes a layer's loops while you carry on playing it. **⌘Z** undoes anything.
+- **Timing:** every loop remembers exactly what you played, and how tightly it's put on the grid is a setting on the loop. Click a loop (the one you just made is already selected) and choose **As played**, **Light** (notes close to a grid line go onto it, the rest stay) or **Tight** (every note onto the grid), and the grid: sixteenths, eighths, triplets or thirty-seconds. **Q** steps through them. Nothing is lost: As played always brings your playing back. The **Timing** key in the top bar sets what new loops start with (on = Light, off = As played). **Click** is a metronome; switching it on starts the clock so you can play to it.
+- **Moments:** **+ Save moment** keeps every layer's loops as they are now. Save a few as the jam grows, then click one (or **⇧1**–**⇧9**, **←** **→**) to go to it on the next bar, like sections of a song.
+- **→ Sequencer** makes a song of the jam: a track per layer with its sound, a section per moment (then what's looping now, if you haven't saved it as one), and a pattern for each different set of loops a layer has. Stacked loops become one pattern, long enough for them all to come round; loose timing is kept as each note's offset; a part that needs them gets thirty-second or triplet steps. The song is new and unsaved, the jam is unchanged, and it's one-way.
+- **Pads** (top bar): set pads or buttons on your controller to Loop, Clear, Play / stop, Mute, layers, moments, Click and Undo. Click an action, then press the pad; click an action twice to clear it. A pad can send a note, a controller or a program change, and is told apart from the keys by its MIDI channel (the MPK mini's pads are on channel 10), so a pad set here no longer plays the layer.
+- **Save** keeps the jam (layers, sounds, loops, moments) with your sounds; **Open…** brings one back. Opening or starting another never asks: Undo returns to the one you had.
+
+Starting the jam stops the Sequencer, and the other way round. **Tone**, **Mood** and **Shape** above the layers change the selected layer's sound (see Macros, below). Loops are 4/4.
+
+## Macros: Tone, Mood and Shape
+
+Every Ostinato Synth sound has three macros, so the same three knobs on your controller do something useful on whatever is playing: **Tone** (brighter or darker), **Mood** (more or less of its reverb or other space) and **Shape** (how slowly it starts, or how long it rings).
+
+- **Knobs:** each macro shows the controller knob that turns it (CC 70, 71 and 72 to begin with). Click that button and turn a knob to change it, or click twice for none. It's set once, for every sound and every tab.
+- **Where they work:** the sound open in the **Sound Lab**, the selected layer in the **Jam** tab, and the selected Computer track in the **Sequencer** (there the change is to that song's copy of the sound).
+- **What they move:** worked out from each sound ("automatic"), and shown in the Sound Lab's **Macros** strip. To make a macro your own, **+ Setting** then click any setting's slider; **⇤ now** and **now ⇥** set where the macro starts and ends from the setting's value now; **✕** takes a setting out; **Make automatic** goes back. Your macros are saved with the sound.
+- Other knobs still turn settings a sound learned with **Learn knob**, now also on Jam layers and Sequencer tracks.
 
 ## Capture
 

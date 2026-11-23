@@ -341,4 +341,38 @@ assert.ok(VOWELS.length === 5 && VOWELS.every(f => f.length === 3 && f[0] < f[1]
   let late = 0; for (let i = 39000; i < 44100; i++) late = Math.max(late, Math.abs(L[i]));
   assert.ok(late < 1e-4, 'the damper stops it (60 dB in its time)');
 }
+// Macros (Tone, Mood, Shape): automatic ones point at real settings and move them between low and
+// high; a patch's own are kept by the cleaner; knobs turn the macro they're set to, else a learned setting.
+{
+  const P = await import('../js/lab/patch.js');
+  const none = { tone: [], mood: [], shape: [] };
+  for (const raw of FACTORY) {
+    const p = cleanPatch(raw), ms = P.macrosOf(p);
+    for (const [name] of P.MACROS) {
+      if (!ms[name].length) { none[name].push(p.name); continue; }
+      assert.ok(ms[name].length <= P.MAX_MACRO_TARGETS);
+      for (const x of [0, 0.37, 1]) {
+        const out = P.setMacro(p, name, x);
+        assert.equal(out.length, ms[name].length, `${p.name} ${name}`);
+        // Stepped settings land on a step, so the position comes back within a step of what was asked.
+        const [id, key] = ms[name][0].to.split('.'), spec = paramOf(p.modules.find(m => m.id === id).type, key);
+        assert.ok(Math.abs(P.macroValue(p, ms[name]) - x) < (spec.step ? 0.2 : 0.02), `${p.name} ${name} at ${x}: ${P.macroValue(p, ms[name])}`);
+      }
+      assert.deepEqual(cleanPatch(p), p, `${p.name}: still clean after ${name}`);
+    }
+  }
+  assert.ok(none.tone.length < FACTORY.length * 0.15 && none.shape.length < FACTORY.length * 0.1, `too many sounds without a macro: tone ${none.tone.length}, mood ${none.mood.length}, shape ${none.shape.length}`);
+  const p = cleanPatch({ ...STARTERS[0], cc: { 20: `${STARTERS[0].modules[0].id}.level` },
+    macros: { tone: [{ to: `${STARTERS[0].modules[0].id}.level`, lo: 0.2, hi: 0.6 }, { to: 'nope.level', lo: 0, hi: 1 }, { to: `${STARTERS[0].modules[0].id}.wave`, lo: 0, hi: 1 }], mood: [], junk: [] } });
+  const id = p.modules[0].id;
+  assert.deepEqual(p.macros, { tone: [{ to: `${id}.level`, lo: 0.2, hi: 0.6 }], mood: [] }, 'own macros: bad targets dropped, an empty one kept (it means none)');
+  assert.deepEqual(P.macrosOf(p).mood, []);
+  assert.deepEqual(P.setMacro(p, 'tone', 0.5), [[id, 'level', 0.4]]);
+  assert.ok(Math.abs(P.macroValue(p, p.macros.tone) - 0.5) < 1e-9);
+  assert.deepEqual(P.turnKnob(p, 70, 127, cc => (cc === 70 ? 'tone' : null)), [[id, 'level', 0.6]]);
+  assert.equal(P.turnKnob(p, 20, 0, () => null)[0][2], 0, 'a knob the sound learned');
+  assert.equal(P.turnKnob(p, 21, 64, () => null), null);
+  console.log(`   macros: no Tone on ${none.tone.length}, no Mood on ${none.mood.length}, no Shape on ${none.shape.length} of ${FACTORY.length}`);
+  if (process.env.MACROS) console.log(none);
+}
 console.log(`ok — Lab patches (${FACTORY.length} factory sounds)`);

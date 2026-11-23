@@ -159,8 +159,14 @@
 .lib-head #lib-count { font-size: 11px; }
 
 #lib-search { width: 100%; }
-.lib-filters { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 6px; }
-.lib-filters select { width: 100%; min-width: 0; }
+#lib-which { width: 100%; min-width: 0; }
+.lib-types { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
+.lib-types:empty { display: none; }
+.lib-tile { display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 4px 2px 3px; min-width: 0; background: var(--panel-2); border: 1px solid var(--line); border-radius: 7px; box-shadow: none; }
+.lib-tile svg { width: 20px; height: 20px; fill: none; stroke: var(--accent); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.lib-tile span { font-size: 10px; line-height: 1.1; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-tile:hover { border-color: var(--accent); }
+.lib-tile.on { border-color: var(--accent); background: var(--accent-soft); box-shadow: inset 0 -3px 0 var(--accent); font-weight: 600; }
 .library .lib-list { flex: 1; min-height: 0; max-height: none; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; outline: none; margin: 0 -4px; padding: 0 4px; }
 .lib-group { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 4px; width: 100%; text-align: left; border: 0; border-radius: 0;
   background: var(--panel); padding: 6px 4px 3px; margin-top: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); cursor: pointer; }
@@ -247,3 +253,15 @@
 .coll-pop[hidden] { display: none; }
 .coll-pop p { margin: 0; }
 .coll-pop label { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+
+/* Macros: Tone, Mood and Shape */
+.macros { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; margin-bottom: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.macro { display: grid; grid-template-columns: 60px minmax(120px, 220px) auto 1fr; align-items: center; gap: 6px 10px; font-size: 12px; }
+.macro > label { font-weight: 700; }
+.macro input[type=range] { width: 100%; accent-color: var(--accent); }
+.macro-cc { font: 11px var(--mono); min-width: 62px; }
+.macro .learning { outline: 2px solid var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.macro-ts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.macro-t { display: inline-flex; align-items: center; gap: 4px; padding: 1px 2px 1px 8px; border: 1px solid var(--line); border-radius: 99px; background: var(--panel-2); white-space: nowrap; }
+.macro-t button { padding: 0 5px; font-size: 10px; border: 0; }
+@media (max-width: 760px) { .macro { grid-template-columns: 60px 1fr auto; } .macro-ts { grid-column: 1 / -1; } }

@@ -397,3 +397,30 @@ button.fx-off { color: var(--muted, #888); text-decoration: line-through; }
 .timeline .tl-auto .hint { position: absolute; left: 8px; top: 12px; pointer-events: none; }
 .timeline .auto-add { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; padding: 2px 0; }
 .timeline .auto-add input[type=number] { width: 52px; }
+
+/* The New song dialog (js/seq/newsongui.js) */
+.ns-back { position: fixed; inset: 0; z-index: 40; background: rgba(0, 0, 0, .45); display: flex; align-items: flex-start; justify-content: center; padding: 24px 12px; overflow-y: auto; }
+.ns { width: 720px; max-width: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 16px 40px rgba(0, 0, 0, .45); padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
+.ns-head { display: flex; align-items: center; gap: 8px; font-size: 16px; }
+.ns .spacer { flex: 1; }
+.ns h4 { margin: 8px 0 0; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; }
+.ns h4 .hint { text-transform: none; letter-spacing: 0; font-weight: 400; margin-left: 6px; }
+.ns-warn { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border: 1px solid var(--warn); border-radius: 8px; font-size: 12px; }
+.ns-warn span { flex: 1; }
+.ns-genres { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 6px; }
+.ns-genre { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 6px 9px; text-align: left; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; box-shadow: none; }
+.ns-genre b { font-size: 13px; }
+.ns-genre span { font-size: 11px; color: var(--muted); }
+.ns-genre:hover { border-color: var(--accent); }
+.ns-genre.on { border-color: var(--accent); background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+.ns-rows { display: flex; flex-direction: column; gap: 4px; }
+.ns-row { display: grid; grid-template-columns: 22px 130px minmax(0, 1fr) auto auto; gap: 8px; align-items: center; }
+.ns-row svg { width: 22px; height: 22px; fill: none; stroke: var(--accent); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.ns-row select { width: 100%; min-width: 0; }
+.ns-sound { text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.ns-add { align-self: flex-start; margin-top: 2px; }
+.ns textarea { width: 100%; resize: vertical; min-height: 52px; font: inherit; padding: 6px 8px; }
+.ns-error { color: var(--err); font-size: 12px; }
+.ns-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.ns-status { font-size: 13px; }
+.ns-note { margin: 0; font-size: 11px; }
