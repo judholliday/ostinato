@@ -115,8 +115,8 @@ stack.
 16. **Takes as lanes**: while recording over the loop region, each pass is a thin lane under the
     track's row, lined up with the bars; picking one puts it in the cell (today's takes, shown where
     they happen). Original and Keep stay.
-17. **Loop patterns and the pattern buttons move to the Jam view**: Arrange always plays the song
-    (or its loop region); switching patterns live is the Jam's job.
+17. ~~**Loop patterns goes**~~ (built Nov 2026; the user found the switch irrelevant): Arrange always plays the song
+    (or the section on ⟳ Loop it, ⌥L); switching live is the Jam view's job. The pattern buttons went with it.
 18. **● Rec is the one way to record in Arrange**: over the loop region it makes takes; otherwise it
     writes into the cell under the playhead as now. Arm says which track.
 

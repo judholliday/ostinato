@@ -73,13 +73,8 @@
   <div class="arr-main">
     <h2 class="section-head">
       <button class="ghost collapse" id="song-col" title="Show or hide the song">▾</button> Song
-      <span class="seg-btn" id="mode">
-        <button data-m="loop" title="Each track loops its pattern; pattern buttons switch at the next bar">Loop patterns</button>
-        <button data-m="song" title="Play the song sections in order">Play song</button>
-      </span>
       <span class="hint plain" id="song-sum"></span>
     </h2>
-    <p class="loop-note" id="loop-note" hidden><b>Loop patterns:</b> each track repeats the pattern lit on its buttons (A, B…), and clicking another switches it at the next bar. The sections below aren't playing: choose <b>Play song</b> to hear them in order.</p>
     <div class="song" id="song"></div>
     <div class="tl-tools">
       <span class="add-track-wrap"><button class="ghost small" id="add-track" aria-haspopup="true">+ Add track</button>
@@ -114,7 +109,7 @@
     <p class="help tip">
       Click a track's box on the timeline to open it in the editor below; click a section's name for its settings. Right-click a box, a section or a track for what you can do with it.
       In the editor: click to add a note (drag to draw it longer), drag a note to move it, right-click a note to remove it; on a drum track click or drag along a row.
-      Keys: <kbd>Space</kbd> play/stop, <kbd>⌘C</kbd> <kbd>⌘V</kbd> copy the open box's pattern and paste it into another box, <kbd>⌘D</kbd> duplicate the selected section, <kbd>M</kbd> mute the track,
+      Keys: <kbd>Space</kbd> play/stop, <kbd>⌘C</kbd> <kbd>⌘V</kbd> copy the open box's pattern and paste it into another box, <kbd>⌘D</kbd> duplicate the selected section, <kbd>⌥L</kbd> loop it, <kbd>M</kbd> mute the track,
       <kbd>←</kbd><kbd>→</kbd> move, <kbd>↑</kbd><kbd>↓</kbd> transpose (<kbd>⇧</kbd> octave), <kbd>⌫</kbd> delete, <kbd>Esc</kbd> close a menu or the step, <kbd>1</kbd>–<kbd>8</kbd> select a track, <kbd>⌥</kbd>-scroll over the piano roll for higher or lower notes.
       With a track armed (● on its row) and the sequencer stopped, notes played on your keyboard fill in the selected step, then move to the next one.
     </p>

@@ -76,6 +76,9 @@ let song;
 let fileName = null; // the file in data/sequences/ this song was loaded from or saved to
 let dirty = false;
 const prefs = { songOpen: true, chordsOpen: false, mixOpen: false, mode: 'loop', follow: true, soundFollows: true, thru: true, clockOut: [], collapsed: [], click: 'rec', countIn: true, clickVol: 60, ...store.get('prefs', {}) };
+// Arrange always plays the song (Nov 2026): the Loop patterns switch, where each track repeated a pattern of its
+// own and the sections were ignored, is gone; ⟳ Loop it (L) repeats a section, the Jam view switches live.
+prefs.mode = 'song';
 // The performance pad's state (perfStrip below).
 const xy = { mode: PAD_MODES.includes(prefs.perfMode) ? prefs.perfMode : 'filter', hold: false, down: false, on: false, x: 0.5, y: 0.5 };
 const savePrefs = () => store.set('prefs', prefs);
@@ -1372,10 +1375,6 @@ function renderTop() {
   $('#scale-type').value = song.scale ? song.scale.type : '';
   $('#scale-root').value = song.scale ? song.scale.root : 0;
   $('#scale-root').disabled = !song.scale;
-  document.querySelectorAll('#mode button').forEach(b => b.classList.toggle('on', b.dataset.m === prefs.mode));
-  // Loop patterns: the timeline isn't what's playing, so it's dimmed and a line says what is.
-  $('#song').classList.toggle('loop-mode', prefs.mode === 'loop');
-  $('#loop-note').hidden = prefs.mode !== 'loop';
   syncFx();
 }
 
@@ -1530,11 +1529,6 @@ function edHeadHTML(ti) {
   const t = song.tracks[ti];
   const who = `<span class="dot" style="background:${COLORS[ti]}"></span><b>${esc(t.name)}</b>`;
   const takes = t.mode === 'steps' ? takesHTML(loopSec ?? songSel, ti) : '';
-  if (prefs.mode === 'loop') {
-    const playingPat = engine.playing && !live.silent[ti] ? live.pattern[ti] : null;
-    return `<div class="ed-head">${who}<span class="hgrp">${patsHTML(ti, engine.queued.get(ti), playingPat)}</span>
-      <span class="spacer"></span>${edMenusHTML(ti)}</div>${takes ? `<div class="ed-takes">${takes}</div>` : ''}`;
-  }
   const si = edSec, x = song.song[si], p = x.play[ti], fill = x.fill?.[ti];
   const others = boxShared(ti, si);
   const names = M.patternNames(t);
@@ -1562,7 +1556,7 @@ function secPanelHTML() {
       <label class="field" title="This section's time signature, or the song's">Time <select data-act="sec-meter" data-sec="${songSel}" class="${sec.meter ? 'own' : ''}">
         <option value="">${esc(song.meter)}</option>${M.METERS.filter(m => m !== song.meter).map(m => `<option ${m === sec.meter ? 'selected' : ''}>${m}</option>`).join('')}</select></label>
       <button class="small" data-act="sec-play" title="Play the song from this section (while playing: go there at the next bar)">▶ Play from here</button>
-      <button class="small${loopSec === songSel ? ' on' : ''}" data-act="sec-loop" title="Play this section over and over, e.g. while working on it">⟳ Loop it</button>
+      <button class="small${loopSec === songSel ? ' on' : ''}" data-act="sec-loop" title="Play this section over and over, e.g. while working on it (⌥L)">⟳ Loop it</button>
       <button class="ghost small" data-act="sec-dup" title="Put a copy of this section after it">Duplicate</button>
       <button class="ghost small" data-act="sec-move" data-d="-1" ${songSel ? '' : 'disabled'} title="Move it earlier">◀</button><button class="ghost small" data-act="sec-move" data-d="1" ${songSel < song.song.length - 1 ? '' : 'disabled'} title="Move it later">▶</button>
       <button class="ghost small" data-act="del-sec" ${song.song.length > 1 ? '' : 'disabled'}>Remove</button>
@@ -1625,7 +1619,7 @@ function autoHTML(total, bw) {
     <select data-act="auto-target">${Object.entries(M.AUTO_TARGETS).filter(([k]) => k !== 'cc' || hw(at)).map(([k, l]) => `<option value="${k}" ${k === autoPick.target ? 'selected' : ''}>${l}</option>`).join('')}</select>
     ${hw(at) && autoPick.target === 'cc' ? `<label class="field">CC <input type="number" data-act="auto-cc" min="1" max="119" value="${autoPick.cc}"></label>` : ''}
     <button class="small" data-act="auto-add" ${(song.auto || []).length >= M.MAX_AUTO ? 'disabled' : ''}>+ Lane</button>
-    <span class="hint tip">Plays in Play song mode. Level rides the track's level; Filter sweeps a low-pass from closed to open (hardware: CC 7, CC 74).</span></div>`;
+    <span class="hint tip">Level rides the track's level; Filter sweeps a low-pass from closed to open (hardware: CC 7, CC 74).</span></div>`;
 }
 // Lights the playing section and moves the playhead (also called on every bar).
 function paintSong() {
@@ -1747,7 +1741,7 @@ function trackHTML(ti) {
   const muted = !M.audible(song, ti), x = song.song[edSec];
   // In Play song mode the editor shows what the section plays (or its fill).
   let silent = false;
-  if (prefs.mode !== 'loop' && x) {
+  if (x) {
     const fill = x.fill?.[ti], p = edFill && fill ? fill : x.play[ti];
     if (edFill && !fill) edFill = false;
     if (p && M.hasPattern(t, p)) { if (v.pat !== p) { v.pat = p; v.page = 0; } } else silent = true;
@@ -1827,7 +1821,7 @@ function trackMenuHTML(ti) {
   </div>`;
 }
 function patMenuHTML(ti) {
-  const t = song.tracks[ti], v = views[ti], pat = viewPattern(ti), shared = prefs.mode !== 'loop' && boxShared(ti, edSec);
+  const t = song.tracks[ti], v = views[ti], pat = viewPattern(ti), shared = boxShared(ti, edSec);
   return `<div class="ed-menu pat-menu" role="menu" aria-label="Pattern ${v.pat}">
     <div class="insp-group"><h4>Pattern ${v.pat}${shared ? ` <span class="dim">(also plays in ${esc(shared.join(', '))})</span>` : ''}</h4>
       <label class="field" title="Any length from 1 to ${M.MAX_STEPS} steps${M.stepsPerBar(song.meter, M.RATES[t.rate]) ? ` (one bar of ${song.meter} = ${M.stepsPerBar(song.meter, M.RATES[t.rate])})` : ''}">Length <input type="number" data-act="len" min="1" max="${M.MAX_STEPS}" value="${pat.length}"> steps</label>
@@ -3634,19 +3628,13 @@ onSong('click', e => {
       renderSong();
       return;
     case 'sec-play': playFrom(songSel); return;
-    case 'sec-loop':
-      loopSec = loopSec === songSel ? null : songSel;
-      engine.loopSection = loopSec;
-      if (loopSec !== null) playFrom(loopSec);
-      renderSong();
-      return;
+    case 'sec-loop': toggleLoop(songSel); return;
     case 'auto-add': {
       const t = song.tracks[autoPick.ti], target = autoPick.target === 'cc' && t.out === M.COMPUTER ? 'filter' : autoPick.target;
       const lane = { ti: autoPick.ti, target, ...(target === 'cc' ? { cc: autoPick.cc } : {}), points: [] };
       song.auto ||= [];
       if (song.auto.some(l => l.ti === lane.ti && l.target === lane.target && l.cc === lane.cc)) { toast(`${t.name} already has a ${autoName(lane)} lane.`); return; }
       song.auto.push(lane);
-      if (prefs.mode !== 'song') toast('Automation plays in Play song mode.');
       break;
     }
     case 'auto-del': song.auto.splice(+el.dataset.k, 1); resetAuto(); break;
@@ -3743,12 +3731,6 @@ const setScale = () => {
 };
 $('#scale-root').onchange = setScale;
 $('#scale-type').onchange = setScale;
-document.querySelectorAll('#mode button').forEach(b => b.onclick = () => {
-  prefs.mode = b.dataset.m; savePrefs();
-  engine.setMode(prefs.mode);
-  if (prefs.mode !== 'song') resetAuto();
-  renderTop(); paintSong(); renderTracks(); // the editor's heading: pattern buttons in Loop patterns
-});
 $('#song-col').onclick = () => { prefs.songOpen = !prefs.songOpen; savePrefs(); renderSong(); };
 onSong('keydown', e => { if (e.target.dataset.act === 'sec-name' && e.key === 'Enter') e.target.blur(); });
 let songResize = null; // bar widths follow the window
@@ -3906,7 +3888,6 @@ $('#redo').onclick = redo;
 // The pattern a box shows: in Play song mode the section's (or its fill, when the editor shows it),
 // in Loop patterns the one lit on the track's buttons.
 function boxPatName(ti, si) {
-  if (prefs.mode === 'loop') return views[ti].pat;
   const x = song.song[si];
   return (edFill && si === edSec && ti === sel.t && x?.fill?.[ti]) || x?.play[ti] || null;
 }
@@ -3916,7 +3897,7 @@ function copyBox(ti, si) {
   if (!t) return;
   if (!p || !t.patterns[p]) { toast(`${t.name} is silent in ${secName(si)}: nothing to copy.`); return; }
   clipboard = M.copyPattern(t.patterns[p]);
-  clipFrom = prefs.mode === 'loop' ? `${t.name}'s pattern ${p}` : `${t.name} in ${secName(si)}`;
+  clipFrom = `${t.name} in ${secName(si)}`;
   toast(`Copied ${clipFrom}. Click another box and press ⌘V (or right-click it) to paste it there.`, 'ok');
   if (edMenu) renderTrack(sel.t);
 }
@@ -3926,12 +3907,6 @@ function pasteBox(ti, si) {
   const t = song.tracks[ti], v = views[ti];
   if (!t) return;
   if (!clipboard) { toast('Nothing copied yet: open a box and press ⌘C (or right-click it).'); return; }
-  if (prefs.mode === 'loop') {
-    t.patterns[v.pat] = M.copyPattern(clipboard);
-    changed(); renderTrack(ti);
-    toast(`Pasted ${clipFrom} over ${t.name}'s pattern ${v.pat}. ⌘Z undoes it.`, 'ok');
-    return;
-  }
   const x = song.song[si], p = x.play[ti];
   let name = p;
   if (!p || boxShared(ti, si)) {
@@ -3946,7 +3921,7 @@ function pasteBox(ti, si) {
 function clearBox(ti, si) {
   const t = song.tracks[ti], p = boxPatName(ti, si);
   if (!p || !t.patterns[p]) return;
-  const shared = prefs.mode !== 'loop' && boxShared(ti, si);
+  const shared = boxShared(ti, si);
   t.patterns[p].steps = [];
   changed(); renderTrack(ti);
   toast(`Cleared ${t.name}'s pattern ${p}${shared ? `, here and in ${shared.join(', ')}` : ''}. ⌘Z brings it back.`);
@@ -3990,6 +3965,15 @@ function dupSection(i) {
   songSel = edSec = i + 1;
   changed(); renderSong(); renderTracks();
   toast(`${secName(i)} duplicated: the copy (${secName(i + 1)}) plays the same patterns, so editing one edits both until you make a box its own.`, 'ok');
+}
+// ⟳ Loop it: section i plays over and over (starting it if stopped); again, the song plays through.
+function toggleLoop(i) {
+  loopSec = loopSec === i ? null : i;
+  engine.loopSection = loopSec;
+  if (loopSec !== null) playFrom(i);
+  renderSong();
+  if (insp === 'section') renderInspector();
+  toast(loopSec !== null ? `Looping ${secName(i)} (⌥L again to play the song through).` : 'The song plays through its sections again.');
 }
 function moveSection(i, d) {
   const to = i + d;
@@ -4110,7 +4094,7 @@ $('#song').addEventListener('contextmenu', e => {
     songSel = si; renderSong();
     ctxMenu(e, secName(si), [
       { label: 'Play from here', run: () => playFrom(si) },
-      { label: 'Loop it', on: loopSec === si, run: () => { loopSec = loopSec === si ? null : si; engine.loopSection = loopSec; if (loopSec !== null) playFrom(si); renderSong(); } },
+      { label: 'Loop it', key: '⌥L', on: loopSec === si, run: () => toggleLoop(si) },
       { label: 'Rename, length, fills…', run: () => { songSel = si; insp = 'section'; renderSong(); renderInspector(); const i = $('#insp-sec [data-act="sec-name"]'); i?.focus(); i?.select(); } },
       '-',
       { label: 'Duplicate', key: '⌘D', run: () => dupSection(si) },
@@ -4155,6 +4139,8 @@ document.addEventListener('keydown', e => {
     if (k === 'v') { e.preventDefault(); pasteBox(sel.t, edSec); return; }
     if (k === 'd') { e.preventDefault(); if (e.shiftKey) addSection(songSel); else dupSection(songSel); return; }
   }
+  // ⌥L: L alone is a note key when the computer keyboard plays (core/qwerty.js), which takes it first.
+  if (e.altKey && !mod && e.code === 'KeyL' && prefs.view !== 'jam') { e.preventDefault(); toggleLoop(songSel); return; }
   if (mod || e.altKey) return;
   const ti = sel.t, t = song.tracks[ti], pat = viewPattern(ti), s = M.stepAt(pat, sel.i);
   if (rollKeys(e, ti)) return;
