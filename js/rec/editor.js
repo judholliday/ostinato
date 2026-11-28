@@ -99,7 +99,7 @@ function pickSound(anchor) {
     anchor, title: 'Play it on…', current: ed.pick?.key || 'rec', outputs: env.outputs,
     extra: [{ label: 'Recorded', items: [{ key: 'rec', name: ed.sound ? `As played: ${ed.sound.name}` : 'As played (sound not known)', note: ed.sound ? soundLabel(ed.sound).replace(/^.*\(|\)$/g, '') : 'plays on the selected track' },
       ...(ed.edited ? [{ key: 'edited', name: `Edited: ${ed.edited.name}`, note: 'your changes in the Sound Lab', sound: ed.edited }] : [])] },
-      ...(tracks.length ? [{ label: 'Sequencer tracks', items: tracks.map(t => ({ key: `track:${t.ti}`, name: t.name, note: t.soundName })) }] : [])],
+      ...(tracks.length ? [{ label: 'Tracks of the song', items: tracks.map(t => ({ key: `track:${t.ti}`, name: t.name, note: t.soundName })) }] : [])],
     onPick(item) {
       if (!ed) return;
       ed.pick = item;
@@ -128,8 +128,8 @@ function render() {
     <div class="ed-tools">
       <button class="rec-play${ed.playing ? ' on' : ''}" data-ed="play" title="Space">${playLabel}</button>
       <label class="field">Sound <button id="ed-sound" class="sound-btn-pick" data-ed="sound" title="${esc(choiceLabel())}. Saving a clip keeps the sound chosen here.">🔊 ${esc(choiceLabel())} ▾</button></label>
-      <button class="ghost small" data-ed="edit-sound" ${editable(chosenSound()) ? '' : 'disabled'} title="${editable(chosenSound()) ? 'Change this sound while it loops (an Ostinato Synth sound in the Sound Lab, an XL sound in its editor under Instruments); the loop plays your changes, and a clip saved afterwards keeps them' : 'Pick an Ostinato Synth or XL sound to edit it'}">✎ Edit sound</button>
-      ${ed.backing ? `<label class="field" title="What the Sequencer played while you played this (${esc(backingTracks(ed.backing).join(', '))}): heard with it, kept with clips saved from it, and used by Put into a song → New song from its backing"><input type="checkbox" id="ed-backing" ${ed.withBacking ? 'checked' : ''}> With backing</label>` : ''}
+      <button class="ghost small" data-ed="edit-sound" ${editable(chosenSound()) ? '' : 'disabled'} title="${editable(chosenSound()) ? 'Change this sound while it loops (in Sounds: an Ostinato Synth sound in the Sound Lab, an XL sound in the XL editor); the loop plays your changes, and a clip saved afterwards keeps them' : 'Pick an Ostinato Synth or XL sound to edit it'}">✎ Edit sound</button>
+      ${ed.backing ? `<label class="field" title="What the song was playing while you played this (${esc(backingTracks(ed.backing).join(', '))}): heard with it, kept with clips saved from it, and used by Put into a song → New song from its backing"><input type="checkbox" id="ed-backing" ${ed.withBacking ? 'checked' : ''}> With backing</label>` : ''}
       <label class="field" title="${ed.free ? 'A guess from your playing. Changing it moves the bar lines, not the notes.' : ed.src.kind === 'take' ? 'The sequencer\'s tempo when you played it' : 'The clip\'s tempo'}">Tempo
         <input type="number" id="ed-bpm" min="40" max="240" value="${ed.bpm}" ${ed.src.kind === 'take' && !ed.free ? 'disabled' : ''}></label>
       ${song && song.bpm !== ed.bpm ? `<button class="ghost small" data-ed="tempo" title="Set the song's tempo to ${ed.bpm} BPM">Song to ${ed.bpm}</button>` : ''}
@@ -146,13 +146,13 @@ function render() {
       ${ed.src.kind === 'clip' ? `<button class="accent" data-ed="save" title="Save the whole clip (name, sound, tempo, removed notes)">Save</button>
         <button data-ed="save-new" title="Save ${ed.sel ? 'the selection' : 'it'} as another clip">Save ${ed.sel ? 'selection' : ''} as new clip</button>`
         : `<button class="accent" data-ed="save-new" title="Keep ${ed.sel ? 'the selection' : 'the whole take'} as a clip, with its sound">Save ${ed.sel ? 'selection' : 'take'} as clip</button>`}
-      <button data-ed="put" class="${ed.put ? 'on' : ''}" title="Into a track of the song open in the Sequencer, a new track, another saved song or a new song">→ Put into a song…</button>
+      <button data-ed="put" class="${ed.put ? 'on' : ''}" title="Into a track of the open song, a new track, another saved song or a new song">→ Put into a song…</button>
       <button class="ghost" data-ed="wav" ${ed.exporting ? 'disabled' : ''} title="Make ${ed.sel ? 'the selection' : 'it'}${ed.backing && ed.withBacking ? ' and its backing' : ''} into an audio file (Recordings tab), with the sounds chosen here: Ostinato Synth sounds are rendered at once; XL parts are played and recorded through your audio input">${ed.exporting ? 'Making audio…' : '⤓ .wav'}</button>
       <button class="ghost" data-ed="mid" title="Download ${ed.sel ? 'the selection' : 'it'}${ed.backing && ed.withBacking ? ' and its backing' : ''} as a MIDI file. Tracks are named with their sounds; XL sounds go in as SysEx, so a DAW that passes SysEx on can restore them">.mid</button>
     </div>
     ${ed.put ? putForm(r) : ''}
     ${ed.putDone ? `<div class="ed-put done"><span>${esc(ed.putDone.text)}</span>
-      ${ed.putDone.file ? '<button class="accent" data-ed="put-open">Open it in the Sequencer</button>' : '<button class="ghost small" data-ed="put-show">Show it in the Sequencer</button>'}
+      ${ed.putDone.file ? '<button class="accent" data-ed="put-open">Open the song</button>' : '<button class="ghost small" data-ed="put-show">Show the song</button>'}
       <button class="ghost small" data-ed="put-ok">OK</button></div>` : ''}`;
   const roll = el.querySelector('.ed-roll');
   if (ed.zoom === null) ed.zoom = Math.max(8, Math.min(120, (roll.clientWidth - 16) / (total() / TICKS_PER_BEAT)));
@@ -200,7 +200,7 @@ function putForm([a, b]) {
   const seq = env.seq(), target = putTarget();
   const others = songList.filter(f => f.file !== seq?.file);
   const songMenu = `<label class="field">Song <select id="put-song">
-      ${seq?.tracks?.length ? `<option value="" ${!ed.putTo ? 'selected' : ''}>${esc(seq.songName || 'Untitled')} (open in the Sequencer)</option>` : ''}
+      ${seq?.tracks?.length ? `<option value="" ${!ed.putTo ? 'selected' : ''}>${esc(seq.songName || 'Untitled')} (open now)</option>` : ''}
       ${others.length ? `<optgroup label="Saved songs">${others.map(f => `<option value="${esc(f.file)}" ${f.file === ed.putTo ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</optgroup>` : ''}
       <option value="__new" ${ed.putTo === '__new' ? 'selected' : ''}>+ New song</option>
       ${ed.backing ? `<option value="__backing" ${ed.putTo === '__backing' ? 'selected' : ''}>+ New song from its backing</option>` : ''}</select></label>`;
@@ -232,7 +232,7 @@ function putForm([a, b]) {
     <label class="field" title="${why}">
       <input type="checkbox" id="put-sound" ${ed.giveSound ? 'checked' : ''} ${ok ? '' : 'disabled'}> Give ${esc(trackName)} this sound${s ? ` (${esc(s.name)})` : ''}</label>
     <span class="hint">${barsText(b - a)} at ${rate} steps${bars > fits ? `; a pattern holds ${fits} bars, so only the first ${fits} go in` : ''}.
-      ${target.fromBacking ? `A new song at ${ed.bpm} BPM recreating what the Sequencer played (${esc(backingTracks(ed.backing).join(', '))}), plus yours on a new ${esc(roleName(ed.putRole).toLowerCase())} track.`
+      ${target.fromBacking ? `A new song at ${ed.bpm} BPM recreating what the song was playing (${esc(backingTracks(ed.backing).join(', '))}), plus yours on a new ${esc(roleName(ed.putRole).toLowerCase())} track.`
         : isNew ? `A new ${esc(roleName(ed.putRole).toLowerCase())} track${ed.giveSound ? '' : ' with its starter sound'}${target.isNew ? ` in a new song at ${ed.bpm} BPM` : ''}.`
         : ed.putPat === '__new' ? `Goes into a new pattern of ${esc(trackName)}.` : `Replaces pattern ${ed.putPat}${target.current ? '; Undo in the sequencer brings it back' : ` in the saved song "${esc(target.name)}"`}.`}</span>
     <button class="accent" data-ed="put-go">Put in</button><button class="ghost small" data-ed="put-cancel">Cancel</button>
@@ -301,7 +301,7 @@ export function editorMessage(m) {
   else if (m.type === 'program' && ed.link && ed.linkKind === 'xl' && Array.isArray(m.data)) take({ kind: 'xl', name: m.name, data: m.data });
   else if (m.type === 'edit-ended' && m.link === ed.link) ed.link = null;
   else if (m.type === 'stop-audition' && ed.playing) { ed.playing = null; render(); } // stopped from the Sound Lab
-  else if (m.type === 'take-result' && ed.putDone && !ed.putDone.file && ed.putDone.text === 'Sent to the Sequencer.') {
+  else if (m.type === 'take-result' && ed.putDone && !ed.putDone.file && ed.putDone.text === 'Sent to the song.') {
     // The sequencer's answer to "put into the open song".
     if (m.ok) ed.putDone.text = m.text; else ed.putDone = null;
     render();
@@ -377,7 +377,7 @@ async function save(asNew) {
   else delete clip.created;
   try {
     const file = await storage.save('clips', clip);
-    env.toast(`Saved the clip "${name}" in the Clips tab (${placeOf('clips', file)}). "→ Put into a song" puts it into a track.`, 'ok');
+    env.toast(`Saved the clip "${name}" (${placeOf('clips', file)}; listed in the Library). "→ Put into a song" puts it into a track.`, 'ok');
     if (whole && ed.src.kind === 'clip') { ed.src.file = file; ed.name = name; }
     env.clipsChanged();
     render();
@@ -396,7 +396,7 @@ async function putIn() {
     // The song open in the Sequencer: it does the change (one undo step) and answers with take-result.
     env.channel.postMessage({ type: 'take-to-track', ...opts, fromBar: 0, bpm: ed.bpm, synced: false });
     ed.put = false;
-    ed.putDone = { text: 'Sent to the Sequencer.', file: null };
+    ed.putDone = { text: 'Sent to the song.', file: null };
     render();
     return;
   }
@@ -408,7 +408,7 @@ async function putIn() {
     for (let n = 2; taken.has(name); n++) name = `${(ed.putName || '').trim() || 'Untitled'} ${n}`;
     if (ed.putTo === '__backing') {
       const b = backingSlice(ed.backing, a, bEnd);
-      if (!b) { env.toast('The Sequencer played nothing in that stretch.', 'err'); return; }
+      if (!b) { env.toast('The song played nothing in that stretch.', 'err'); return; }
       r = songFromBacking(b, { name, bpm: ed.bpm, length: bEnd - a, items, newRole: ed.putRole, trackName: opts.name, sound: opts.sound, xlOut: opts.xlOut });
       if (!r.error) r.text = `Made the song "${name}": ${r.backingTracks} track${r.backingTracks === 1 ? '' : 's'} from the backing plus yours on ${r.track.name}${r.gave}.`
         + (r.lost.length ? ` Didn't fit (8 tracks at most): ${r.lost.join(', ')}.` : '')

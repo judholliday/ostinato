@@ -25,6 +25,9 @@
 .moment-keys { display: flex; flex-wrap: wrap; gap: 5px; }
 .moment-keys:empty::after { content: 'none saved yet'; font-size: 12px; color: var(--muted); }
 .moment { min-width: 34px; height: 34px; padding: 0 8px; border-radius: 4px; font: 20px/1 var(--lcd-font); background: var(--key); border: 1px solid rgba(0, 0, 0, .35); box-shadow: var(--bevel); }
+.moment { display: inline-flex; align-items: center; gap: 6px; }
+.moment-name { font: 600 12px/1 var(--display); letter-spacing: .02em; max-width: 9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.moment-edit { width: 9em; height: 34px; font-size: 13px; }
 .moment.on { background: var(--lcd); color: var(--lcd-text); text-shadow: 0 0 6px color-mix(in srgb, var(--lcd-text) 55%, transparent); }
 .moment.next { outline: 2px dashed var(--lcd-text); outline-offset: 1px; animation: rec-blink 1s steps(2) infinite; }
 
@@ -85,3 +88,13 @@
 .jam-looptools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-height: 40px; padding: 6px 14px; margin-bottom: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 .jloop { cursor: pointer; }
 .jloop.sel { outline: 2px solid var(--lcd-text); outline-offset: 1px; }
+
+/* The Jam view inside the Sequencer page (js/seq/jamview.js) */
+.view-seg button { font-weight: 600; min-width: 74px; }
+#jam-view .jam-fit { align-items: flex-start; }
+#jam-view .click-key.on .led { background: var(--lcd-text); box-shadow: 0 0 6px var(--lcd-text); }
+#jam-view .click-key .led { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--led-off); margin-right: 4px; vertical-align: 1px; }
+.jloop.plain { opacity: .75; border-style: dashed; cursor: default; }
+#jam-pads-btn.on { background: var(--panel-2); }
+#jam-pads-sum { font: 11px var(--mono, ui-monospace, monospace); color: var(--ok); }
+#arrange[hidden], #jam-view[hidden] { display: none; }

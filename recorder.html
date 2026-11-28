@@ -3,25 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Capture · Ostinato</title>
+  <title>Recent playing · Ostinato</title>
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="sequencer.css">
   <link rel="stylesheet" href="recorder.css">
   <link rel="stylesheet" href="theme.css">
-  <!-- The Capture tab of index.html: everything you play, kept as takes; clips; recording. -->
+  <!-- Recent playing, the drawer of index.html (once the Capture tab): everything you play, kept as takes; recording. Clips and recordings are in the Library. -->
   <script>if (top === self) location.replace('index.html' + location.search + '#capture');</script>
 </head>
 <body>
-  <header class="bar">
-    <div class="brand">
-      <span class="brand-mark">O</span>
-      <span class="brand-name">Ostinato</span>
-      <nav class="app-nav" aria-label="Switch view" data-page="capture"></nav>
-    </div>
+  <header class="bar drawer-head">
+    <b><span data-icon="rec"></span> Recent playing</b>
+    <span class="hint">everything you play, kept as takes</span>
     <span class="spacer"></span>
-    <label class="field" title="The keyboard or controller whose playing is kept (e.g. your MPK mini)">Capture from <select id="midi-in"></select>
-      <span id="led" class="keys-led">●</span></label>
-    <button id="other-in" class="small other-in" hidden></button>
+    <button class="ghost small" id="drawer-close" title="Close (Esc, or ⌥R)">✕</button>
   </header>
 
   <main class="capture-page">
@@ -31,7 +26,7 @@
   <div class="capture-side">
   <section class="rec-section">
     <h2>Record with the sequencer</h2>
-    <p class="hint">Counts in, starts the sequencer and records what you play over it as one take, rests and all.</p>
+    <p class="hint tip">Counts in, starts the sequencer and records what you play over it as one take, rests and all.</p>
     <div class="perf-row">
       <label class="field">Length <select id="perf-len"></select></label>
       <label class="field"><input type="checkbox" id="perf-countin"> Count in one bar</label>
@@ -64,37 +59,21 @@
     </div>
     <div class="audio-row">
       <button id="sample-xl" class="ghost" title="Record the XL's current sound note by note and make an Ostinato Synth sound from it"><span data-icon="keys"></span> Sample the XL</button><span class="makes" title="What this makes">→ an instrument</span>
-      <span class="hint">Plays the XL's current sound across the keyboard, records each note, and makes a multi-sample Ostinato Synth sound you can play without the XL.</span>
+      <span class="hint tip">Plays the XL's current sound across the keyboard, records each note, and makes a multi-sample Ostinato Synth sound you can play without the XL.</span>
     </div>
     <div id="sample-panel" class="sample-panel" hidden></div>
-    <p class="hint">Recordings are listed under the Recordings tab.</p>
+    <p class="hint tip">Recordings are listed in the Library (Recordings).</p>
   </section>
 
   </div>
   <div class="capture-main">
-  <nav class="lib-tabs" role="tablist" aria-label="Your playing">
-    <button role="tab" data-tab="takes" title="Everything you play, kept automatically (the newest ones)">Takes <span id="takes-count" class="count"></span></button>
-    <button role="tab" data-tab="clips" title="The parts you chose to keep, saved for good in data/clips/">Clips <span id="clips-count" class="count"></span></button>
-    <button role="tab" data-tab="recordings" title="Audio you recorded">Recordings <span id="rec-count" class="count"></span></button>
-  </nav>
 
   <section class="rec-section lib-pane" data-pane="takes">
-    <div class="pane-head"><span id="takes-sum" class="hint"></span><span class="spacer"></span>
+    <h2>Takes <span id="takes-count" class="count"></span></h2>
+    <div class="pane-head"><span id="takes-sum" class="hint tip"></span><span class="spacer"></span>
       <label class="field" title="Older takes are forgotten once there are more than this">Keep the last <select id="takes-keep"><option>25</option><option>50</option><option>100</option><option>200</option></select> takes</label></div>
     <div id="take-sel" class="sel-bar" hidden></div>
     <div id="takes" class="takes"></div>
-  </section>
-
-  <section class="rec-section lib-pane" data-pane="clips" hidden>
-    <div class="pane-head"><span class="hint">Parts of takes you kept, with their sound. Saved for good (data/clips/); put one into a song with → Song…</span><span class="spacer"></span>
-      <input id="clip-search" type="search" placeholder="Search clips" aria-label="Search clips" spellcheck="false">
-      <label class="field">Sort <select id="clip-sort"><option value="new">Newest</option><option value="old">Oldest</option><option value="name">Name</option></select></label></div>
-    <div id="clips" class="clip-grid"></div>
-  </section>
-
-  <section class="rec-section lib-pane" data-pane="recordings" hidden>
-    <div class="pane-head"><span class="hint">Audio you recorded, saved in data/audio/ (not backed up to GitHub).</span></div>
-    <div id="recordings" class="recordings"></div>
   </section>
 
   </div>

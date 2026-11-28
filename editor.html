@@ -16,6 +16,11 @@
       <span class="brand-name">Ostinato</span>
       <nav class="app-nav" aria-label="Switch view" data-page="instruments"></nav>
     </div>
+    <span class="spacer"></span>
+  </header>
+
+  <details class="xl-conn" id="xl-conn">
+    <summary>Connection <span id="conn-status" class="status-pill">No MIDI</span> <span class="hint tip">Ostinato finds the synth by itself; Setup shows whether it's connected. Choose the ports here only if it can't.</span></summary>
     <div class="midi-setup">
       <label>In <select id="midi-in"></select></label>
       <label>Out <select id="midi-out"></select></label>
@@ -27,9 +32,8 @@
         </select>
       </label>
       <button id="btn-connect" class="ghost">Find synth</button>
-      <span id="conn-status" class="status-pill">No MIDI</span>
     </div>
-  </header>
+  </details>
 
   <section class="program-bar">
     <div class="program-id">
@@ -39,6 +43,7 @@
       <span id="dirty-flag" class="dirty" hidden>edited</span>
     </div>
     <div class="program-actions">
+      <button id="btn-browse" title="Every sound, of both instruments: an XL sound opens here (heard on the synth), an Ostinato Synth sound in the Sound Lab">Browse…</button>
       <button id="btn-get" title="Read the program currently selected on the synth">Get from synth</button>
       <button id="btn-send" title="Send this program to the synth's edit buffer (doesn't save)">Send to synth</button>
       <button id="btn-write" class="accent" title="Save this program into one of the synth's 128 slots">Write to slot…</button>
@@ -68,7 +73,7 @@
 
   <footer class="keys-bar">
     <div id="keyboard" class="keyboard" aria-label="Audition keyboard"></div>
-    <div class="keys-hint">Play with your computer keys: <kbd>A</kbd>–<kbd>K</kbd> white, <kbd>W</kbd> <kbd>E</kbd> <kbd>T</kbd> <kbd>Y</kbd> <kbd>U</kbd> black, <kbd>Z</kbd>/<kbd>X</kbd> octave</div>
+    <div class="keys-hint tip">Play with your computer keys: <kbd>A</kbd>–<kbd>K</kbd> white, <kbd>W</kbd> <kbd>E</kbd> <kbd>T</kbd> <kbd>Y</kbd> <kbd>U</kbd> black, <kbd>Z</kbd>/<kbd>X</kbd> octave</div>
   </footer>
 
   <div id="toasts" class="toasts" aria-live="polite"></div>

@@ -2,7 +2,11 @@
 // data/instruments/, and share them with the sequencer. No framework.
 import { icon as uiIcon } from '../core/icons.js';
 import { MODULES, MAX_MODULES, SOURCES, RACK_EFFECTS, MAX_RACK, cleanRack, rackOf, visibleParams, zoneFor, normalizePatch, copyPatch, defaultParams, newId, paramOf, formatValue, toSlider, fromSlider, defaultTarget, ARP_MODES, ARP_RATES, cleanArp, MACROS, MAX_MACRO_TARGETS, macrosOf, macroValue, setMacro, turnKnob } from './patch.js';
-import { knobMap, setKnob, macroForCC, knobCC } from '../core/knobs.js';
+import { knobMap, setKnob, macroForCC, knobCC, unusedKnobHint } from '../core/knobs.js';
+import { resolveKeysIn, onSetting } from '../core/settings.js';
+import { pushEdit, pushSwitch, step, unsavedText } from '../core/history.js';
+import { attachAskAi } from './askai.js';
+import { FROM_LABEL } from '../core/editsound.js';
 import { LabSynth } from './engine.js';
 import { patchSVG, layout, shapePath, WAVE } from './patchview.js';
 import { portLabel } from '../core/midiports.js';
@@ -15,6 +19,7 @@ import { FACTORY_RACKS, rackPatch } from './racks.js';
 import { FACTORY, TYPES, typeOf, COLLECTIONS, isCollection, collectionFile } from './sounds.js';
 import { PAD_GROUPS, padParam, KIT_NOTES, DEFAULT_PADS, cleanPad, varyPad, padLength, padSoundKey } from './drums.js';
 import { openSoundPicker, closeSoundPicker, typeIcon } from '../core/soundpicker.js';
+import { openPicker as openLibraryPicker } from '../core/picker.js';
 import { LabSynth as RenderSynth, fileBuffer } from './engine.js';
 import { encodeWav } from '../rec/audio.js';
 import { zonesFor, noteInName } from '../rec/sampleinst.js';
@@ -84,9 +89,7 @@ if (channel) channel.onmessage = e => { if (e.data?.type === 'instruments-change
 function changed({ coalesce = false, rebuild = false } = {}) {
   const now = performance.now();
   if (!coalesce || now - lastPush > 800) {
-    undoStack.push(snapshot);
-    if (undoStack.length > 200) undoStack.shift();
-    redoStack.length = 0;
+    pushEdit(undoStack, redoStack, snapshot);
     lastPush = now;
   }
   snapshot = JSON.stringify(patch);
@@ -108,30 +111,39 @@ function share() {
   else channel?.postMessage({ type: 'instrument', name: patch.name, patch, link: link?.id });
 }
 
+// Opens a sound in place of this one. With unsaved changes, this one stays one Undo away (and a
+// toast says so; core/history.js); returns that.
 function load(raw, file, isDirty = false, factory = null) {
+  const was = patch?.name, kept = !!snapshot && pushSwitch(undoStack, redoStack, { ...current(), unsaved: dirty });
   const { patch: p, notes } = normalizePatch(raw);
   patch = p;
   fileName = file;
   factoryName = file ? null : factory;
   dirty = isDirty;
   snapshot = JSON.stringify(patch);
-  undoStack.length = redoStack.length = 0;
   synth.setPatch(patch);
   store.set('working', { patch, fileName, factoryName, dirty });
   showNotes(notes);
   renderAll();
+  if (kept) toast(`Undo brings back "${was}" with its unsaved changes.`);
+  return kept;
 }
-function restore(json) {
+// entry: the sound before an edit (a string), or another sound from before a switch ({ doc, meta }),
+// which comes back with its file and saved state.
+function restore(entry) {
+  const json = typeof entry === 'string' ? entry : entry.doc;
   patch = normalizePatch(JSON.parse(json)).patch;
   snapshot = json;
-  dirty = true;
+  if (typeof entry === 'string') dirty = true;
+  else { ({ fileName, factoryName, dirty } = entry.meta); endLink(); }
   synth.setPatch(patch);
   store.set('working', { patch, fileName, factoryName, dirty });
   renderAll();
   share();
 }
-const undo = () => { if (undoStack.length) { redoStack.push(snapshot); restore(undoStack.pop()); } };
-const redo = () => { if (redoStack.length) { undoStack.push(snapshot); restore(redoStack.pop()); } };
+const current = () => ({ doc: snapshot, meta: { fileName, factoryName, dirty } });
+const undo = () => { const e = step(undoStack, redoStack, current()); if (e) restore(e); };
+const redo = () => { const e = step(redoStack, undoStack, current()); if (e) restore(e); };
 
 function showNotes(notes) {
   const el = $('#notes');
@@ -165,7 +177,8 @@ function renderFileBar() {
   const name = $('#inst-name');
   if (document.activeElement !== name) name.value = patch.name;
   $('#dirty').hidden = !dirty;
-  $('#dirty').textContent = fileName || factoryName ? 'unsaved changes' : 'not saved yet';
+  $('#dirty').textContent = unsavedText(!!(fileName || factoryName));
+  $('#revert').hidden = !(dirty && (fileName || factoryName));
   $('#origin').textContent = fileName ? '★ My Sounds' : factoryName ? 'Factory sound' : '';
   const play = patch.play || 'poly';
   document.querySelectorAll('#play-mode [data-play]').forEach(b => b.classList.toggle('on', b.dataset.play === play));
@@ -285,7 +298,7 @@ function renderCollections() {
   bar.hidden = !c;
   if (!c) return;
   bar.innerHTML = `${c.about ? `<p class="hint" title="${esc(c.about)}">${esc(c.about)}</p>` : ''}<div class="coll-acts">
-    <button class="small" data-coll-act="song" title="Start a new song in the Sequencer from these sounds (up to 8), with a first part written for each: a beat for a kit, a line for a bass, held chords for a pad, one held key for a sound that plays itself… all in one key over one set of chords. Every part can be changed afterwards">♪ New song</button>
+    <button class="small" data-coll-act="song" title="Start a new song from these sounds (up to 8), with a first part written for each: a beat for a kit, a line for a bass, held chords for a pad, one held key for a sound that plays itself… all in one key over one set of chords. Every part can be changed afterwards">♪ New song</button>
     <button class="ghost small" data-coll-act="song-empty" title="Start a new song with a track for each of these sounds (up to 8) and nothing written on them">Empty tracks</button>
     ${c.factory ? `<button class="ghost small" data-coll-act="copy" title="Make your own copy to change">Copy as mine</button>`
       : `<button class="ghost small" data-coll-act="rename">Rename</button><button class="ghost small" data-coll-act="delete" title="${STATIC ? 'Delete it' : 'Move it to data/instruments/deleted/'} (the sounds stay)">Delete</button>`}</div>`;
@@ -350,18 +363,20 @@ $('#coll-pop').addEventListener('click', async e => {
 });
 channel?.addEventListener('message', e => { if (e.data?.type === 'song-made') toast(e.data.text, e.data.ok ? 'ok' : 'err'); });
 
-// ---- a take's sound, opened from Capture (✎ Edit sound) ----
-// Changes made while linked carry `link`, so the take's loop plays them and Capture keeps them.
-// Opening another sound from the library ends the link.
-let link = null; // { id, title, rack? }
+// ---- a sound opened from where it's used (✎ Edit sound: a Sequencer track, a Jam layer, a take) ----
+// Changes made while linked carry `link` (core/editsound.js), so the track, layer or take's loop
+// plays them. Opening another sound from the library ends the link.
+let link = null; // { id, title, from, rack? }
 function renderLink() {
   const bar = $('#link-bar');
   bar.hidden = !link;
-  if (link?.rack) bar.innerHTML = `<div>🔗 Editing the <b>master effects</b> of <b>${esc(link.title)}</b>: play the song (▶ above) and the Sequencer plays your changes as you make them. Add effects with + Add module; they run in the order they're connected. Save keeps the rack for other songs.</div>
-    <div class="link-actions"><button class="small" data-link="seq">← Sequencer</button><button class="ghost small" data-link="end" title="Stop sending changes to the song (it keeps what it has)">Done</button></div>`;
-  else if (link) bar.innerHTML = `<div>🔗 Editing the sound of <b>${esc(link.title)}</b> from Capture: its loop plays your changes.</div>
-    <div class="link-actions"><button class="small" data-link="stop" title="Stop the loop playing in Capture">■ Stop loop</button>
-    <button class="small" data-link="back">← Capture</button><button class="ghost small" data-link="end" title="Stop sending changes to Capture">Unlink</button></div>`;
+  if (link?.rack) bar.innerHTML = `<div>🔗 Editing the <b>master effects</b> of <b>${esc(link.title)}</b>: play the song (▶ above) and the song plays your changes as you make them. Add effects with + Add module; they run in the order they're connected. Save keeps the rack for other songs.</div>
+    <div class="link-actions"><button class="small" data-link="seq">← Song</button><button class="ghost small" data-link="end" title="Stop sending changes to the song (it keeps what it has)">Done</button></div>`;
+  else if (link?.from === 'capture') bar.innerHTML = `<div>🔗 Editing the sound of <b>${esc(link.title)}</b> from Recent playing: its loop plays your changes.</div>
+    <div class="link-actions"><button class="small" data-link="stop" title="Stop the loop playing in Recent playing">■ Stop loop</button>
+    <button class="small" data-link="back">← Recent playing</button><button class="ghost small" data-link="end" title="Stop sending changes to the take">Unlink</button></div>`;
+  else if (link) bar.innerHTML = `<div>🔗 Editing the sound of <b>${esc(link.title)}</b> in ${esc(FROM_LABEL[link.from] || 'another tab')}: it plays your changes as you make them. Save keeps the sound for other songs too.</div>
+    <div class="link-actions"><button class="small" data-link="back">← ${link.from === 'jam' ? 'Jam' : 'Arrange'}</button><button class="ghost small" data-link="end" title="Stop sending changes there (it keeps what it has)">Done</button></div>`;
 }
 function endLink() {
   if (!link) return;
@@ -372,7 +387,7 @@ function endLink() {
 $('#link-bar').addEventListener('click', e => {
   const act = e.target.closest('[data-link]')?.dataset.link;
   if (act === 'stop') channel?.postMessage({ type: 'stop-audition' });
-  else if (act === 'back') parent.postMessage({ type: 'switch-view', view: 'capture' }, location.origin);
+  else if (act === 'back') parent.postMessage({ type: 'switch-view', view: link?.from && link.from !== 'capture' ? link.from : 'capture' }, location.origin);
   else if (act === 'seq') parent.postMessage({ type: 'switch-view', view: 'sequencer' }, location.origin);
   else if (act === 'end') endLink();
 });
@@ -390,32 +405,34 @@ channel?.addEventListener('message', async e => {
     link = { id: m.link, title: m.song || 'the song', rack: true };
     renderLink();
   };
-  // Unsaved edits here: ask in the page's bar (a browser dialog is ignored in some panes).
-  if (dirty) askUnsaved(`the master effects of ${m.song || 'the song'}`, () => { dirty = false; go(); });
-  else go();
+  go();
 });
 channel?.addEventListener('message', e => {
   const m = e.data || {};
   if (m.type === 'edit-ended' && link?.id === m.link) { link = null; renderLink(); }
-  if (m.type !== 'edit-sound' || m.sound?.kind !== 'lab' || !discardOk()) return;
+  if (m.type !== 'edit-sound' || m.sound?.kind !== 'lab') return;
   // Your own sound of that name and settings: open it as itself, so Save updates it.
   const mine = mySounds().find(x => x.name === m.sound.name && JSON.stringify(normalizePatch(x.patch).patch) === JSON.stringify(normalizePatch(m.sound.patch).patch));
   const factory = !mine && FACTORY.find(p => p.name === m.sound.name);
   endLink();
   load(m.sound.patch, mine?.file || null, false, factory ? factory.name : null);
-  link = { id: m.link, title: m.title || 'a take' };
+  link = { id: m.link, title: m.title || 'a take', from: m.from || 'capture' };
   renderLink();
 });
 
-// Opening a sound from the library. Edits you haven't saved are only thrown away if you say so.
-const discardOk = () => !dirty || confirm(`Discard unsaved changes to "${patch.name}"?`);
+// Opening a sound from the library. Edits you haven't saved stay one Undo away (load()).
+// Ask AI (js/lab/askai.js): a result opens like a sound from the library, not saved yet.
+if (!STATIC) attachAskAi({
+  button: $('#ask-ai'), channel, toast, getPatch: () => patch,
+  open(p) { endLink(); load(p, null, true); preview(); },
+  testNotes(p) { const t = typeOf(p), { note, ms } = previewOf(t); return t === 'Drums' ? [[36, 110, 0, 0.3], [38, 110, 0.5, 0.3], [42, 100, 1, 0.2]] : [[note, 100, 0.05, Math.max(0.8, ms / 1000)]]; },
+});
+else $('#ask-ai').hidden = true;
 const previewOf = type => ({ note: type === 'Drums' ? 36 : type === 'Bass' ? 36 : 60, ms: ['Pad', 'Strings', 'FX', 'Organ'].includes(type) ? 1200 : 450 });
 function openEntry(key, { audition = true } = {}) {
   const e = libraryEntries().find(x => keyOf(x) === key);
   if (!e) return;
   if (key !== currentKey() || dirty) {
-    // Unsaved edits: ask in a bar on the page (a browser dialog blocks the page, or is ignored).
-    if (dirty) { askUnsaved(e.name, () => { dirty = false; openEntry(key, { audition }); }); return; }
     endLink();
     if (e.mine) load(e.patch, e.file);
     else load(copyPatch(e.patch), null, false, e.name);
@@ -423,21 +440,6 @@ function openEntry(key, { audition = true } = {}) {
   if (audition && prefs.audition) preview();
   renderLibrary();
   document.querySelector(`#lib-list [data-key="${CSS.escape(key)}"]`)?.scrollIntoView({ block: 'nearest' });
-}
-function askUnsaved(next, go) {
-  const bar = $('#unsaved-bar');
-  bar.innerHTML = `<span><b>${esc(patch.name)}</b> has unsaved changes.</span>
-    <button class="small accent" data-u="save">Save, then open ${esc(next)}</button>
-    <button class="small" data-u="discard">Discard them and open ${esc(next)}</button>
-    <button class="small ghost" data-u="cancel">Keep editing</button>`;
-  bar.hidden = false;
-  bar.onclick = async ev => {
-    const u = ev.target.closest('[data-u]')?.dataset.u;
-    if (!u) return;
-    bar.hidden = true;
-    if (u === 'save') { await save(); if (!dirty) go(); }
-    else if (u === 'discard') go();
-  };
 }
 // A short note to hear the sound: lower for basses, the kick and snare for drums, longer for pads.
 let previewTimer = null;
@@ -453,11 +455,11 @@ function preview() {
   previewTimer = setTimeout(() => notes.forEach(n => synth.noteOff(n, ac.currentTime)), ms + 220 * (notes.length - 1));
 }
 
-// A sound made elsewhere (Capture's Sample the XL): open it here once the list has it.
+// A sound made or chosen elsewhere (Capture's Sample the XL, the Library's Open): open it here once the list has it.
 channel?.addEventListener('message', async e => {
   if (e.data?.type !== 'open-instrument') return;
   await refreshSaved();
-  if (discardOk()) { dirty = false; openEntry(`synth:m:${e.data.file}`); }
+  openEntry(e.data.key || `synth:m:${e.data.file}`); // the Library sends its key (factory or yours)
 });
 
 $('#library').addEventListener('click', e => {
@@ -478,15 +480,14 @@ $('#lib-which').onchange = e => {
   prefs.libType = ''; savePrefs(); renderLibrary();
 };
 // Browse…: the big sound picker (the one the Sequencer, Jam and Capture use). A pick opens the sound.
+// An XL sound opens in the XL editor (the other half of the Sounds tab), heard on the synth.
 function browseSounds(anchor) {
-  openSoundPicker({ anchor, title: 'Sounds', instruments: ['synth'], current: currentKey(), type: currentKey() ? undefined : typeOf(patch),
+  openSoundPicker({ anchor, title: 'Sounds', instruments: STATIC ? ['synth'] : ['synth', 'xl'], everyInstrument: true, current: currentKey(), type: currentKey() ? undefined : typeOf(patch),
     onPick(item) {
-      if (dirty && item.key !== currentKey()) {
-        // The question about unsaved changes is in the library: show it, and get out of its way.
-        closeSoundPicker();
-        if (!prefs.libOpen) { prefs.libOpen = true; savePrefs(); }
-      }
-      openEntry(item.key);
+      if (item.instrument === 'synth') { openEntry(item.key); return; }
+      closeSoundPicker();
+      channel?.postMessage({ type: 'open-program', data: [...item.sound.data], preview: { note: 60, ms: 450 } });
+      parent.postMessage({ type: 'switch-view', view: 'instruments' }, location.origin);
     } });
 }
 $('#lib-browse').onclick = e => browseSounds(e.currentTarget);
@@ -506,26 +507,49 @@ for (const el of [$('#lib-list'), $('#lib-search')]) el.addEventListener('keydow
   openEntry(next.dataset.key);
 });
 $('#new-sound').onclick = () => {
-  if (!discardOk()) return;
   endLink();
   load({ ...copyPatch(FACTORY.find(p => p.name === 'Init')), name: 'New Sound' }, null, true);
   $('#inst-name').select();
 };
+// Revert: the saved sound (or the factory one it came from) again; what you have stays one Undo away.
+$('#revert').onclick = async () => {
+  if (fileName) {
+    await refreshSaved();
+    const x = saved.find(y => y.file === fileName);
+    if (x) load(x.patch, x.file); else toast('The saved version isn\'t there any more.', 'err');
+  } else if (factoryName) {
+    const f = FACTORY.find(p => p.name === factoryName);
+    if (f) load(copyPatch(f), null, false, f.name);
+  }
+};
 $('#inst-type').onchange = e => { patch.type = e.target.value; changed(); renderLibrary(); };
 
-// A choice of your recordings (data/audio/): samples, impulse responses. "Import audio…" adds one.
-const fileOptions = v => {
-  const files = recordings.map(r => r.file);
-  if (v && !files.includes(v) && !FACTORY_SAMPLES.includes(v)) files.unshift(v);
-  const opt = (f, label, missing = false) => `<option value="${esc(f)}" ${f === v ? 'selected' : ''}>${esc(label)}${missing ? ' (missing)' : ''}</option>`;
-  return `<option value="">— choose a recording —</option>
-    <optgroup label="${recordings.length ? 'Your recordings' : 'Your recordings (none yet)'}">${files.map(f => opt(f, f.replace(/\.wav$/i, ''), !recordings.some(r => r.file === f))).join('')}</optgroup>
-    <optgroup label="Factory samples">${FACTORY_SAMPLES.map(f => opt(f, f.slice(8).replace(/\.wav$/i, ''))).join('')}</optgroup>`;
-};
+// A recording (yours in data/audio/, or a factory sample) for a Sample or impulse-response
+// setting: a button showing its name that opens the picker over recordings. "Import…" adds one.
+const fileLabel = v => !v ? '— choose a recording —'
+  : `${String(v).replace(/^factory\//, '').replace(/\.wav$/i, '')}${!FACTORY_SAMPLES.includes(v) && recordings.length && !recordings.some(r => r.file === v) ? ' (missing)' : ''}`;
 function fileHTML(spec, v, attrs, help = '') {
-  return `<div class="prm prm-file"${help}><label>${spec.label}</label><select ${attrs}>${fileOptions(v)}</select>
+  const pick = attrs.replace('data-act="', 'data-file-act="');
+  return `<div class="prm prm-file"${help}><label>${spec.label}</label><button class="file-pick" data-pick-file data-value="${esc(v || '')}" ${pick} title="Choose a recording">${esc(fileLabel(v))}</button>
     <button class="ghost small" data-act="import-audio" ${attrs.replace('data-act="', 'data-for="')} title="Bring a WAV, AIFF or MP3 from your computer into your recordings (${STATIC ? 'kept in this browser' : 'data/audio/'})">Import…</button></div>`;
 }
+// The picker for one of those buttons; a pick goes through routeChange like the old menu's.
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-pick-file]');
+  if (!b) return;
+  const v = b.dataset.value;
+  openLibraryPicker({
+    anchor: b, title: `${b.closest('.prm')?.querySelector('label')?.textContent || 'Recording'}: choose a recording`, kinds: ['recording'], closeOnPick: true,
+    current: !v ? 'none' : v.startsWith('factory/') ? `recording:f:${v.slice(8)}` : `recording:m:${v}`,
+    extra: [{ label: 'None', items: [{ key: 'none', name: '— no recording —' }] }],
+    onPick(x) {
+      const value = x.kind ? x.file : '';
+      b.dataset.value = value;
+      b.textContent = fileLabel(value);
+      routeChange({ value, dataset: { ...b.dataset, act: b.dataset.fileAct } });
+    },
+  });
+});
 
 function paramHTML(m, spec) {
   const v = m.params[spec.key], target = `${m.id}.${spec.key}`;
@@ -931,7 +955,7 @@ function renderModules() {
         <span class="spacer"></span><button class="ghost small x" data-act="del" data-id="${m.id}" title="Remove this module">✕</button></header>
       <div class="prms">${visibleParams(m).filter(p => !(m.zones && (p.key === 'file' || p.key === 'root'))).map(p => paramHTML(m, p)).join('')}</div>
       ${m.zones ? `<div class="zones"><b>Multi-sample:</b> ${m.zones.length} recordings, ${noteName(m.zones[0].lo === 0 ? m.zones[0].root : m.zones[0].lo)}–${noteName(m.zones.at(-1).root)}${m.zones.some(z => z.loopEnd > z.loopStart) ? ', each with its own loop' : ''}.
-        <span class="hint">Each note plays the nearest recording. The waveform shows the one for the last note played.</span>
+        <span class="hint tip">Each note plays the nearest recording. The waveform shows the one for the last note played.</span>
         <button class="ghost small" data-act="zones-clear" data-id="${m.id}" title="Forget the zones and play one recording across the keyboard">Use one sample instead</button></div>` : ''}
       ${m.type === 'sampler' ? `<div class="spectro-row"><button class="ghost small" data-act="multi-import" data-id="${m.id}" title="Choose several recordings (e.g. a piano sample set, one file per note): each plays the keys around its note, found from its name (C4, F#2, piano_060…) or its pitch">Load multi-sample…</button></div>` : ''}
       ${(m.type === 'sampler' || m.type === 'granular') && m.params.file && !m.zones ? `<div class="spectro-row"><button class="ghost small" data-act="spectro" data-id="${m.id}" title="See ${esc(m.params.file)} as a spectrogram and paint on it; the edit is saved as a new recording, which this module then plays">${uiIcon('spectro')} Spectrogram</button></div>` : ''}
@@ -1729,7 +1753,7 @@ function openPicker(anchor) {
     : '<p class="hint">None yet. Build a chain of effects in any sound, then <b>Save effects as rack…</b> (under the module cards) to reuse it as one module.</p>'}</div>`
     + `<div class="pick-group"><h4>Built-in racks</h4><div class="pick-grid">${FACTORY_RACKS.map(r =>
       `<button class="pick mod-rack" data-factory-rack="${esc(r.name)}" title="${esc(r.about)}">${icon('rack')}<b>${esc(r.name)}</b><span>${esc(r.rack.modules.map(e => MODULES[e.type]?.label).join(' → '))}</span></button>`).join('')}</div></div>`
-    + '<p class="hint">New modules start unconnected: connect them in the panel that opens, or drag from their dot.</p>';
+    + '<p class="hint tip">New modules start unconnected: connect them in the panel that opens, or drag from their dot.</p>';
   el.hidden = false;
   const r = anchor.getBoundingClientRect(), w = el.offsetWidth, h = el.offsetHeight;
   el.style.left = `${Math.max(8, Math.min(r.left, innerWidth - w - 8))}px`;
@@ -1929,14 +1953,13 @@ $('#learn').onclick = () => {
 // ---------------------------------------------------------------------------------------------
 // Files: data/instruments/ at home, or this browser in the travel version (core/storage.js)
 
-// Your recordings, for the Sample menus: the menus' options are updated in place (an open menu
-// stays open), only when the list has changed.
+// Your recordings, for the Sample buttons (to mark a missing one), only when the list has changed.
 async function refreshRecordings() {
   let list = [];
   try { list = await storage.list('audio'); } catch { /* none */ }
   if (list.map(r => r.file).join('|') === recordings.map(r => r.file).join('|')) return;
   recordings = list;
-  document.querySelectorAll('select[data-act="file"], select[data-act="pad-file"]').forEach(sel => { sel.innerHTML = fileOptions(sel.value); });
+  document.querySelectorAll('[data-pick-file]').forEach(b => { b.textContent = fileLabel(b.dataset.value); });
 }
 channel?.addEventListener('message', e => { if (e.data?.type === 'recordings-changed') refreshRecordings(); });
 // Tempo-synced LFOs and delays here follow the Sequencer's tempo.
@@ -1944,7 +1967,7 @@ channel?.addEventListener('message', e => { if (e.data?.type === 'seq-state' && 
 channel?.postMessage({ type: 'get-seq-state' });
 // Opening a Sample menu checks for new recordings first (made in another tab or window).
 document.addEventListener('pointerdown', e => {
-  if (e.target.closest('select[data-act="file"], select[data-act="pad-file"]')) refreshRecordings();
+  if (e.target.closest("[data-pick-file]")) refreshRecordings();
 }, true);
 async function refreshSaved() {
   try { saved = await storage.list('instruments'); } catch { saved = []; }
@@ -1965,8 +1988,8 @@ async function save() {
     renderFileBar();
     await refreshSaved();
     channel?.postMessage({ type: 'instruments-changed' });
-    toast(patch.kind === 'rack' ? `Saved the effect rack ${patch.name} (${placeOf('instruments', file)}). It's in every FX menu in the Sequencer, and in + Add module.`
-      : `Saved to My Sounds (${placeOf('instruments', file)}). It's in the Sequencer's Sound list too.`, 'ok');
+    toast(patch.kind === 'rack' ? `Saved the effect rack ${patch.name} (${placeOf('instruments', file)}). It's in every FX menu in Song, and in + Add module.`
+      : `Saved to My Sounds (${placeOf('instruments', file)}). Any track in Song can play it too.`, 'ok');
   } catch (err) {
     toast(`Couldn't save: ${err.message}.${STATIC ? '' : ' Is serve.py running?'}`, 'err');
   }
@@ -2014,7 +2037,6 @@ const onScreen = () => !window.frameElement || !window.frameElement.hidden;
 let midi = null;
 function onMidi(e) {
   const d = e.data, type = d[0] & 0xf0;
-  if (type === 0x90 && d[2] > 0) flashLed();
   if (!onScreen()) return; // keys played in the other views aren't for the Lab
   if (type === 0x90 && d[2] > 0) noteOn(d[1], d[2]);
   else if (type === 0x80 || type === 0x90) noteOff(d[1]);
@@ -2031,7 +2053,7 @@ function onCC(cc, v) {
   }
   if (knobLearn && knobCC(cc)) {
     setKnob(knobLearn, cc);
-    toast(`Knob CC ${cc} now turns ${MACROS.find(m => m[0] === knobLearn)[1]}, on every sound.`, 'ok');
+    toast(`Knob CC ${cc} now turns ${MACROS.find(m => m[0] === knobLearn)[1]}, on every sound${cc === 1 ? " (and no longer works as the mod wheel)" : ""}.`, 'ok');
     knobLearn = null;
     renderMacros();
     return;
@@ -2046,43 +2068,27 @@ function onCC(cc, v) {
     renderModules();
     return;
   }
-  if (cc === 1) synth.setWheel(v / 127);
+  if (cc === 1 && !macroForCC(1)) synth.setWheel(v / 127);
   // A macro's knob (set once for every sound, core/knobs.js), else a setting this sound learned.
   const list = turnKnob(patch, cc, v, macroForCC);
   if (list) applyChanges(list);
-}
-let ledTimer = null;
-function flashLed() {
-  const led = $('#keys-led');
-  led.className = 'keys-led ok';
-  clearTimeout(ledTimer);
-  ledTimer = setTimeout(() => { led.className = 'keys-led'; }, 300);
+  else if (cc !== 1 && !macroForCC(cc)) { const hint = unusedKnobHint(cc, 'in Macros (or press Q over a setting)'); if (hint) toast(hint); }
 }
 
 const inputs = () => (midi ? [...midi.inputs.values()].filter(p => p.state !== 'disconnected') : []);
+// The keyboard you play is chosen once for every tab, under Setup in the top bar (core/settings.js).
 function wireMidi() {
-  const ins = inputs();
-  if (!prefs.keysIn || !ins.some(p => p.name === prefs.keysIn)) {
-    // Prefer a controller keyboard (the MPK mini) over the XL's own ports.
-    const guess = ins.find(p => /mpk|akai/i.test(p.name)) || ins.find(p => !/microKORG|SOUND|KBD|MIDI (IN|OUT)$/i.test(p.name)) || ins[0];
-    if (guess) { prefs.keysIn = guess.name; savePrefs(); }
-  }
-  for (const p of ins) { p.onmidimessage = p.name === prefs.keysIn ? onMidi : null; if (p.name === prefs.keysIn) p.open?.().catch(() => {}); }
-  $('#keys-in').innerHTML = `<option value="">— none —</option>${ins.map(p => `<option value="${esc(p.name)}">${esc(portLabel(p))}</option>`).join('')}`;
-  $('#keys-in').value = prefs.keysIn || '';
+  const ins = inputs(), keys = resolveKeysIn(ins);
+  for (const p of ins) { p.onmidimessage = p.name === keys ? onMidi : null; if (p.name === keys) p.open?.().catch(() => {}); }
 }
+onSetting(name => { if (name === 'keysIn') wireMidi(); });
 async function initMidi() {
   if (new URLSearchParams(location.search).has('sim')) await import('../../tools/fakesynth.js');
-  const blocked = why => {
-    $('#keys-in').innerHTML = `<option value="">${why}</option>`;
-    $('#keys-in').title = 'Allow MIDI for this site in Chrome (the icon at the left of the address bar), then reload';
-  };
-  if (!navigator.requestMIDIAccess) { blocked('No Web MIDI (use Chrome)'); return; }
+  if (!navigator.requestMIDIAccess) return; // Setup says so
   // Ask the way the editor and sequencer do (with SysEx), so the permission you already gave
   // them covers this page too; Chrome treats plain MIDI as a separate permission.
   try { midi = await navigator.requestMIDIAccess({ sysex: true }); } catch {
     try { midi = await navigator.requestMIDIAccess(); } catch {
-      blocked('MIDI blocked');
       toast('Chrome blocked MIDI for the Lab. Allow MIDI for this site (the icon at the left of the address bar) and reload. The on-screen and computer keyboards still work.', 'err');
       return;
     }
@@ -2091,7 +2097,6 @@ async function initMidi() {
   wireMidi();
   renderLibrary();
 }
-$('#keys-in').onchange = e => { prefs.keysIn = e.target.value || null; savePrefs(); wireMidi(); };
 
 // On-screen keyboard: two octaves from the base note.
 function renderKbd() {
@@ -2127,8 +2132,33 @@ document.addEventListener('keydown', e => {
   if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
   if (mod || e.altKey || e.repeat) return;
   if ((e.key === 'Delete' || e.key === 'Backspace') && viewSel) { e.preventDefault(); deleteSelected(); return; }
+  if (e.code === 'KeyQ') { e.preventDefault(); learnUnderPointer(); return; }
+  if (e.key === 'Escape' && (learn || knobLearn)) { learn = false; learnTarget = null; knobLearn = null; toast('Stopped learning a knob.'); renderModules(); return; }
   if (e.key === 'Escape' && viewSel) { viewSel = null; renderView(); return; }
 });
+// Q: learn a knob for what the pointer is over, without clicking Learn knob first. Over a setting's
+// slider (a card or the diagram's panel) it waits for a knob for that setting; over Tone, Mood or
+// Shape, for that macro's knob; anywhere else it switches Learn mode like the button. Q again over
+// the same thing stops. (L would be nicer, but it's a note key on the computer keyboard.)
+let pointerAt = null;
+addEventListener('pointermove', e => { pointerAt = [e.clientX, e.clientY]; }, { passive: true });
+function learnUnderPointer() {
+  const el = pointerAt && document.elementFromPoint(...pointerAt);
+  const row = el?.closest('.prm[data-target]'), macro = el?.closest('#macros .macro')?.dataset.macro;
+  macroPick = null;
+  if (macro) {
+    learn = false; learnTarget = null;
+    knobLearn = knobLearn === macro ? null : macro;
+    toast(knobLearn ? `Turn the knob that should turn ${MACROS.find(m => m[0] === macro)[1]}.` : 'Stopped learning a knob.');
+  } else if (row) {
+    knobLearn = null;
+    if (learn && learnTarget === row.dataset.target) { learn = false; learnTarget = null; toast('Stopped learning a knob.'); } else {
+      learn = true; learnTarget = row.dataset.target;
+      toast(`Turn the knob that should turn ${targetLabel(learnTarget)} (Esc to stop).`);
+    }
+  } else { $('#learn').click(); return; }
+  renderModules();
+}
 
 // The computer keyboard (core/qwerty.js): A–K and the row above, Z / X for octaves. Played here,
 // or in the Recorder panel over the Lab; the Recorder captures it too.

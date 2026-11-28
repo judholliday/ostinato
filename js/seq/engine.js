@@ -33,14 +33,16 @@ export class Engine {
   tickTime(tick) { return this.anchor.ms + (tick - this.anchor.tick) * this.tickMs; }
 
   // `delay` (ms) holds off the first beat, e.g. for a count-in. Returns when the first beat sounds.
-  play({ delay = 0 } = {}) {
+  // `at`: when the first beat is (ms; the Jam view starts the clock on the Loop press), else a moment from now.
+  play({ delay = 0, at = null } = {}) {
     const song = this.song();
-    const t0 = this.now() + START_DELAY_MS + delay;
+    const t0 = at ?? this.now() + START_DELAY_MS + delay;
     this.anchor = { tick: 0, ms: t0, bpm: song.bpm };
     this.startMs = t0; // nothing plays before the first beat, however early its timing offset
     this.section = 0;
     this.secBar = -1;
     this.enterSong = this.mode === 'song';
+    this.secStart = undefined;
     this.nextBar = 0;
     this.nextClock = 0;
     this.bars = []; // the latest bars' { tick, len, n }: n = bars since the chord track started
@@ -69,7 +71,7 @@ export class Engine {
     if (mode === this.mode) return;
     this.mode = mode;
     this.autoSent = []; // automation is sent afresh in song mode, and undone by the page outside it
-    if (mode === 'song') this.enterSong = true; // starts at section 1 on the next bar
+    if (mode === 'song') { this.enterSong = true; this.secStart = undefined; } // starts at section 1 on the next bar
   }
 
   // Loop mode: switch a track's pattern at the next bar while playing.
@@ -172,14 +174,80 @@ export class Engine {
   }
 
   enterSection(song, index, tick) {
+    const other = this.secStart !== undefined && index !== this.section;
     this.section = index;
     this.secBar = 0;
+    this.secStart = tick;
     const sec = song.song[index];
     this.tracks.forEach((ts, ti) => {
       const p = sec.play[ti];
+      // A pattern both sections play carries on where it was (a shared groove never jumps); the
+      // same section again starts from the top, so a section repeats as it is.
+      if (other && p && p === ts.pattern && !ts.silent && ts.pos >= 0) return;
       Object.assign(ts, { silent: p === null, pos: 0, next: tick, poolIdx: -1, count: -1 });
       if (p) ts.pattern = p;
     });
+  }
+
+  // A track's pattern in the section playing was changed or replaced while playing (the Jam view's
+  // Loop and Clear): it plays `name` from now. A copy of what it was playing carries on where that
+  // was; a pattern that's new here (the track was silent) joins in step with the section's start,
+  // as if it had been playing since then. Null = silent from now.
+  follow(ti, name, at) {
+    const ts = this.tracks?.[ti], song = this.song(), track = song.tracks[ti];
+    if (!ts || !track) return;
+    if (!name) { ts.silent = true; return; }
+    const pat = track.patterns[name];
+    if (!pat) return;
+    const fresh = ts.silent || !Number.isFinite(ts.loopStart);
+    ts.pattern = name;
+    ts.silent = false;
+    // Where its pass began: the section's start for a newcomer, else where the old pattern's did (the
+    // pattern may have grown, or changed step size).
+    // `at`: where the new pattern's pass began instead (a loop longer than the pattern was, made
+    // over several of its passes, starts at the first of them).
+    const base = at ?? (fresh ? (this.mode === 'song' ? this.secStart : undefined) : ts.loopStart);
+    if (base === undefined || ts.next < base) return;
+    const span = spanOf(pat, RATES[track.rate]), stepT = span / pat.length;
+    const k = Math.ceil((ts.next - base) / stepT - 1e-9);
+    ts.loopStart = base + Math.floor(k / pat.length) * span;
+    ts.pos = k % pat.length;
+    ts.next = Math.max(ts.next, base + Math.round(k * stepT));
+    ts.poolIdx = -1;
+    ts.count = -1;
+  }
+  // The section playing counts as having begun at `tick` (whole bars earlier than it did): it grew to
+  // hold a loop played over several of its repeats, which starts at the first of them.
+  backdate(tick) {
+    if (this.mode !== 'song' || this.secStart === undefined || !(tick < this.secStart)) return;
+    const song = this.song(), bar = barTicks(meterAt(song, this.section));
+    const n = Math.round((this.secStart - tick) / bar);
+    if (!n || Math.abs(this.secStart - tick - n * bar) > 1) return;
+    const total = this.secBar + n;
+    if (total < song.song[this.section].bars) {
+      this.secStart -= n * bar;
+      this.secBar = total;
+      this.sink.relabel?.(this.section, this.secBar);
+      return;
+    }
+    // Its new end has passed already (Loop pressed as a pass ended, and the next bar was already
+    // under way): its next pass, or the next section, starts with the bar playing now. Notes already
+    // sent stay sent; tracks carry on from there as if they'd started on that bar.
+    const at = this.secStart + this.secBar * bar, keep = this.tracks.map(ts => ts.next), last = song.song.length - 1;
+    const next = this.loopSection !== null ? Math.max(0, Math.min(last, this.loopSection)) : (this.section + 1) % song.song.length;
+    this.enterSection(song, next, at);
+    this.tracks.forEach((ts, ti) => {
+      if (ts.silent || ts.next !== at || !(keep[ti] > at)) return; // silent, or carried on into the next section
+      ts.next = keep[ti];
+      this.follow(ti, ts.pattern, at);
+    });
+    this.sink.relabel?.(this.section, 0);
+  }
+  // Where the pattern a track is playing began its latest pass (ticks): a loop made now is placed
+  // against it. Null when the track isn't playing.
+  patternStart(ti) {
+    const ts = this.tracks?.[ti];
+    return this.playing && ts && !ts.silent && Number.isFinite(ts.loopStart) ? ts.loopStart : null;
   }
 
   // Automation lanes (song mode only), every sixteenth note: each lane's value at the song's bar,
@@ -220,7 +288,7 @@ export class Engine {
     const grid = this.tickTime(ts.next);
     let at = grid;
     // Swing delays every second step: 50% is straight, 66% a triplet feel, 75% dotted.
-    if (!pat.beats && SWUNG_RATES.has(track.rate) && Math.floor(ts.next / rate) % 2 === 1) at += (song.swing / 100 - 0.5) * 2 * stepMs;
+    if (!pat.beats && !pat.loops && SWUNG_RATES.has(track.rate) && Math.floor(ts.next / rate) % 2 === 1) at += (song.swing / 100 - 0.5) * 2 * stepMs;
 
     // Following the chord track (chords.js): note-pool tracks play the chord, others move or fit to it.
     const ch = track.follow && !ts.silent ? this.chordFor(song, ts.next) : null, chord = ch?.chord;

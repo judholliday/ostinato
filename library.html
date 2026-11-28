@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Library · Ostinato</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="library.css">
+  <link rel="stylesheet" href="theme.css">
+  <!-- The Library tab of index.html: everything you've kept, to find, open, rename, delete and export. -->
+  <script>if (top === self) location.replace('index.html' + location.search + '#library');</script>
+</head>
+<body>
+  <header class="bar">
+    <div class="brand">
+      <span class="brand-mark">O</span>
+      <span class="brand-name">Ostinato</span>
+      <nav class="app-nav" aria-label="Switch view" data-page="library"></nav>
+    </div>
+    <span class="spacer"></span>
+  </header>
+
+  <main class="lib-page">
+    <aside class="lib-side">
+      <input id="q" type="search" placeholder="Search everything" spellcheck="false" autocomplete="off" aria-label="Search the library">
+      <div id="sides" class="lib-sides"></div>
+    </aside>
+    <section class="lib-main">
+      <div class="lib-tools">
+        <b id="heading">Everything</b><span id="count" class="hint"></span>
+        <span class="seg-btn" id="source"><button data-source="">All</button><button data-source="mine">Yours</button><button data-source="factory">Factory</button></span>
+        <span class="spacer"></span>
+        <span id="sel" class="hint"></span>
+        <button class="ghost small" id="export-sel" hidden title="Download the ticked songs, sounds, patterns, clips and recordings as one file (Transfer can import it)">Export ticked</button>
+        <button class="ghost small" id="clear-sel" hidden>Untick all</button>
+      </div>
+      <p class="hint tip">Everything you've kept, and what comes with Ostinato. Open takes a song, jam or sound to its tab; ☆ makes a favourite (they come first in every picker); tick several to export them together. Removed files go to a deleted/ folder at home.</p>
+      <div id="list" class="lib-rows" tabindex="0"></div>
+    </section>
+  </main>
+
+  <audio id="player" hidden></audio>
+  <div id="toasts" class="toasts"></div>
+  <script type="module" src="js/library/ui.js"></script>
+  <script type="module" src="js/core/topbar.js"></script>
+</body>
+</html>

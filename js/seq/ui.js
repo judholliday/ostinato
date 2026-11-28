@@ -22,18 +22,33 @@ import { STOCK } from './stock.js';
 import { portLabel, looksLikeSynthIn, looksLikeSynthOut } from '../core/midiports.js';
 import { soundReporter } from '../core/sounding.js';
 import { showAudioDelay } from '../core/audiodelay.js';
-import { openSoundPicker } from '../core/soundpicker.js';
+import { openSoundPicker, closeSoundPicker } from '../core/soundpicker.js';
+import { refreshPicker, openPicker } from '../core/picker.js';
+import { commonType } from '../core/catalog.js';
 import { deviceForOut } from '../core/devices.js';
 import { storage, placeOf, stemOf } from '../core/storage.js';
 import { STATIC } from '../core/mode.js';
-import { QWERTY, QWERTY_LABEL, attachQwerty, qwertyRange, setQwertyScale } from '../core/qwerty.js';
+import { QWERTY, attachQwerty, qwertyRange, setQwertyScale } from '../core/qwerty.js';
 import { LabSynth, FxChain } from '../lab/engine.js';
 import { rackOf, SYNC, MODULES, turnKnob } from '../lab/patch.js';
 import { macroForCC } from '../core/knobs.js';
+import { attachJamView } from './jamview.js';
+import * as LP from './loops.js';
+import * as TK from './takes.js';
+import { jamToSong } from '../jam/tosong.js';
+import { cleanJam, isJamFile } from '../jam/model.js';
+import { keysIn, resolveKeysIn, onSetting, setting, setSettings, thruOn, clockOuts, soundFollowsOn } from '../core/settings.js';
+import { pushEdit, pushSwitch, step, unsavedText } from '../core/history.js';
 import { FACTORY_RACKS } from '../lab/racks.js';
+import { editSound } from '../core/editsound.js';
 import { Tap, cut, encodeWav } from '../rec/audio.js';
 
 const $ = sel => document.querySelector(sel);
+// The selected-thing panel shows track and section controls outside #tracks and #song, so their
+// handlers listen there too (the track part sits in a data-t element, like a track).
+// The track's controls: the editor, its settings, and a track's FX in its Mixer strip (all inside data-t).
+function onTracks(type, fn) { for (const id of ['#tracks', '#mixer']) $(id).addEventListener(type, fn); }
+function onSong(type, fn) { $('#song').addEventListener(type, fn); $('#insp-sec').addEventListener(type, fn); }
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const COLORS = ['#ff6a2b', '#4fc28a', '#6aa9ff', '#c38bff', '#f3b33d', '#ff5fa2', '#3fd0d4', '#b5c94a'];
 
@@ -60,16 +75,17 @@ function toast(text, kind = '') {
 let song;
 let fileName = null; // the file in data/sequences/ this song was loaded from or saved to
 let dirty = false;
-const prefs = { songOpen: true, chordsOpen: false, mixOpen: false, mode: 'loop', follow: true, soundFollows: true, keysIn: null, thru: true, clockOut: [], collapsed: [], click: 'rec', countIn: true, clickVol: 60, ...store.get('prefs', {}) };
+const prefs = { songOpen: true, chordsOpen: false, mixOpen: false, mode: 'loop', follow: true, soundFollows: true, thru: true, clockOut: [], collapsed: [], click: 'rec', countIn: true, clickVol: 60, ...store.get('prefs', {}) };
 // The performance pad's state (perfStrip below).
 const xy = { mode: PAD_MODES.includes(prefs.perfMode) ? prefs.perfMode : 'filter', hold: false, down: false, on: false, x: 0.5, y: 0.5 };
 const savePrefs = () => store.set('prefs', prefs);
 let views = []; // per track: { pat (pattern shown), page, collapsed, kbdLow, lastNote }
-let sel = { t: 0, i: 0, open: true };
+let sel = { t: 0, i: 0, open: false };
 let clipboard = null;
 // The armed track (or null): only it takes notes from the keyboard (steps when stopped, the note
 // pool when latched). Not saved: every session starts unarmed, so playing never overwrites by accident.
 let armed = null;
+let jv = null; // the Jam view (jamview.js), made once the page is ready
 const live = { pos: [], pattern: [], silent: [], poolNote: [], section: 0, bar: 0, bars: 0, barAt: 0 };
 let midi = null;
 let sysexOk = false; // SysEx is needed to send XL sounds
@@ -77,7 +93,7 @@ let sysexOk = false; // SysEx is needed to send XL sounds
 function syncViews() {
   while (views.length < song.tracks.length) {
     const ti = views.length;
-    views.push({ pat: song.tracks[ti].pattern, page: 0, collapsed: !!prefs.collapsed[ti], roll: !!prefs.roll?.[ti], rollTop: null, rollLen: 2, rollSel: null, kbdLow: 36, lastNote: 48, ai: newAi(), ideas: newIdeas(), lib: newLib(), snd: newSnd(), feelOpen: false });
+    views.push({ pat: song.tracks[ti].pattern, page: 0, collapsed: false, rollTop: null, rollLen: 2, rollSel: null, kbdLow: 36, lastNote: 48, ai: newAi(), ideas: newIdeas(), snd: newSnd(), feelOpen: false });
   }
   views.length = song.tracks.length;
   views.forEach((v, ti) => { v.page = Math.min(v.page, pages(ti) - 1); });
@@ -113,15 +129,25 @@ function pagerHTML(ti) {
 const undoStack = [], redoStack = [];
 let snapshot = null, lastPush = 0, saveTimer = null;
 
+// Patterns made of loops (the Jam view, loops.js): a track's new step size re-works them out; steps
+// edited by hand make one an ordinary pattern (what you hear stays; Undo brings the loops back).
+let lastRates = [];
+function settleLoops() {
+  if (!song.tracks.some(t => M.patternNames(t).some(n => t.patterns[n].loops))) { lastRates = song.tracks.map(t => t.rate); return; }
+  song.tracks.forEach((t, ti) => { if (lastRates[ti] && lastRates[ti] !== t.rate) LP.deriveTrack(t, { keepRate: true }); });
+  lastRates = song.tracks.map(t => t.rate);
+  const dropped = LP.settleLoops(song);
+  if (dropped.length) toast(`${dropped.map(d => `Pattern ${d.name} on ${song.tracks[d.ti].name}`).join(', ')} ${dropped.length === 1 ? 'is an ordinary pattern' : 'are ordinary patterns'} now: you changed its steps, so the loops it was made of went. What you hear stays; Undo brings the loops back.`);
+}
+
 // Call after every edit. Quick repeated edits (dragging a slider) share one undo step, and so do
 // all the notes recorded in one run (coalesce: 'rec').
 function changed({ coalesce = false } = {}) {
+  settleLoops();
   const now = performance.now();
   if (coalesce === 'rec' ? !rec.pushed : !coalesce || now - lastPush > 800) {
     if (coalesce === 'rec') rec.pushed = true;
-    undoStack.push(snapshot);
-    if (undoStack.length > 200) undoStack.shift();
-    redoStack.length = 0;
+    pushEdit(undoStack, redoStack, snapshot);
     lastPush = now;
   }
   snapshot = JSON.stringify(song);
@@ -133,17 +159,23 @@ function changed({ coalesce = false } = {}) {
   syncFx();
 }
 
-function restore(json) {
+// entry: the song before an edit (a string), or another song from before a switch ({ doc, meta };
+// core/history.js), which comes back with its file name and saved state.
+function restore(entry) {
+  const json = typeof entry === 'string' ? entry : entry.doc;
+  if (engine.playing && typeof entry !== 'string') stop();
   song = M.normalizeSong(JSON.parse(json));
   snapshot = json;
-  dirty = true;
+  if (typeof entry === 'string') dirty = true;
+  else { fileName = entry.meta.fileName; dirty = entry.meta.dirty; views = []; sel = { t: 0, i: 0, open: false }; liveSound = null; armed = null; }
   syncViews();
   syncBacking();
   saveWorking();
   renderAll();
 }
-function undo() { if (!undoStack.length) return; redoStack.push(snapshot); restore(undoStack.pop()); }
-function redo() { if (!redoStack.length) return; undoStack.push(snapshot); restore(redoStack.pop()); }
+const current = () => ({ doc: snapshot, meta: { fileName, dirty } });
+function undo() { const e = step(undoStack, redoStack, current()); if (e) restore(e); }
+function redo() { const e = step(redoStack, undoStack, current()); if (e) restore(e); }
 
 // The song being edited is kept in this browser, so a reload never loses work.
 function saveWorking() {
@@ -151,20 +183,30 @@ function saveWorking() {
   saveTimer = setTimeout(() => store.set('working', { song, fileName, dirty }), 300);
 }
 
+// Opens a song in place of this one. With unsaved changes, this one stays one Undo away (and a
+// toast says so); returns that.
 function load(raw, file, isDirty = false) {
   if (engine.playing) stop();
+  const was = song?.name, kept = snapshot !== null && pushSwitch(undoStack, redoStack, { ...current(), unsaved: dirty });
   song = M.normalizeSong(raw);
+  jv?.tracksChanged();
   fileName = file;
   dirty = isDirty;
   views = [];
-  sel = { t: 0, i: 0, open: true };
+  sel = { t: 0, i: 0, open: false };
+  // Another song starts from its top: no section looping (the Jam view sets its own when shown).
+  songSel = 0;
+  loopSec = prefs.view === 'jam' && (jv?.repeat() ?? true) ? 0 : null;
+  engine.loopSection = loopSec;
   syncViews();
   snapshot = JSON.stringify(song);
-  undoStack.length = redoStack.length = 0;
   liveSound = null;
   armed = null;
+  forgetTakes();
   saveWorking();
   renderAll();
+  if (kept) toast(`Undo brings back "${was}" with its unsaved changes.`);
+  return kept;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -174,7 +216,7 @@ const outputs = () => midi ? [...midi.outputs.values()].filter(p => p.state !== 
 const inputs = () => midi ? [...midi.inputs.values()].filter(p => p.state !== 'disconnected') : [];
 const outPort = name => outputs().find(p => p.name === name) || null;
 let clockTargets = [];
-const updateClockTargets = () => { clockTargets = outputs().filter(p => prefs.clockOut.includes(p.name)); };
+const updateClockTargets = () => { clockTargets = outputs().filter(p => clockOuts().includes(p.name)); };
 
 function send(port, data, at) {
   try { port.send(data, at); } catch (e) { console.warn('MIDI send failed', port.name, e); }
@@ -193,6 +235,7 @@ const sendPan = (t, port = outPort(t.out)) => { if (port) send(port, [0xb0 | (t.
 let pulses = 0, barMeter = '4/4';
 const beatMs = meter => 60000 / song.bpm * 4 / M.meterParts(meter).d;
 const clickOn = () => prefs.click === 'on' || (prefs.click === 'rec' && (rec.on || !!perf));
+let barSeq = 0, relabelled = null; // the sink's bar updates, and a relabel of the latest (engine.backdate)
 const sink = {
   start(at) { pulses = 0; for (const p of clockTargets) send(p, [0xfa], at); },
   clock(at) {
@@ -239,8 +282,15 @@ const sink = {
     const meter = engine.meterNow(song);
     pulses = 0;
     barMeter = meter;
-    later(at, () => { Object.assign(live, { section, bar, barAt: performance.now(), meter }); live.bars++; paintSong(); });
+    const seq = ++barSeq;
+    later(at, () => {
+      const r = relabelled?.seq === seq ? relabelled : { section, bar };
+      Object.assign(live, { section: r.section, bar: r.bar, barAt: performance.now(), meter }); live.bars++; paintSong();
+    });
   },
+  // The bar playing now is counted as another (engine.backdate: the section grew under it), also
+  // when its own update, scheduled ahead, hasn't been shown yet.
+  relabel(section, bar) { relabelled = { seq: barSeq, section, bar }; Object.assign(live, { section, bar }); paintSong(); },
 };
 const r1 = v => Math.round(v * 10) / 10;
 
@@ -462,16 +512,24 @@ const sameSound = (a, b) => !!a && !!b && a.data.length === b.data.length && a.d
 
 if (soundChannel) soundChannel.onmessage = e => {
   if (e.data?.type === 'qwerty') {
-    if (e.data.from === 'recorder' && prefs.keysIn === QWERTY && (onScreen() || view === 'capture')) {
+    if (e.data.from === 'recorder' && keysIn() === QWERTY && (onScreen() || view === 'capture')) {
       if (onScreen()) onQwerty(e.data.data, e.data.wall - performance.timeOrigin); else thruOnly(e.data.data, e.data.wall - performance.timeOrigin);
     }
     return;
   }
   if (onRecorderMessage(e.data || {})) return;
   if (e.data?.type === 'instruments-changed') { refreshInstruments(); return; }
+  if (e.data?.type === 'edit-ended' && trackLink?.id === e.data.link) { trackLink = null; return; }
   if (e.data?.type === 'instrument') {
     // A take's sound being edited in the Sound Lab (linked from Capture): its loop follows along.
     if (e.data.link && audition?.link === e.data.link && auditionLab) auditionLab.setPatch(e.data.patch);
+    // A track's sound being edited (✎ Edit): that track takes it, even if it's renamed there.
+    if (e.data.link && trackLink?.id === e.data.link) {
+      const t = song.tracks[trackLink.ti]?.name === trackLink.name ? song.tracks[trackLink.ti] : song.tracks.find(x => x.name === trackLink.name);
+      const inst = M.cleanInst({ name: e.data.name, patch: e.data.patch });
+      if (t && inst && JSON.stringify(t.inst) !== JSON.stringify(inst)) { t.inst = inst; changed({ coalesce: true }); renderTrack(song.tracks.indexOf(t)); }
+      return;
+    }
     // An instrument being edited in the Lab: tracks using it (by name) follow along.
     const inst = M.cleanInst({ name: e.data.name, patch: e.data.patch });
     let any = false;
@@ -489,6 +547,15 @@ if (soundChannel) soundChannel.onmessage = e => {
     if (!sameSound(t.sound, sound)) { t.sound = sound; changed({ coalesce: true }); renderTrack(liveSound); }
   } else if (first || song.tracks.some(x => isXLOut(x.out) && !x.sound)) renderTracks(); // "Use editor sound (NAME)"
 };
+
+// ✎ Edit on a Computer track: its sound opens in the Sound Lab linked to this track (core/editsound.js).
+let trackLink = null, linkCount = 0; // { id, ti, name }
+function editTrackSound(ti) {
+  const t = song.tracks[ti];
+  if (!t?.inst) return;
+  trackLink = { id: `seq:${++linkCount}`, ti, name: t.name };
+  editSound(soundChannel, { link: trackLink.id, from: 'sequencer', title: t.name, sound: { kind: 'lab', name: t.inst.name, patch: t.inst.patch } });
+}
 
 // Sends a track's sound to the XL and shows it in the editor; it becomes the live sound.
 function sendSound(ti, { show = true } = {}) {
@@ -535,7 +602,7 @@ const ticker = new Worker(URL.createObjectURL(new Blob(
 ticker.onmessage = () => { engine.pump(); if (engine.anchor !== sentAnchor) postTransport(); };
 
 // `countIn` (true/false) overrides the Rec count-in setting (the Recorder's performances).
-function play({ countIn: force, delay = 0, from } = {}) {
+function play({ countIn: force, delay = 0, from, at = null } = {}) {
   if (engine.playing) return null;
   engine.from = from ?? loopSec ?? 0;
   engine.loopSection = loopSec;
@@ -549,8 +616,8 @@ function play({ countIn: force, delay = 0, from } = {}) {
   startBacking();
   // Count-in: with Rec on, one bar of clicks (in the first bar's meter) before the first beat.
   const first = engine.mode === 'song' ? M.meterAt(song, engine.from) : song.meter, beats = M.meterParts(first).n, bm = beatMs(first);
-  const countIn = (typeof force === 'boolean' ? force : rec.on && prefs.countIn) ? beats * bm : 0;
-  const t0 = engine.play({ delay: countIn + delay });
+  const countIn = at === null && (typeof force === 'boolean' ? force : rec.on && prefs.countIn) ? beats * bm : 0;
+  const t0 = engine.play({ delay: countIn + delay, at });
   for (let k = 0; countIn && k < beats; k++) synth.click(t0 - countIn + k * bm, k === 0, prefs.clickVol / 100);
   Object.assign(live, { pos: [], pattern: [], silent: [], poolNote: [], section: 0, bar: 0, bars: 0, barAt: t0, startAt: t0, meter: first, countBeats: beats, countMs: bm });
   ticker.postMessage(25);
@@ -643,6 +710,7 @@ let sustain = false;
 const sustained = new Set();
 function setSustain(on, at) {
   sustain = on;
+  jv?.setSustain(on, at);
   for (const l of labSynths.values()) l.synth.setPedal('sustain', on); // Pedal resonance hears it
   if (!on) { for (const key of sustained) releaseKey(key, at); sustained.clear(); }
 }
@@ -668,7 +736,9 @@ function keyDown(key, vel, at) {
   const fresh = held.length === 0;
   if (!held.includes(n)) held.push(n);
   const ti = sel.t, t = song.tracks[ti], v = views[ti];
-  if (prefs.thru && !(t.mode === 'pool' && engine.playing)) { thru.get(key)?.(); thru.set(key, noteNow(ti, n, vel)); reportSound(soundOfTrack(ti)); }
+  if (thruOn() && !(t.mode === 'pool' && engine.playing)) { thru.get(key)?.(); thru.set(key, noteNow(ti, n, vel)); reportSound(soundOfTrack(ti)); }
+  if (jv?.on) { jv.noteOn(n, vel, at); return; } // the Jam view keeps it for Loop
+  if (takeDown(n, vel, at)) return; // a take of the section repeating
   if (t.mode === 'pool') {
     if (t.pool.latch && armed === ti) {
       t.pool.notes = fresh ? [n] : [...t.pool.notes.filter(x => x !== n), n];
@@ -696,6 +766,8 @@ function keyUp(key, at) {
   const k = held.indexOf(n);
   if (k >= 0) held.splice(k, 1);
   if (sustain) sustained.add(key); else releaseKey(key, at);
+  if (jv?.on) { jv.noteOff(n, at); return; }
+  takeUp(n, at);
   if (held.length) return;
   const t = song.tracks[sel.t];
   if (entered) {
@@ -710,6 +782,122 @@ function keyUp(key, at) {
 }
 
 
+// ---- takes: while a section repeats in Arrange (⟳ Loop it) and the selected track is armed, each
+// pass you play over is kept as a take (js/seq/takes.js); the panel beside Arrange lists them, and
+// picking one puts it in that section (Original puts back what was there). Kept for this session.
+const takes = new Map(); // `${si}:${ti}` -> { list: [{ n, notes, length }], count, before, using }
+let taking = null; // the pass being played: { si, ti, start, length, played: [{ t, off, note, vel }], open: Map }
+const takeKey = (si, ti) => `${si}:${ti}`;
+const takeOn = () => engine.playing && engine.mode === 'song' && !jv?.on && loopSec !== null && engine.section === loopSec
+  && armed !== null && armed === sel.t && !rec.on && !perf && !stem && song.tracks[armed]?.mode === 'steps';
+const heardTick = (ms = performance.now()) => engine.tickAt(ms - latencyMs());
+// The pass of the repeating section heard at tick h (the engine enters the next one a little ahead).
+function passAt(h) {
+  if (engine.secStart === undefined || !song.song[loopSec]) return null;
+  const length = song.song[loopSec].bars * M.barTicks(M.meterAt(song, loopSec));
+  return { start: h >= engine.secStart ? engine.secStart : engine.secStart - length, length };
+}
+function takeDown(n, vel, at) {
+  if (!takeOn()) return false;
+  if (!taking) takeTick();
+  if (!taking) return false;
+  const p = { t: heardTick(at), off: null, note: n, vel };
+  taking.played.push(p);
+  taking.open.set(n, p);
+  return true;
+}
+function takeUp(n, at) {
+  const p = taking?.open.get(n);
+  if (p) { p.off = heardTick(at); taking.open.delete(n); }
+}
+function closePass(start, length, partial = false) {
+  const tk = taking, notes = TK.passNotes(tk.played, start, length);
+  tk.played = tk.played.filter(p => p.t >= start + length - TK.EARLY);
+  if (!notes.length) return;
+  const key = takeKey(tk.si, tk.ti), e = takes.get(key) || { list: [], count: 0, before: null, using: null };
+  takes.set(key, e);
+  e.count++;
+  TK.keepTake(e.list, { n: e.count, notes, length, partial }, e.using);
+  if (e.count === 1) toast(`Take 1 of ${secName(tk.si)} on ${song.tracks[tk.ti].name} kept. Play it again for another; pick one beside the song to put it in.`);
+  renderInspector();
+}
+function endTaking() {
+  const tk = taking;
+  if (tk && tk.played.some(p => p.t >= tk.start - TK.EARLY)) closePass(tk.start, tk.length, true);
+  taking = null;
+  renderInspector();
+}
+function takeTick() {
+  if (!takeOn()) { if (taking) endTaking(); return; }
+  const h = heardTick(), p = passAt(h);
+  if (!p) return;
+  if (!taking || taking.si !== loopSec || taking.ti !== armed) {
+    if (taking) endTaking();
+    taking = { si: loopSec, ti: armed, start: p.start, length: p.length, played: [], open: new Map() };
+    renderInspector();
+    return;
+  }
+  if (p.start > taking.start && h >= p.start + TK.EARLY) {
+    closePass(taking.start, taking.length);
+    Object.assign(taking, { start: p.start, length: p.length });
+  }
+}
+setInterval(takeTick, 50);
+const secName = si => song.song[si]?.name || `Section ${si + 1}`;
+// Picking a take: it becomes what the track plays in the section (one undo step). The first pick
+// keeps what was there, which Original puts back; Keep forgets that.
+function useTake(si, ti, n) {
+  const e = takes.get(takeKey(si, ti)), take = e?.list.find(x => x.n === n), t = song.tracks[ti];
+  if (!take || !t || !song.song[si]) return;
+  if (e.before === null) e.before = JSON.stringify({ play: song.song[si].play[ti], patterns: t.patterns, rate: t.rate, pattern: t.pattern, bars: song.song.map(x => x.bars) });
+  if (!LP.setLoops(song, si, ti, [TK.takeLoop(take)])) { toast(`${t.name} has ${M.MAX_PATTERNS} patterns already.`, 'err'); return; }
+  e.using = n;
+  takeChanged(si, ti);
+}
+function originalTake(si, ti) {
+  const e = takes.get(takeKey(si, ti)), t = song.tracks[ti];
+  if (!e?.before || !t) return;
+  const b = JSON.parse(e.before);
+  song.song[si].play[ti] = b.play;
+  Object.assign(t, { patterns: b.patterns, rate: b.rate, pattern: b.pattern });
+  b.bars.forEach((n, i) => { if (song.song[i]) song.song[i].bars = n; });
+  e.before = null;
+  e.using = null;
+  takeChanged(si, ti);
+}
+function takeChanged(si, ti) {
+  changed();
+  if (engine.playing && engine.section === si) engine.follow(ti, song.song[si].play[ti], engine.secStart);
+  views[ti] && (views[ti].pat = song.song[si].play[ti] || views[ti].pat);
+  renderTracks();
+  renderSong();
+}
+function forgetTakes() { takes.clear(); taking = null; }
+// The takes of section si on track ti, for the panel (track and section).
+function takesHTML(si, ti, { title = true } = {}) {
+  const e = takes.get(takeKey(si, ti)), t = song.tracks[ti], here = taking && taking.si === si && taking.ti === ti;
+  if (!e?.list.length && armed !== ti) return '';
+  const hint = here ? `<p class="hint take-live">● Taking: each time ${esc(secName(si))} comes round, what you play is kept as a take.</p>`
+    : armed !== ti ? ''
+    : loopSec !== null ? `<p class="hint tip">Press Play and play over ⟳ ${esc(secName(loopSec))}: each time it comes round is a take, and you pick the one you want here.</p>`
+    : `<p class="hint tip">To play takes: ⟳ Loop it on a section and play over it. Each time it comes round is a take, and you pick the one you want here.</p>`;
+  const btns = (e?.list || []).map(x => `<button class="take${e.using === x.n ? ' on' : ''}" data-take="use" data-si="${si}" data-ti="${ti}" data-n="${x.n}"
+    title="Take ${x.n}${x.partial ? ' (stopped part-way)' : ''}: ${x.notes.length} note${x.notes.length === 1 ? '' : 's'}. Click to play it in ${esc(secName(si))}">${x.n}${x.partial ? '…' : ''}</button>`).join('');
+  return `<div class="insp-group takes">${title ? `<h4>Takes · ${esc(secName(si))}</h4>` : `<h4>${esc(t.name)}</h4>`}
+    ${btns ? `<span class="insp-row take-row">${btns}</span>` : ''}
+    ${e?.before ? `<span class="insp-row"><button class="ghost small" data-take="original" data-si="${si}" data-ti="${ti}" title="Put back what ${esc(t.name)} played here before you picked a take">Original</button>
+      <button class="ghost small" data-take="keep" data-si="${si}" data-ti="${ti}" title="Keep take ${e.using} (Original then has nothing to go back to; Undo still does)">Keep</button></span>` : ''}
+    ${hint}</div>`;
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-take]');
+  if (!b) return;
+  const si = +b.dataset.si, ti = +b.dataset.ti;
+  if (b.dataset.take === 'use') useTake(si, ti, +b.dataset.n);
+  else if (b.dataset.take === 'original') originalTake(si, ti);
+  else if (b.dataset.take === 'keep') { const x = takes.get(takeKey(si, ti)); if (x) x.before = null; renderInspector(); }
+});
+
 // ---- recording: while playing with Rec on, keys played go into the selected track ----
 // Notes are added to what's there (overdub), at the nearest step, held for as long as the key was.
 const rec = { on: false, pushed: false, down: new Map(), longest: new Map(), skip: [] };
@@ -723,7 +911,7 @@ function setRec(on) {
   postTransport();
   const t = song.tracks[sel.t];
   if (on && t.mode === 'pool') toast('Recording fills in Steps tracks. On a note-pool track, the keys you hold set the pool.');
-  else if (on && !prefs.keysIn) toast('Choose your keyboard under MIDI in to record.');
+  else if (on && !keysIn()) toast('Choose your keyboard under Setup (top bar) to record.');
   else if (on && !engine.playing) toast(`Rec is on: press Play and play your keyboard to record into ${t.name}.`);
 }
 
@@ -804,11 +992,10 @@ function wireInputs() {
     wired.add(input);
     input.addEventListener('midimessage', e => {
       const d = e.data;
-      if ((d[0] & 0xf0) === 0x90 && d[2] > 0) noteSeen(input, d[1]);
-      if (input.name !== prefs.keysIn) return;
+      if (input.name !== keysIn()) return;
       // Only while the sequencer is on screen: keys played while auditioning in the microKORG XL editor
       // shouldn't fill in steps behind your back. On Capture they only sound.
-      if (onScreen()) onKeys(d, e.timeStamp);
+      if (onScreen()) { if (!jv?.padMessage(d, e.timeStamp)) onKeys(d, e.timeStamp); }
       else if (view === 'capture') thruOnly(d, e.timeStamp);
     });
     input.open?.().catch(() => {});
@@ -819,7 +1006,11 @@ const onScreen = () => !window.frameElement || !window.frameElement.hidden;
 // Which view index.html shows. While it's Capture, keys play through the selected track (so what
 // you play is heard, and captured with its sound) but don't change any pattern.
 let view = 'sequencer';
-addEventListener('message', e => { if (e.origin === location.origin && e.data?.type === 'view') view = e.data.view; });
+addEventListener('message', e => {
+  if (e.origin !== location.origin) return;
+  if (e.data?.type === 'view') view = e.data.view;
+  if (e.data?.type === 'song-view') showView(e.data.view); // the host was asked for the Jam (an old link)
+});
 parent.postMessage({ type: 'view-hello' }, location.origin);
 function thruOnly(data, at) {
   const type = data[0] & 0xf0, key = data[1];
@@ -827,7 +1018,7 @@ function thruOnly(data, at) {
   else if (type === 0xb0 && key === 67) for (const l of labSynths.values()) l.synth.setPedal('soft', data[2] >= 64);
   else if (type === 0x90 && data[2] > 0) {
     if (sustained.delete(key)) releaseKey(key, at);
-    if (!prefs.thru) return;
+    if (!thruOn()) return;
     thru.get(key)?.();
     thru.set(key, noteNow(sel.t, M.snapToScale(key, song.scale), data[2]));
     reportSound(soundOfTrack(sel.t));
@@ -835,26 +1026,9 @@ function thruOnly(data, at) {
 }
 
 // The computer keyboard as MIDI in (core/qwerty.js): typed here, or on the Capture tab.
-const qwertyIn = { name: QWERTY };
-const onQwerty = (d, ts) => { if ((d[0] & 0xf0) === 0x90) noteSeen(qwertyIn, d[1]); onKeys(d, ts); };
-attachQwerty({ active: () => prefs.keysIn === QWERTY && onScreen(), onMessage: onQwerty, channel: soundChannel, from: 'sequencer', drums: () => !!song.tracks[sel.t] && isDrums(song.tracks[sel.t]),
+const onQwerty = (d, ts) => onKeys(d, ts);
+attachQwerty({ active: () => (keysIn() === QWERTY || !!jv?.on) && onScreen(), onMessage: onQwerty, channel: soundChannel, from: 'sequencer', drums: () => !!song.tracks[sel.t] && isDrums(song.tracks[sel.t]),
   onOctave: () => { renderPorts(); toast(`Computer keyboard: ${qwertyRange()}`); }, onMode: text => toast(text) });
-
-// The light next to MIDI in: green for notes on the chosen port; amber when notes arrive on a
-// different port (so it's clear which one to choose).
-let ledTimer = null, lastOther = null;
-function noteSeen(input, note) {
-  const chosen = input.name === prefs.keysIn, led = $('#keys-led');
-  lastOther = chosen ? null : input.name;
-  $('#keys-last').classList.toggle('fix', !chosen);
-  led.className = `keys-led ${chosen ? 'ok' : 'other'}`;
-  $('#keys-last').textContent = chosen ? M.noteName(note) : `${M.noteName(note)} from ${input.name}?`;
-  const label = input.name === QWERTY ? QWERTY_LABEL : portLabel(input);
-  led.title = chosen ? `Last note ${M.noteName(note)} from ${label}`
-    : `A note arrived from ${label}, which isn't the MIDI in port. Click to use it.`;
-  clearTimeout(ledTimer);
-  ledTimer = setTimeout(() => { led.className = 'keys-led'; }, 400);
-}
 
 function status(text, kind = '') {
   const el = $('#midi-status');
@@ -864,30 +1038,7 @@ function status(text, kind = '') {
 
 function renderPorts() {
   const ins = inputs(), outs = outputs();
-  // If the saved port isn't connected (unplugged, or a name saved from the simulator), use the
-  // XL's keyboard, or else the first input.
-  // With no MIDI keyboard at all, the computer keyboard plays.
-  // The computer keyboard chosen for you (no MIDI keyboard was there) gives way to a real one when
-  // it's connected; chosen by you, it stays. Old settings without the flag count as for you.
-  const auto = prefs.keysInAuto !== false;
-  if (!prefs.keysIn || (prefs.keysIn !== QWERTY && !ins.some(p => p.name === prefs.keysIn)) || (prefs.keysIn === QWERTY && auto && ins.length)) {
-    const guess = ins.find(p => /mpk|akai/i.test(p.name)) || ins.find(looksLikeSynthIn) || ins[0];
-    prefs.keysIn = guess ? guess.name : QWERTY;
-    prefs.keysInAuto = true;
-    savePrefs();
-  }
-  const keys = $('#keys-in');
-  keys.innerHTML = `<option value="">— none —</option>` + ins.map(p => `<option value="${esc(p.name)}">${esc(portLabel(p))}</option>`).join('')
-    + `<option value="${QWERTY}">${QWERTY_LABEL}</option>`
-    + (prefs.keysIn && prefs.keysIn !== QWERTY && !ins.some(p => p.name === prefs.keysIn) ? `<option value="${esc(prefs.keysIn)}">${esc(prefs.keysIn)} (not connected)</option>` : '');
-  keys.title = prefs.keysIn === QWERTY ? `A–K and W E T Y U O P play ${qwertyRange()}; Z / X change octave` : '';
-  keys.value = prefs.keysIn || '';
-  $('#clock-list').innerHTML = outs.length
-    ? outs.map(p => `<label><input type="checkbox" value="${esc(p.name)}" ${prefs.clockOut.includes(p.name) ? 'checked' : ''}> ${esc(portLabel(p))}</label>`).join('')
-      + `<span class="hint">Set the XL's Clock to Auto or Ext-USB to sync its arpeggiator.</span>`
-    : '<span class="hint">No MIDI outputs.</span>';
-  const on = outs.filter(p => prefs.clockOut.includes(p.name));
-  $('#clock-sum').textContent = on.length ? `to ${on.map(p => portLabel(p).replace(/ \(.*\)$/, '')).join(', ')}` : 'off';
+  resolveKeysIn(ins); // the keyboard you play: chosen under Setup, for every tab (core/settings.js)
   updateClockTargets();
   if (midi) status(`MIDI: ${outs.length} output${outs.length === 1 ? '' : 's'}, ${ins.length} input${ins.length === 1 ? '' : 's'}`, outs.length ? 'ok' : 'warn');
 }
@@ -902,6 +1053,7 @@ function renderAll() {
   renderChords();
   renderMixer();
   renderTracks();
+  jv?.render();
 }
 
 // ---- the chord track (chords.js does the music) ----
@@ -1002,6 +1154,7 @@ function renderMixer() {
       <div class="meter" title="${pc ? 'Level (peak)' : 'No meter for hardware'}"><i data-meter="${ti}"></i></div>
       ${mixSlider(ti, 'vol', 'Level', t.vol, 0, 127, 1, String(t.vol), 'Level (100 = as the sound was made); sent to hardware as CC 7')}
       ${mixSlider(ti, 'pan', 'Pan', t.pan, -1, 1, 0.01, panText(t.pan), 'Left to right; sent to hardware as CC 10')}
+      ${pc ? `<div class="mx-fx">${fxHTML(t.fx, 'fx', 'this track')}</div>` : ''}
       ${mixSlider(ti, 'reverb', 'Reverb', t.reverb, 0, 1, 0.01, pct(t.reverb), pc ? 'How much goes to the shared reverb' : why, !pc)}
       ${mixSlider(ti, 'delay', 'Delay', t.delay, 0, 1, 0.01, pct(t.delay), pc ? 'How much goes to the shared delay' : why, !pc)}
       ${mixSlider(ti, 'duck', 'Duck', t.duck, 0, 1, 0.01, pct(t.duck), pc ? 'How far this track dips each time the side-chain source plays (its kicks, if it\'s a drum track)' : why, !pc || t.sidechain)}
@@ -1032,7 +1185,7 @@ function masterStrip() {
     <label class="mx-row" title="How much of the mix goes through the rack (the rest stays dry)"><span>Mix</span><input type="range" data-act="mfx-mix" min="0" max="100" value="${Math.round(fx.mix * 100)}"><b>${Math.round(fx.mix * 100)}%</b></label>` : '<p class="hint">None. Pick a built-in rack, or build one in the Sound Lab.</p>'}
     <div class="mx-btns">
       ${fx ? `<button class="small ${fx.off ? 'ghost' : 'on'}" data-act="mfx-off" title="${fx.off ? 'Bypassed: click to hear the effects again' : 'On: click to bypass, to compare'}">${fx.off ? 'Bypassed' : 'On'}</button>` : ''}
-      <button class="small" data-act="mfx-edit" title="Open these effects in the Sound Lab to change them, add or remove effects; the Sequencer plays your changes as you make them">${fx ? 'Edit' : 'Build'} in Sound Lab</button>
+      <button class="small" data-act="mfx-edit" title="Open these effects in the Sound Lab to change them, add or remove effects; the song plays your changes as you make them">${fx ? 'Edit' : 'Build'} in Sound Lab</button>
     </div>
   </div>`;
 }
@@ -1165,7 +1318,7 @@ $('#render-song').onclick = () => {
     <button class="small" data-render="mix">Mix</button>
     <button class="small" data-render="stems">Mix + stems (${n} track${n === 1 ? '' : 's'})</button>
     <button class="ghost small" data-render="cancel">Cancel</button>`
-    : `<span>Nothing to render: only computer sounds can be rendered (hardware: Capture's Print stems).</span> <button class="ghost small" data-render="cancel">OK</button>`);
+    : `<span>Nothing to render: only computer sounds can be rendered (hardware: Print stems in Recent playing).</span> <button class="ghost small" data-render="cancel">OK</button>`);
 };
 $('#render-bar').addEventListener('click', async e => {
   const k = e.target.closest('[data-render]')?.dataset.render;
@@ -1183,8 +1336,8 @@ $('#render-bar').addEventListener('click', async e => {
     for (const st of r.stems) await save(st.chans, `${base} (${stemOf(st.name)})`);
     soundChannel?.postMessage({ type: 'recordings-changed' });
     const secs = ((performance.now() - t0) / 1000).toFixed(1);
-    renderBar(`<span>Saved ${saved.length} file${saved.length === 1 ? '' : 's'} to Capture's Recordings (${Math.round(r.seconds)} s of song in ${secs} s).${
-      r.missing.length ? ` Not included (hardware): ${esc(r.missing.join(', '))}; Capture's Print stems records those.` : ''}</span>
+    renderBar(`<span>Saved ${saved.length} file${saved.length === 1 ? '' : 's'} to your recordings in the Library (${Math.round(r.seconds)} s of song in ${secs} s).${
+      r.missing.length ? ` Not included (hardware): ${esc(r.missing.join(', '))}; Print stems in Recent playing records those.` : ''}</span>
       <button class="ghost small" data-render="cancel">OK</button>`);
   } catch (err) {
     renderBar(`<span>Couldn't render: ${esc(err.message)}</span> <button class="ghost small" data-render="cancel">OK</button>`);
@@ -1220,7 +1373,9 @@ function renderTop() {
   $('#scale-root').value = song.scale ? song.scale.root : 0;
   $('#scale-root').disabled = !song.scale;
   document.querySelectorAll('#mode button').forEach(b => b.classList.toggle('on', b.dataset.m === prefs.mode));
-  $('#follow').checked = prefs.follow;
+  // Loop patterns: the timeline isn't what's playing, so it's dimmed and a line says what is.
+  $('#song').classList.toggle('loop-mode', prefs.mode === 'loop');
+  $('#loop-note').hidden = prefs.mode !== 'loop';
   syncFx();
 }
 
@@ -1228,7 +1383,8 @@ function renderFileBar() {
   const name = $('#song-name');
   if (document.activeElement !== name) name.value = song.name;
   $('#dirty').hidden = !dirty;
-  $('#dirty').textContent = fileName ? 'unsaved changes' : 'not saved yet';
+  $('#dirty').textContent = unsavedText(!!fileName);
+  $('#revert').hidden = !(dirty && fileName);
   $('#delete').disabled = !fileName;
   $('#undo').disabled = !undoStack.length;
   $('#redo').disabled = !redoStack.length;
@@ -1240,7 +1396,9 @@ function renderFileBar() {
 // Rows: the sections (click one to edit it in the bar above), bar numbers, the chord on each bar
 // (when there's a chord track), and each track's pattern per section (click to change it; faint
 // marks show where a shorter pattern starts again). While the song plays a line shows where it is.
-let songSel = 0; // the section shown in the section bar
+let songSel = 0; // the section whose settings show when a section's name is clicked
+let edSec = 0; // the section of the box open in the editor (with sel.t, the track)
+const TL_LABEL = 196; // the timeline's first column: track names and their controls
 let loopSec = null; // a section played over and over (Loop it), or null
 const secStarts = () => { let a = 0; return song.song.map(s => { const at = a; a += s.bars; return at; }); };
 function renderSong() {
@@ -1252,10 +1410,152 @@ function renderSong() {
   engine.loopSection = loopSec;
   if (!prefs.songOpen) { paintSong(); return; }
   const starts = secStarts(), total = starts.at(-1) + song.song.at(-1).bars, sec = song.song[songSel];
-  const bw = Math.max(26, Math.min(90, Math.floor(((el.clientWidth || 900) - 140) / total)));
+  const bw = Math.max(26, Math.min(90, Math.floor(((el.clientWidth || 900) - TL_LABEL - 20) / total)));
+  edSec = Math.min(edSec, song.song.length - 1);
   const col = b => b + 2, prog = song.chords ? CH.progression(song.chords).bars : [];
   const barOpts = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32].concat(sec.bars).filter((n, k, a) => a.indexOf(n) === k).sort((a, b) => a - b);
-  const tools = `<div class="sec-tools">
+  const secRow = song.song.map((x, i) => `<button class="tl-sec${i === songSel ? ' sel' : ''}${loopSec === i ? ' looping' : ''}" data-act="sec-pick" data-sec="${i}" style="grid-column:${col(starts[i])} / span ${x.bars}"
+      title="${esc(x.name || `Section ${i + 1}`)}: ${x.bars} bar${x.bars > 1 ? 's' : ''}${x.meter ? ` of ${x.meter}` : ''}">${loopSec === i ? '⟳ ' : ''}${esc(x.name || `Section ${i + 1}`)}${x.meter ? ` <small>${x.meter}</small>` : ''}</button>`).join('');
+  const inLoop = b => loopSec !== null && song.song[loopSec] && b >= starts[loopSec] && b < starts[loopSec] + song.song[loopSec].bars;
+  const barRow = Array.from({ length: total }, (_, b) => `<div class="tl-bar${starts.includes(b) ? ' first' : ''}${inLoop(b) ? ' loop' : ''}" style="grid-column:${col(b)}">${b + 1}</div>`).join('');
+  const chordRow = prog.length ? `<button class="tl-label" data-act="open-chords" title="The chord track (open it to change it)">Chords</button>` + Array.from({ length: total }, (_, b) => {
+    const cs = prog[b % prog.length].map(c => (c ? c.name : 'N.C.'));
+    return `<div class="tl-chord${starts.includes(b) ? ' first' : ''}" style="grid-column:${col(b)}" title="Bar ${b + 1}: ${esc(cs.join(' '))}">${esc(cs.join(' '))}</div>`;
+  }).join('') : '';
+  const trackRows = song.tracks.map((t, ti) => tlRowHTML(ti) + song.song.map((x, i) => {
+    const p = x.play[ti], pat = p && t.patterns[p];
+    const f = x.fill?.[ti], open = edSec === i && sel.t === ti && insp === 'track';
+    return `<button class="tl-cell${p ? '' : ' rest'}${f ? ' has-fill' : ''}${open ? ' open' : ''}" data-act="cell" data-sec="${i}" data-t="${ti}" style="grid-column:${col(starts[i])} / span ${x.bars};--c:${COLORS[ti]}"
+      title="${esc(t.name)} in ${esc(x.name || `section ${i + 1}`)}: ${p ? `pattern ${p}` : 'silent'}${f ? `, then fill ${f} in the last bar` : ''}. Click to open it in the editor">${p || f ? cellNotesSVG(ti, i) : ''}<span>${p || '–'}</span>${f ? `<b class="tl-fill" style="left:${((x.bars - 1) / x.bars) * 100}%">${f} fill</b>` : ''}</button>`;
+  }).join('')).join('');
+  const loopBand = loopSec !== null && song.song[loopSec] ? `<div class="tl-loop" style="left:${TL_LABEL + starts[loopSec] * bw}px;width:${song.song[loopSec].bars * bw}px" title="Looping ${esc(secName(loopSec))}"></div>` : '';
+  const html = `<div class="timeline-wrap"><div class="timeline" style="grid-template-columns:${TL_LABEL}px repeat(${total}, ${bw}px);--bw:${bw}px">
+      <div class="tl-label">Sections</div>${secRow}<div class="tl-label hint">Bar</div>${barRow}${chordRow}${trackRows}${autoHTML(total, bw)}
+      ${loopBand}<div class="tl-head" id="tl-head" hidden></div></div></div>
+    <div class="hint tip">Click a track's box to open it in the editor below (– = silent there), or a section's name for its settings. Patterns shorter than their section repeat within it. A bar is ${barWords(song.meter)}${song.song.some(x => x.meter) ? ', or as its section says' : ''}. The song repeats from the top.</div>`;
+  // Only when something changed: tracks redraw while playing (page turns), and a redraw would close
+  // a menu open in the timeline and reset its scroll.
+  if (html !== el._html) {
+    const sx = el.querySelector('.timeline-wrap')?.scrollLeft || 0;
+    el.innerHTML = html;
+    el._html = html;
+    const w = el.querySelector('.timeline-wrap');
+    if (w) w.scrollLeft = sx;
+  }
+  paintSong();
+  const dup = $('#tl-dup-sec');
+  if (dup) { dup.textContent = `Duplicate “${secName(songSel)}”`; dup.disabled = song.song.length >= M.MAX_SECTIONS; }
+  if (insp === 'section') renderInspector();
+}
+
+// A track's row on the timeline: its name and sound (click: open it in the editor; the sound: choose
+// another), Arm, Mute and Solo.
+function tlRowHTML(ti) {
+  const t = song.tracks[ti], muted = !M.audible(song, ti);
+  const missing = t.out !== M.COMPUTER && !outputs().some(p => p.name === t.out);
+  const snd = t.out === M.COMPUTER ? (t.inst ? t.inst.name : `${t.voice} (test voice)`)
+    : isXLOut(t.out) ? (t.sound?.name || 'XL: no sound kept') : `${t.out}${missing ? ' (not connected)' : ''} · ch ${t.ch}${t.program != null ? ` · program ${t.program + 1}` : ''}`;
+  return `<div class="tl-label tl-track${sel.t === ti ? ' sel' : ''}${muted ? ' muted' : ''}${armed === ti ? ' armed' : ''}">
+    <span class="tl-id"><button class="tl-nm" data-act="tl-track" data-t="${ti}" title="Open ${esc(t.name)} in the editor"><span class="dot" style="background:${COLORS[ti]}"></span>${esc(t.name)}</button>
+      <button class="tl-snd${missing ? ' missing' : ''}" data-act="tl-sound" data-t="${ti}" data-tsound="${ti}" title="${esc(t.name)} plays ${esc(snd)}. Click to choose another sound">${esc(snd)}</button></span>
+    <span class="ms">
+      <button data-act="tl-arm" data-t="${ti}" class="${armed === ti ? 'arm-on' : ''}" title="${armed === ti ? 'Armed: notes you play go into this track. Click to disarm.' : 'Arm: notes you play on your keyboard go into this track (steps when stopped, the note pool when latched, takes over a looped section)'}">${icon('arm')}</button>
+      <button data-act="tl-mute" data-t="${ti}" class="${t.mute ? 'm-on' : ''}" title="Mute: silence this track">M</button>
+      <button data-act="tl-solo" data-t="${ti}" class="${t.solo ? 's-on' : ''}" title="Solo: hear only soloed tracks">S</button>
+    </span></div>`;
+}
+
+// The notes a track plays in a section, drawn small in its box: the pattern repeated across the
+// section (and the fill in its last bar). Drums one row per drum, other tracks by pitch.
+function cellNotesSVG(ti, si) {
+  const t = song.tracks[ti], x = song.song[si], bar = M.barTicks(M.meterAt(song, si)), len = x.bars * bar;
+  const f = x.fill?.[ti] && t.patterns[x.fill[ti]], body = f ? len - bar : len, parts = [];
+  const draw = (pat, from, to) => {
+    const span = pat && M.spanOf(pat, M.RATES[t.rate]);
+    if (!span || !pat.length) return;
+    const st = span / pat.length;
+    const notes = t.mode === 'pool' ? pat.steps.filter(s => s.i < pat.length).map(s => ({ i: s.i, len: s.len || 1, note: null, off: s.off }))
+      : M.rollNotes(pat);
+    for (let k = from; k < to && parts.length < 3000; k += span) {
+      for (const n of notes) {
+        const a = k + (n.i + (n.off || 0)) * st;
+        if (a >= to || a < from) continue;
+        parts.push({ a, w: Math.max(st * 0.5, Math.min(n.len * st - st * 0.15, to - a)), note: n.note });
+      }
+    }
+  };
+  draw(x.play[ti] && t.patterns[x.play[ti]], 0, body);
+  if (f) draw(f, body, len);
+  if (!parts.length) return '';
+  const pitched = parts.filter(q => q.note !== null).map(q => q.note);
+  let y, h;
+  if (isDrums(t)) {
+    const rows = [...new Set(pitched)].sort((a, b) => a - b), rh = 88 / Math.max(rows.length, 4);
+    h = Math.min(18, rh * 0.85);
+    y = n => 94 - (rows.indexOf(n) + 1) * rh;
+  } else {
+    let lo = Math.min(...pitched), hi = Math.max(...pitched);
+    if (hi - lo < 12) { const mid = (lo + hi) / 2; lo = mid - 6; hi = mid + 6; }
+    h = 14;
+    y = n => (n === null ? 43 : 4 + (hi - n) / (hi - lo) * 78);
+  }
+  const r = v => Math.round(v * 10) / 10;
+  return `<svg class="tl-notes" viewBox="0 0 ${len} 100" preserveAspectRatio="none" aria-hidden="true">${parts.map(q => `<rect x="${r(q.a)}" y="${r(y(q.note))}" width="${r(q.w)}" height="${h}"/>`).join('')}</svg>`;
+}
+
+// The editor's heading: which track and section it shows, the pattern the section plays (a menu,
+// with a new or copied one), where the playhead is in it, and whether other sections play the same
+// pattern (Just this section makes it a copy). In Loop patterns mode: the pattern buttons.
+let edFill = false; // the editor shows the section's fill (last bar) instead of its pattern
+function edWhere() {
+  const x = song.song[edSec];
+  if (!x) return '';
+  return engine.playing && engine.mode === 'song' && live.section === edSec ? `bar ${live.bar + 1} of ${x.bars}` : `${x.bars} bar${x.bars > 1 ? 's' : ''}`;
+}
+function edMenusHTML(ti) {
+  return `<span class="ed-menus">
+    <button class="ghost small${edMenu === 'track' ? ' on' : ''}" data-act="ed-menu" data-m="track" aria-haspopup="true" title="This track's name, role, sound, rate and feel">Track ▾</button>
+    <button class="ghost small${edMenu === 'pattern' ? ' on' : ''}" data-act="ed-menu" data-m="pattern" aria-haspopup="true" title="Pattern ${views[ti].pat}: length, ideas, copy and paste">Pattern ▾</button>
+    ${edMenu === 'track' ? trackMenuHTML(ti) : edMenu === 'pattern' ? patMenuHTML(ti) : ''}</span>`;
+}
+// Sections other than si that play the same pattern as si for this track (names), or null.
+function boxShared(ti, si) {
+  const x = song.song[si], p = x?.play[ti];
+  if (!p) return null;
+  const u = M.patternUses(song, ti, p);
+  const others = [...u.sections.filter(k => k !== si).map(secName), ...u.fills.map(k => `${secName(k)} (fill)`)];
+  return others.length ? others : null;
+}
+function edHeadHTML(ti) {
+  const t = song.tracks[ti];
+  const who = `<span class="dot" style="background:${COLORS[ti]}"></span><b>${esc(t.name)}</b>`;
+  const takes = t.mode === 'steps' ? takesHTML(loopSec ?? songSel, ti) : '';
+  if (prefs.mode === 'loop') {
+    const playingPat = engine.playing && !live.silent[ti] ? live.pattern[ti] : null;
+    return `<div class="ed-head">${who}<span class="hgrp">${patsHTML(ti, engine.queued.get(ti), playingPat)}</span>
+      <span class="spacer"></span>${edMenusHTML(ti)}</div>${takes ? `<div class="ed-takes">${takes}</div>` : ''}`;
+  }
+  const si = edSec, x = song.song[si], p = x.play[ti], fill = x.fill?.[ti];
+  const others = boxShared(ti, si);
+  const names = M.patternNames(t);
+  return `<div class="ed-head">${who}<span class="dim">in</span><b>${esc(secName(si))}</b>
+    <label class="field" title="The pattern ${esc(t.name)} plays in ${esc(secName(si))}">plays <select data-act="ed-plays">
+      ${options([['', 'silent'], ...names.map(n => [n, `pattern ${n}`]), ['__new', '+ New pattern'], ...(p ? [['__copy', `+ Copy of ${p}`]] : [])], p || '')}</select></label>
+    ${fill ? `<span class="seg-btn" title="This section plays another pattern in its last bar"><button data-act="ed-fill" data-f="0" class="${edFill ? '' : 'on'}"${p ? '' : ' disabled'}>${p ? `Pattern ${p}` : 'silent'}</button><button data-act="ed-fill" data-f="1" class="${edFill ? 'on' : ''}">Fill ${fill}</button></span>` : ''}
+    ${others && !edFill ? `<button class="ghost small shared" data-act="ed-own" title="Pattern ${p} also plays in ${esc(others.join(', '))}, so changes here change it there too. Click to give ${esc(secName(si))} its own copy">also in ${esc(others.length > 2 ? `${others.length} sections` : others.join(', '))} · make it this section's own</button>` : ''}
+    <span class="ed-where" id="ed-where">${edWhere()}</span>
+    <span class="spacer"></span>
+    <label class="field" title="While playing, the editor moves to the section that's playing (and turns long patterns' pages)"><input type="checkbox" data-act="ed-follow"${prefs.follow ? ' checked' : ''}> Follow</label>
+    ${edMenusHTML(ti)}
+  </div>${takes ? `<div class="ed-takes">${takes}</div>` : ''}`;
+}
+
+// The panel's section part: the section picked on the timeline (songSel). Inside #insp-sec, which
+// the song's own handlers (onSong) listen to.
+function secPanelHTML() {
+  const sec = song.song[songSel];
+  const barOpts = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32].concat(sec.bars).filter((n, k, a) => a.indexOf(n) === k).sort((a, b) => a - b);
+  return `<div class="sec-tools">
       <b>Section ${songSel + 1}</b>
       <input data-act="sec-name" maxlength="24" spellcheck="false" placeholder="Name it (Intro, Verse…)" value="${esc(sec.name || '')}">
       <label class="field">Bars <select data-act="bars" data-sec="${songSel}">${barOpts.map(n => `<option ${n === sec.bars ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
@@ -1271,27 +1571,32 @@ function renderSong() {
         ${song.tracks.map((t, ti) => `<label class="field"><span class="dot" style="background:${COLORS[ti]}"></span>${esc(t.name)} <select data-act="sec-play-pat" data-t="${ti}">${options([['', 'silent'], ...M.patternNames(t).map(p => [p, p])], sec.play[ti] || '')}</select></label>`).join('')}</div>
       <div class="sec-fills"><span class="hl" title="A track can play another pattern in this section's last bar, e.g. a drum fill into the next section (also when it's silent in the section)">Fill in the last bar</span>
         ${song.tracks.map((t, ti) => `<label class="field"><span class="dot" style="background:${COLORS[ti]}"></span>${esc(t.name)} <select data-act="sec-fill" data-t="${ti}">${options([['', '—'], ...M.patternNames(t).map(p => [p, p])], sec.fill?.[ti] || '')}</select></label>`).join('')}</div>
+      ${(() => { const h = song.tracks.map((t, ti) => (t.mode === 'steps' ? takesHTML(songSel, ti, { title: false }) : '')).join(''); return h ? `<div class="sec-takes"><span class="hl">Takes</span>${h}</div>` : ''; })()}
     </div>`;
-  const secRow = song.song.map((x, i) => `<button class="tl-sec${i === songSel ? ' sel' : ''}${loopSec === i ? ' looping' : ''}" data-act="sec-pick" data-sec="${i}" style="grid-column:${col(starts[i])} / span ${x.bars}"
-      title="${esc(x.name || `Section ${i + 1}`)}: ${x.bars} bar${x.bars > 1 ? 's' : ''}${x.meter ? ` of ${x.meter}` : ''}">${loopSec === i ? '⟳ ' : ''}${esc(x.name || `Section ${i + 1}`)}${x.meter ? ` <small>${x.meter}</small>` : ''}</button>`).join('');
-  const barRow = Array.from({ length: total }, (_, b) => `<div class="tl-bar${starts.includes(b) ? ' first' : ''}" style="grid-column:${col(b)}">${b + 1}</div>`).join('');
-  const chordRow = prog.length ? `<button class="tl-label" data-act="open-chords" title="The chord track (open it to change it)">Chords</button>` + Array.from({ length: total }, (_, b) => {
-    const cs = prog[b % prog.length].map(c => (c ? c.name : 'N.C.'));
-    return `<div class="tl-chord${starts.includes(b) ? ' first' : ''}" style="grid-column:${col(b)}" title="Bar ${b + 1}: ${esc(cs.join(' '))}">${esc(cs.join(' '))}</div>`;
-  }).join('') : '';
-  const trackRows = song.tracks.map((t, ti) => `<div class="tl-label"><span class="dot" style="background:${COLORS[ti]}"></span>${esc(t.name)}</div>` + song.song.map((x, i) => {
-    const p = x.play[ti], pat = p && t.patterns[p];
-    const per = pat ? M.spanOf(pat, M.RATES[t.rate]) / M.barTicks(M.meterAt(song, i)) : 0; // the pattern's length in bars
-    const f = x.fill?.[ti], body = f ? x.bars - 1 : x.bars; // the fill takes the last bar
-    const marks = per && per < body ? Array.from({ length: Math.min(64, Math.ceil(body / per) - 1) }, (_, k) => `<i style="left:${((k + 1) * per / x.bars) * 100}%"></i>`).join('') : '';
-    return `<button class="tl-cell${p ? '' : ' rest'}${f ? ' has-fill' : ''}" data-act="cell" data-sec="${i}" data-t="${ti}" style="grid-column:${col(starts[i])} / span ${x.bars};--c:${COLORS[ti]}"
-      title="${esc(t.name)} in ${esc(x.name || `section ${i + 1}`)}: ${p ? `pattern ${p}` : 'silent'}${f ? `, then fill ${f} in the last bar` : ''}. Click to change: A → B → C → D → silent">${marks}<span>${p || '–'}</span>${f ? `<b class="tl-fill" style="left:${((x.bars - 1) / x.bars) * 100}%">${f} fill</b>` : ''}</button>`;
-  }).join('')).join('');
-  el.innerHTML = `${tools}<div class="timeline-wrap"><div class="timeline" style="grid-template-columns:120px repeat(${total}, ${bw}px);--bw:${bw}px">
-      <div class="tl-label">Sections</div>${secRow}<div class="tl-label hint">Bar</div>${barRow}${chordRow}${trackRows}${autoHTML(total, bw)}
-      <div class="tl-head" id="tl-head" hidden></div></div></div>
-    <div class="hint">Click a section to change it above, or a track's box to choose its pattern there (– = silent). Patterns shorter than their section repeat within it. A bar is ${barWords(song.meter)}${song.song.some(x => x.meter) ? ', or as its section says' : ''}. The song repeats from the top.</div>`;
-  paintSong();
+}
+
+// One panel beside Arrange for what's selected: a track (its settings, its shown pattern, the open
+// step) or a section. `insp` says which; selecting a track or step shows the track, picking a
+// section on the timeline shows the section.
+let insp = 'track';
+const shownHTML = {};
+function renderInspector() {
+  const sp = $('#insp-sec');
+  const showSec = insp === 'section' && song.song[songSel];
+  $('#ed-body').hidden = !!showSec;
+  sp.hidden = !showSec;
+  if (!showSec) return;
+  // Keep the cursor in a text box being typed in (redraws happen while playing).
+  const a = document.activeElement, focused = sp.contains(a) && a.matches('input[type=text], input:not([type])') ? { act: a.dataset.act, start: a.selectionStart, end: a.selectionEnd } : null;
+  // Only when something in it changed: a redraw would close a menu open in it.
+  const html = secPanelHTML();
+  if (html === shownHTML[sp.id]) return;
+  sp.innerHTML = html;
+  shownHTML[sp.id] = html;
+  if (focused) {
+    const input = sp.querySelector(`[data-act="${focused.act}"]`);
+    if (input) { input.focus(); input.setSelectionRange(focused.start, focused.end); }
+  }
 }
 
 // Automation lanes: one row each, a line through its points across the whole song. Click to add a
@@ -1320,11 +1625,18 @@ function autoHTML(total, bw) {
     <select data-act="auto-target">${Object.entries(M.AUTO_TARGETS).filter(([k]) => k !== 'cc' || hw(at)).map(([k, l]) => `<option value="${k}" ${k === autoPick.target ? 'selected' : ''}>${l}</option>`).join('')}</select>
     ${hw(at) && autoPick.target === 'cc' ? `<label class="field">CC <input type="number" data-act="auto-cc" min="1" max="119" value="${autoPick.cc}"></label>` : ''}
     <button class="small" data-act="auto-add" ${(song.auto || []).length >= M.MAX_AUTO ? 'disabled' : ''}>+ Lane</button>
-    <span class="hint">Plays in Play song mode. Level rides the track's level; Filter sweeps a low-pass from closed to open (hardware: CC 7, CC 74).</span></div>`;
+    <span class="hint tip">Plays in Play song mode. Level rides the track's level; Filter sweeps a low-pass from closed to open (hardware: CC 7, CC 74).</span></div>`;
 }
 // Lights the playing section and moves the playhead (also called on every bar).
 function paintSong() {
   const now = engine.playing && engine.mode === 'song' ? live.section : -1;
+  // Follow playhead: the editor moves to the section playing.
+  if (now >= 0 && prefs.follow && insp === 'track' && now !== edSec && song.song[now]) {
+    edSec = now; edFill = false;
+    renderTracks();
+  }
+  const where = document.getElementById('ed-where');
+  if (where) where.textContent = edWhere();
   document.querySelectorAll('#song .tl-sec').forEach(e => e.classList.toggle('now', +e.dataset.sec === now));
   const bars = song.song.reduce((n, x) => n + x.bars, 0);
   $('#song-sum').textContent = prefs.songOpen ? '' : `${song.song.length} sections · ${bars} bars`
@@ -1339,12 +1651,12 @@ function moveHead() {
   if (!on) return;
   const bw = parseFloat(head.parentElement.style.getPropertyValue('--bw')) || 40;
   const barMs = engine.tickMs * M.barTicks(live.meter || song.meter), into = Math.min(0.999, Math.max(0, (performance.now() - live.barAt) / barMs));
-  head.style.left = `${120 + (secStarts()[live.section] + live.bar + into) * bw}px`;
+  head.style.left = `${TL_LABEL + (secStarts()[live.section] + live.bar + into) * bw}px`;
 }
 
 // Drawing automation: click to add a point and drag it; drag a point to move it; right-click or
 // ⌥-click one to remove it. One undo step per gesture.
-$('#song').addEventListener('pointerdown', e => {
+onSong('pointerdown', e => {
   const lane = e.target.closest('.tl-auto');
   if (!lane || e.button !== 0) return;
   e.preventDefault();
@@ -1364,7 +1676,7 @@ $('#song').addEventListener('pointerdown', e => {
   addEventListener('pointermove', move);
   addEventListener('pointerup', up);
 });
-$('#song').addEventListener('contextmenu', e => {
+onSong('contextmenu', e => {
   const hit = e.target.closest('.tl-auto .ap');
   if (!hit) return;
   e.preventDefault();
@@ -1372,6 +1684,15 @@ $('#song').addEventListener('contextmenu', e => {
   changed();
   renderSong();
 });
+
+// Shows a track in the editor (in the section edSec), with its settings beside it.
+function openEditor(ti) {
+  const was = insp;
+  insp = 'track';
+  if (sel.t !== ti) select(ti, 0, sel.open);
+  else { if (was !== 'track') renderInspector(); renderTracks(); }
+  renderSong();
+}
 
 // Play from a section in song mode (while playing: go there at the next bar).
 function playFrom(i) {
@@ -1383,14 +1704,24 @@ function playFrom(i) {
 function renderTracks() {
   postSeqState();
   syncViews();
-  $('#tracks').innerHTML = song.tracks.map((_, ti) => trackHTML(ti)).join('');
-  song.tracks.forEach((_, ti) => paintPlayhead(ti));
+  $('#tracks').innerHTML = song.tracks[sel.t] ? trackHTML(sel.t) : '';
+  paintPlayhead(sel.t);
+  timelineSoon();
   $('#add-track').disabled = song.tracks.length >= M.MAX_TRACKS;
   renderMixer(); // names, mutes and tracks added or removed
+  if (insp === 'track') renderInspector();
 }
 
+// The timeline shows every track's notes, mutes and arming, so it's redrawn after a track changes
+// (once, after the changes in hand; renderSong leaves it alone when nothing in it changed).
+let tlTimer = null;
+function timelineSoon() { if (!tlTimer) tlTimer = setTimeout(() => { tlTimer = null; renderSong(); }); }
+
+// The editor shows one track (sel.t): any other track only needs its row on the timeline redrawn.
 function renderTrack(ti) {
-  if (ti === sel.t) postSeqState();
+  timelineSoon();
+  if (ti !== sel.t) return;
+  postSeqState();
   const el = document.getElementById(`trk-${ti}`);
   if (!el) return renderTracks();
   // Keep the cursor in a text box that's being typed in (redraws happen while playing).
@@ -1398,6 +1729,7 @@ function renderTrack(ti) {
     ? { act: document.activeElement.dataset.act, start: document.activeElement.selectionStart, end: document.activeElement.selectionEnd } : null;
   el.outerHTML = trackHTML(ti);
   paintPlayhead(ti);
+  if (ti === sel.t && insp === 'track') renderInspector();
   setTimeout(postSeqState); // the top bar's LCD shows the XL's track and the armed one (deduplicated; later, as this can run while the page loads)
   if (focused) {
     const input = document.querySelector(`#trk-${ti} [data-act="${focused.act}"]`);
@@ -1412,18 +1744,23 @@ function refreshGrid(ti) {
 
 function trackHTML(ti) {
   const t = song.tracks[ti], v = views[ti];
-  const editing = sel.t === ti && sel.open && !v.collapsed;
-  const muted = !M.audible(song, ti);
-  return `<section class="track${v.collapsed ? ' collapsed' : ''}${sel.t === ti ? ' selected' : ''}${muted ? ' muted' : ''}${armed === ti ? ' armed' : ''}" id="trk-${ti}" data-t="${ti}">
-    <div class="track-head" data-act="head">${headHTML(ti)}</div>
-    ${v.feelOpen && !v.collapsed ? feelHTML(ti) : ''}
-    ${v.ai.open && !v.collapsed ? aiHTML(ti) : ''}
-    ${v.lib.open && !v.collapsed ? libHTML(ti) : ''}
-    ${v.snd.open && !v.collapsed ? sndHTML(ti) : ''}
-    ${v.ideas.list.length && !v.collapsed ? ideasHTML(ti) : ''}
-    ${editing ? editorHTML(ti) : ''}
-    <div class="grid-wrap">${gridHTML(ti)}${v.collapsed ? '' : ccHTML(ti)}</div>
-    ${t.mode === 'pool' ? poolHTML(ti) : ''}
+  const muted = !M.audible(song, ti), x = song.song[edSec];
+  // In Play song mode the editor shows what the section plays (or its fill).
+  let silent = false;
+  if (prefs.mode !== 'loop' && x) {
+    const fill = x.fill?.[ti], p = edFill && fill ? fill : x.play[ti];
+    if (edFill && !fill) edFill = false;
+    if (p && M.hasPattern(t, p)) { if (v.pat !== p) { v.pat = p; v.page = 0; } } else silent = true;
+  }
+  return `<section class="track selected${muted ? ' muted' : ''}${armed === ti ? ' armed' : ''}" id="trk-${ti}" data-t="${ti}">
+    ${edHeadHTML(ti)}
+    ${silent ? `<p class="ed-silent">${esc(t.name)} is silent in ${esc(secName(edSec))}. Choose a pattern in Plays to hear it here (+ New pattern for an empty one).</p>` : `
+    ${v.feelOpen ? feelHTML(ti) : ''}
+    ${v.ai.open ? aiHTML(ti) : ''}
+    ${v.ideas.list.length ? ideasHTML(ti) : ''}
+    ${stepOpen(ti) ? editorHTML(ti) : ''}
+    <div class="grid-wrap">${gridHTML(ti)}${ccHTML(ti)}</div>
+    ${t.mode === 'pool' ? poolHTML(ti) : ''}`}
   </section>`;
 }
 
@@ -1448,80 +1785,69 @@ function pickTrackSound(ti, anchor) {
 const options = (list, current) => list.map(([value, label]) =>
   `<option value="${esc(value)}" ${String(value) === String(current) ? 'selected' : ''}>${esc(label)}</option>`).join('');
 
-function headHTML(ti) {
-  const t = song.tracks[ti], v = views[ti], pat = viewPattern(ti);
+// The editor's two menus (Track ▾ and Pattern ▾ in its heading), drawn inside the track's section
+// (data-t), so the tracks' own handlers (onTracks) work on them. One is open at a time (edMenu);
+// a click outside, Esc, or any button in it closes it.
+let edMenu = null;
+function trackMenuHTML(ti) {
+  const t = song.tracks[ti], v = views[ti];
   const outs = outputs();
-  const outList = [[M.COMPUTER, 'Computer (test sound)'], ...outs.map(p => [p.name, portLabel(p)])];
+  const outList = [[M.COMPUTER, 'Computer (Ostinato sounds)'], ...outs.map(p => [p.name, portLabel(p)])];
   const missing = t.out !== M.COMPUTER && !outs.some(p => p.name === t.out);
   if (missing) outList.push([t.out, `${t.out} (not connected)`]);
-  const queued = engine.queued.get(ti);
-  const playingPat = engine.playing && !live.silent[ti] ? live.pattern[ti] : null;
-  // The rest of the settings show on the selected track only, so headers stay short.
-  const more = sel.t === ti && !v.collapsed;
-  const device = t.out === M.COMPUTER ? 'Computer' : deviceOf(t.out)?.name || outList.find(o => o[0] === t.out)?.[1].replace(/ \(not connected\)$/, '') || t.out;
-  const soundName = t.out === M.COMPUTER ? (t.inst ? t.inst.name : `${t.voice} (test voice)`) : isXLOut(t.out) ? (t.sound?.name || 'no sound kept') : t.program != null ? `program ${t.program + 1}` : '';
-  return `
-    <div class="th-row">
-    <button class="ghost collapse" data-act="col" title="${v.collapsed ? 'Expand' : 'Collapse'}">${v.collapsed ? '▸' : '▾'}</button>
-    <span class="track-name"><span class="dot" style="background:${COLORS[ti]}"></span><input data-act="name" value="${esc(t.name)}" maxlength="24" spellcheck="false" aria-label="Track name"></span>
-    <select class="role-pick" data-act="role" title="What this track is for: Drums gets the drum-lane editor; the role also sets the ideas (🎲, AI, library) and the sounds it's offered">${options(Object.entries(M.ROLES), M.roleOf(t))}</select>
-    <span class="hgrp"><span class="hl">Pattern</span>${patsHTML(ti, queued, playingPat)}</span>
-    <span class="hgrp head-extra-ideas"><span class="hl">Ideas</span>
-      <button class="ghost" data-act="dice" title="Generate: an instant idea for pattern ${v.pat} (no AI). Click again for another.">${icon('generate')}</button>
-      <button class="ghost" data-act="mutate" title="Mutate: a variation of pattern ${v.pat} as it is now (no AI). Click again for another.">${icon('mutate')}</button>
-      <button class="${v.ai.open ? 'on' : 'ghost'} ai-btn" data-act="ai" title="Ask the AI to write patterns for this track">${icon('ai')}</button>
-      <button class="${v.lib.open ? 'on' : 'ghost'} ai-btn" data-act="lib" title="Library: stock and saved patterns">${icon('library')}</button>
-      <button class="ghost" data-act="star" title="Save pattern ${v.pat} to your library">${icon('save')}</button></span>
-    <span class="spacer"></span>
-    <button class="plays${missing ? ' missing' : ''}" data-act="plays" title="Where this track's notes go and its sound: click to choose ${t.out === M.COMPUTER ? 'another sound' : isXLOut(t.out) ? 'another XL sound (try them while it plays)' : 'its program'}">${icon('route')}<b>${esc(device)}</b>${t.out !== M.COMPUTER ? `<span class="dim">ch ${t.ch}</span>` : ''}${soundName ? `<span class="dim">·</span>${esc(soundName)}` : ''}${missing ? '<span class="dim">not connected</span>' : ''}</button>
-    ${liveSound === ti ? '<span class="badge xl" title="This track\'s sound is the one on the microKORG XL now; edits in the XL editor are kept for it">on the XL now</span>' : ''}
-    ${t.follow && !isDrums(t) && song.chords ? `<span class="badge follow" title="This track follows the chord track (Chords, above the Mixer)">♪ ${followText(t)}</span>` : ''}
-    ${armed === ti ? `<span class="badge armed" title="Notes you play on your keyboard go into this track">${icon('arm')} armed: keys add notes here</span>` : ''}
-    <span class="ms">
-      <button data-act="arm" class="${armed === ti ? 'arm-on' : ''}" title="${armed === ti ? 'Armed: notes you play go into this track. Click to disarm.' : 'Arm: notes you play on your keyboard go into this track (steps when stopped, the note pool when latched). Double-click the track header to arm too.'}">${icon('arm')}</button>
-      <button data-act="mute" class="${t.mute ? 'm-on' : ''}" title="Mute: silence this track">M</button>
-      <button data-act="solo" class="${t.solo ? 's-on' : ''}" title="Solo: hear only soloed tracks">S</button>
-    </span>
-    </div>
-    ${more ? `<div class="th-row th-more">
-    <span class="hgrp"><span class="hl">Edit</span><span class="tools">
-      <button class="ghost" data-act="copy" title="Copy pattern ${v.pat}">Copy</button>
-      <button class="ghost" data-act="paste" title="Replace pattern ${v.pat} with the copied pattern" ${clipboard ? '' : 'disabled'}>Paste</button>
-      <button class="ghost" data-act="clear" title="Remove every note in pattern ${v.pat}">Clear</button></span></span>
-    <span class="hgrp"><span class="hl">Steps</span>
-      <label class="field" title="Any length from 1 to ${M.MAX_STEPS} steps${M.stepsPerBar(song.meter, M.RATES[t.rate]) ? ` (one bar of ${song.meter} = ${M.stepsPerBar(song.meter, M.RATES[t.rate])})` : ''}">Length <input type="number" data-act="len" min="1" max="${M.MAX_STEPS}" value="${pat.length}"></label>
-      <label class="field${pat.beats ? ' fit-on' : ''}" title="Spread the steps evenly over this many beats instead of one ${t.rate} each: 5 steps in 4 beats plays five against the other tracks' four (a polyrhythm); 3 in 2 is a triplet feel">Fit <select data-act="fit">
-        <option value="">off</option>${Array.from({ length: 16 }, (_, k) => k + 1).map(b => `<option value="${b}"${pat.beats === b ? ' selected' : ''}>in ${b} beat${b > 1 ? 's' : ''}</option>`).join('')}</select></label>
-      <label class="field" title="How long each step is">Rate <select data-act="rate">${options(Object.keys(M.RATES).map(r => [r, r]), t.rate)}</select></label>
-      <label class="field${t.feel ? ' fit-on' : ''}" title="Humanise: move notes a little early or late and vary how hard they're played, at random or by drum (e.g. a lazy snare)">Feel <select data-act="feel">
-        ${options([['Tight', 'tight'], ...Object.keys(M.FEEL_PRESETS).filter(k => k !== 'Tight').map(k => [k, k.toLowerCase()]), ...(t.feel && !t.feel.preset ? [['__custom', 'custom']] : [])], t.feel ? t.feel.preset || '__custom' : 'Tight')}</select></label>
-      <button class="${v.feelOpen ? 'on' : 'ghost'} small" data-act="feel-edit" title="Adjust the feel: timing, velocity, and how early or late each drum plays">Adjust…</button>
-      <span class="seg-btn">
-        <button data-act="mode" data-m="steps" class="${t.mode === 'steps' ? 'on' : ''}" title="Each step plays its own notes">Steps</button>
-        <button data-act="mode" data-m="pool" class="${t.mode === 'pool' ? 'on' : ''}" title="Steps set the rhythm; notes come from the pool">Note pool</button>
-      </span>${hasRoll(ti) ? `<span class="seg-btn" title="How the pattern is shown: blocks (one per step) or a piano roll (pitch up the side, each note its own length)">
-        <button data-act="view" data-v="blocks" class="${v.roll ? '' : 'on'}">Blocks</button>
-        <button data-act="view" data-v="roll" class="${v.roll ? 'on' : ''}">Piano roll</button></span>` : ''}</span>
-    <span class="hgrp"><span class="hl">Sound</span>
+  return `<div class="ed-menu trk-menu" role="menu" aria-label="${esc(t.name)}'s settings">
+    <div class="insp-title"><span class="dot" style="background:${COLORS[ti]}"></span><input data-act="name" value="${esc(t.name)}" maxlength="24" spellcheck="false" aria-label="Track name">
+      <select class="role-pick" data-act="role" title="What this track is for: Drums gets the drum-lane editor; the role also sets the ideas (🎲, AI, library) and the sounds it's offered">${options(Object.entries(M.ROLES), M.roleOf(t))}</select></div>
+    <div class="insp-group"><h4>Sound</h4>
       <label class="field">Out <select data-act="out" class="${missing ? 'missing' : ''}">${options(outList, t.out)}</select></label>
       ${t.out === M.COMPUTER
-        ? `<label class="field" title="An Ostinato Synth sound from the Sound Lab, or a simple test voice">Sound <button class="sound-btn-pick" data-act="pick-sound">${icon('keys')} ${esc(t.inst ? t.inst.name : `${t.voice} (test voice)`)} ▾</button></label>`
-        + fxHTML(t.fx, 'fx', 'this track')
+        ? `<button class="sound-btn-pick" data-act="pick-sound" title="An Ostinato Synth sound, or a simple test voice">${icon('keys')} ${esc(t.inst ? t.inst.name : `${t.voice} (test voice)`)} ▾</button>`
+        + (t.inst ? `<button class="ghost small" data-act="edit-sound" title="Edit this track's sound in Sounds: the track plays your changes as you make them">✎ Edit</button>` : '')
         : `<label class="field">Ch <select data-act="ch">${options(Array.from({ length: 16 }, (_, c) => [c + 1, c + 1]), t.ch)}</select></label>`}
       ${isXLOut(t.out) ? `<button class="ghost sound-btn${liveSound === ti ? ' live' : ''}" data-act="sound" title="${t.sound
           ? 'This track\'s XL sound, sent to the XL when playback starts. Click to send it now and edit it in the microKORG XL editor; your edits there are remembered.'
           : `Remember the sound the microKORG XL editor has now${editorSound ? ` (${esc(editorSound.name)})` : ''}`}">${icon('knob')} ${t.sound ? esc(t.sound.name || 'Sound') : `Use ${editorSound ? `“${esc(editorSound.name)}”` : 'editor sound'}`}</button>
-        <button class="${v.snd.open ? 'on' : 'ghost'} small" data-act="snd" title="Try other XL sounds on this track while it plays">Browse</button>`
+        <button class="ghost small" data-act="snd" title="Try other XL sounds on this track while it plays">Browse</button>`
         : t.out !== M.COMPUTER ? `<label class="field" title="Program Change sent to this instrument when playback starts (and when you change it)">Prog
           <select data-act="prog"><option value="">—</option>${Array.from({ length: 128 }, (_, n) => `<option value="${n}" ${t.program === n ? 'selected' : ''}>${n + 1}</option>`).join('')}</select></label>` : ''}
-      <label class="field" title="${t.out === M.COMPUTER ? 'Volume of this track\'s computer sound' : 'Volume, sent to the instrument as MIDI CC 7 (when you move it, and at play if not 100)'}">Vol
-        <input type="range" class="vol" data-act="vol" min="0" max="127" value="${t.vol}"></label></span>
-    <span class="spacer"></span>
-    <button class="ghost small" data-act="del-track" title="Remove this track">${'✕'} Remove track</button>
-    </div>` : ''}`;
+      ${t.follow && !isDrums(t) && song.chords ? `<span class="badge follow" title="This track follows the chord track (Chords, below)">♪ ${followText(t)}</span>` : ''}
+      <span class="hint">Level, pan and effects: Mixer</span>
+    </div>
+    <div class="insp-group"><h4>Playing</h4>
+      <label class="field" title="How long each step is">Rate <select data-act="rate">${options(Object.keys(M.RATES).map(r => [r, r]), t.rate)}</select></label>
+      <label class="field${t.feel ? ' fit-on' : ''}" title="Humanise: move notes a little early or late and vary how hard they're played, at random or by drum (e.g. a lazy snare)">Feel <select data-act="feel">
+        ${options([['Tight', 'tight'], ...Object.keys(M.FEEL_PRESETS).filter(k => k !== 'Tight').map(k => [k, k.toLowerCase()]), ...(t.feel && !t.feel.preset ? [['__custom', 'custom']] : [])], t.feel ? t.feel.preset || '__custom' : 'Tight')}</select></label>
+      <button class="ghost small" data-act="feel-edit" title="Adjust the feel: timing, velocity, and how early or late each drum plays">${v.feelOpen ? 'Hide feel' : 'Adjust feel…'}</button>
+      <span class="seg-btn">
+        <button data-act="mode" data-m="steps" class="${t.mode === 'steps' ? 'on' : ''}" title="Each step plays its own notes">Steps</button>
+        <button data-act="mode" data-m="pool" class="${t.mode === 'pool' ? 'on' : ''}" title="Steps set the rhythm; notes come from the pool">Note pool</button>
+      </span>
+    </div>
+    <div class="menu-list"><button data-act="del-track" class="danger">Remove track…</button></div>
+  </div>`;
 }
-
-
+function patMenuHTML(ti) {
+  const t = song.tracks[ti], v = views[ti], pat = viewPattern(ti), shared = prefs.mode !== 'loop' && boxShared(ti, edSec);
+  return `<div class="ed-menu pat-menu" role="menu" aria-label="Pattern ${v.pat}">
+    <div class="insp-group"><h4>Pattern ${v.pat}${shared ? ` <span class="dim">(also plays in ${esc(shared.join(', '))})</span>` : ''}</h4>
+      <label class="field" title="Any length from 1 to ${M.MAX_STEPS} steps${M.stepsPerBar(song.meter, M.RATES[t.rate]) ? ` (one bar of ${song.meter} = ${M.stepsPerBar(song.meter, M.RATES[t.rate])})` : ''}">Length <input type="number" data-act="len" min="1" max="${M.MAX_STEPS}" value="${pat.length}"> steps</label>
+      <label class="field${pat.beats ? ' fit-on' : ''}" title="Spread the steps evenly over this many beats instead of one ${t.rate} each: 5 steps in 4 beats plays five against the other tracks' four (a polyrhythm); 3 in 2 is a triplet feel">Fit <select data-act="fit">
+        <option value="">off</option>${Array.from({ length: 16 }, (_, k) => k + 1).map(b => `<option value="${b}"${pat.beats === b ? ' selected' : ''}>in ${b} beat${b > 1 ? 's' : ''}</option>`).join('')}</select></label>
+    </div>
+    <div class="menu-list">
+      <button data-act="dice">${icon('generate')} New idea <small>no AI, again for another</small></button>
+      <button data-act="mutate">${icon('mutate')} Variation of this <small>no AI</small></button>
+      <button data-act="ai">${icon('ai')} Ask the AI…</button>
+      <button data-act="lib">${icon('library')} From the library…</button>
+      <button data-act="star">${icon('save')} Save to the library</button>
+      <hr>
+      <button data-act="copy">Copy pattern <kbd>⌘C</kbd></button>
+      <button data-act="paste" ${clipboard ? '' : 'disabled'}>Paste here <kbd>⌘V</kbd></button>
+      <button data-act="clear">Clear the notes</button>
+      ${M.hasOffsets(pat) ? `<button data-act="quantize" title="Put every step of this pattern back on the grid (clears the timing offsets)">Quantize timing</button>` : ''}
+    </div>
+  </div>`;
+}
 
 // ---- Feel (humanise): a panel of sliders for the track's feel (model.js cleanFeel/feelNote) ----
 
@@ -1531,7 +1857,7 @@ function feelHTML(ti) {
     <input type="range" data-act="feel-set" data-k="${key}" min="${min}" max="${max}" value="${v}"><span class="val">${v > 0 && min < 0 ? '+' : ''}${v}${unit ? ` ${unit}` : ''}</span></label>`;
   const drums = isDrums(t) ? lanesOf(ti) : [];
   return `<div class="ai-panel feel-panel">
-    <div class="ai-row"><span class="ai-mark">Feel</span><span class="hint">Notes are moved and varied as they play; the pattern itself doesn't change. + is late, − is early.</span>
+    <div class="ai-row"><span class="ai-mark">Feel</span><span class="hint tip">Notes are moved and varied as they play; the pattern itself doesn't change. + is late, − is early.</span>
       <span class="spacer"></span><button class="ghost small x" data-act="feel-edit" title="Close">✕</button></div>
     <div class="ai-row feel-rows">
       ${row('time', 'Timing', 0, 40, f.time, 'Each note up to this much early or late, at random')}
@@ -1552,66 +1878,45 @@ function setFeel(ti, key, value) {
 // Clicking a sound sends it straight to the XL (nothing is saved); Use keeps it for the track;
 // closing the browser puts the track's own sound back.
 
-const newSnd = () => ({ open: false, q: '', type: 'auto', bank: 'all', trying: null });
-let sounds = null; // loaded the first time a browser opens
+const newSnd = () => ({ open: false, trying: null });
 // The sound library of a track's device (its sound types, bank names...).
 const libOf = ti => deviceOf(song.tracks[ti].out)?.sounds || { ROLE_TYPES: {}, bankLabel: b => b, MY_BANK: '', load: async () => [] };
 
-function sndItems(ti) {
-  const t = song.tracks[ti], f = views[ti].snd, role = M.roleOf(t), { ROLE_TYPES, bankLabel, MY_BANK } = libOf(ti);
-  const want = f.type === 'auto' ? ROLE_TYPES[role] || [] : f.type === 'all' ? null : [f.type];
-  const q = f.q.trim().toLowerCase();
-  return (sounds || []).filter(x => (!want || want.includes(x.type)) && (f.bank === 'all' || x.bank === f.bank)
-    && (!q || `${x.name} ${x.type} ${bankLabel(x.bank)}`.toLowerCase().includes(q)))
-    // Best-suited types first, then My Sounds, then the order of the files.
-    .map((x, k) => ({ x, k, r: (want ? want.indexOf(x.type) : 0) * 2 + (x.bank === MY_BANK ? 0 : 1) }))
-    .sort((a, b) => a.r - b.r || a.k - b.k).map(({ x }) => x);
-}
-
-function sndRows(ti) {
-  const { bankLabel } = libOf(ti);
-  if (!sounds) return '<div class="hint">Loading sounds…</div>';
-  const items = sndItems(ti), f = views[ti].snd;
-  if (!items.length) return '<div class="hint">Nothing matches. Try Type: All.</div>';
-  return items.slice(0, 400).map(x => `<div class="lib-item snd-item${f.trying === x.key ? ' on' : ''}" data-act="snd-try" data-key="${esc(x.key)}" title="Send it to the XL to hear it">
-    <span class="lib-name">${esc(x.name.trim() || '—')}</span>
-    <span class="lib-meta">${esc(x.type)}</span>
-    <span class="lib-meta">${esc(bankLabel(x.bank))}</span><span></span>
-  </div>`).join('') + (items.length > 400 ? `<div class="hint">${items.length - 400} more: search to narrow it down.</div>` : '');
-}
-
-function sndHTML(ti) {
-  const { bankLabel } = libOf(ti);
-  const t = song.tracks[ti], f = views[ti].snd, role = M.roleOf(t);
-  const types = [...new Set((sounds || []).map(x => x.type))].sort();
-  const banks = [...new Set((sounds || []).map(x => x.bank))];
-  const trying = f.trying && sounds?.find(x => x.key === f.trying);
-  return `<div class="lib-panel snd-panel">
-    <div class="ai-row">
-      <span class="ai-mark">${icon('knob')} Sounds</span>
-      <input class="ai-msg" data-act="snd-q" value="${esc(f.q)}" placeholder="Search sound names" spellcheck="false">
-      <label class="field">Type <select data-act="snd-type">${options([['auto', `Suits ${M.ROLES[role] || role}`], ['all', 'All'], ...types.map(x => [x, x])], f.type)}</select></label>
-      <label class="field">Bank <select data-act="snd-bank">${options([['all', 'All'], ...banks.map(b => [b, bankLabel(b)])], f.bank)}</select></label>
-      <button class="ghost small x" data-act="snd" title="Close and go back to the track's own sound">✕</button>
-    </div>
-    <div class="lib-list" tabindex="0" data-act="snd-list">${sndRows(ti)}</div>
-    <div class="ai-row">
-      ${trying ? `<span>Trying <b>${esc(trying.name.trim())}</b></span>
-        <button class="accent small" data-act="snd-use">Use for ${esc(t.name)}</button>
-        <button class="ghost small" data-act="snd-back">Back to ${esc(t.sound?.name || 'the track\'s sound')}</button>` : ''}
-      <span class="hint">${!sysexOk ? 'SysEx is blocked, so sounds can\'t be sent to the XL. ' : ''}Click a sound to hear it on the XL${engine.playing ? '' : ' (press Play to hear it with the song)'}; ↑ ↓ step through the list. Nothing changes until you click Use.</span>
-    </div>
-  </div>`;
+// An XL track's sound, from the picker: each click sends that sound to the track's XL (so it's heard
+// with the song) without keeping it; Use keeps it, Back or closing puts the track's own sound back.
+function openSounds(ti, from = 'snd') {
+  const t = song.tracks[ti], v = views[ti];
+  let tried = null;
+  v.snd.open = true;
+  renderTrack(ti);
+  const suits = libOf(ti).ROLE_TYPES[M.roleOf(t)]?.[0];
+  openSoundPicker({
+    anchor: document.querySelector(`#trk-${ti} [data-act="${from}"]`) || document.querySelector(`#song [data-tsound="${ti}"]`), // drawn again by renderTrack
+    title: `XL sounds for ${t.name}`, instruments: [deviceOf(t.out)?.id || 'xl'], outputs,
+    type: suits ? commonType(suits) : undefined, isCurrent: e => !!t.sound && e.name === t.sound.name?.trim(),
+    onPick(x) { tried = x; trySound(ti, x.sound); },
+    foot: () => `${tried ? `<span>Trying <b>${esc(tried.name)}</b></span>
+        <button class="accent small" data-foot="use">Use for ${esc(t.name)}</button>
+        <button class="ghost small" data-foot="back">Back to ${esc(t.sound?.name || 'the track\'s sound')}</button>` : ''}
+      <span class="hint">${!sysexOk ? 'SysEx is blocked, so sounds can\'t be sent to the XL. ' : ''}A click plays it on the XL${engine.playing ? '' : ' (press Play to hear it with the song)'}. Nothing changes until you click Use.</span>`,
+    onFoot(what) {
+      if (what === 'back') { endTrying(ti); tried = null; refreshPicker(); return; }
+      if (what !== 'use' || !tried) return;
+      t.sound = { name: tried.name.trim(), data: [...tried.sound.data] };
+      v.snd.trying = null;
+      closeSoundPicker();
+      changed();
+      sendSound(ti); // also shows it in the microKORG XL editor, where edits are kept for this track
+      toast(`${t.name} now uses ${t.sound.name}.`, 'ok');
+    },
+    onClose() { endTrying(ti); v.snd.open = false; renderTrack(ti); },
+  });
 }
 
 // Sends sound data to a track's XL without keeping it.
 function trySound(ti, x) {
   sendDeviceSound(song.tracks[ti], x.data);
-  views[ti].snd.trying = x.key;
-  renderTrack(ti);
-  // Keep the list focused (so ↑ ↓ carry on) and the sound being tried in view.
-  document.querySelector(`#trk-${ti} [data-act="snd-list"]`)?.focus({ preventScroll: true });
-  document.querySelector(`#trk-${ti} .snd-item.on`)?.scrollIntoView({ block: 'nearest' });
+  views[ti].snd.trying = x.name;
 }
 
 // Puts the track's own sound back on the XL (closing the browser, or Back).
@@ -1620,17 +1925,6 @@ function endTrying(ti) {
   if (!f.trying) return;
   f.trying = null;
   if (song.tracks[ti].sound) sendSound(ti, { show: false });
-}
-
-async function openSounds(ti) {
-  views[ti].snd.open = true;
-  renderTrack(ti);
-  if (!sounds) {
-    sounds = await libOf(ti).load().catch(() => []);
-    if (!sounds.length) toast('No sounds found. Is serve.py running?', 'err');
-    views.forEach((v, k) => { if (v.snd.open) renderTrack(k); });
-  }
-  document.querySelector(`#trk-${ti} [data-act="snd-q"]`)?.focus();
 }
 
 // ---- Controller lanes: a MIDI Control Change value per step, e.g. a filter sweep ----
@@ -1668,7 +1962,7 @@ function ccHTML(ti) {
   return `<div class="cc-lanes">${rows}
     <div class="cc-tools">
       ${room ? `<button class="ghost small" data-act="cc-add" title="Send a MIDI controller (e.g. filter cutoff) from this pattern's steps">+ Controller lane</button>` : ''}
-      ${lanes.length ? `<span class="hint">Click or drag in a lane to set values (higher = more); ⌥-drag to clear.${t.out === M.COMPUTER
+      ${lanes.length ? `<span class="hint tip">Click or drag in a lane to set values (higher = more); ⌥-drag to clear.${t.out === M.COMPUTER
         ? ' Lanes go to MIDI instruments; the computer sound ignores them.' : ''} With Rec on, turning a knob while playing records it.</span>` : ''}
     </div>
   </div>`;
@@ -1690,6 +1984,7 @@ function setCC(ti, l, cell, y, clear) {
 let knobTimer = null;
 function onCC(cc, value, at) {
   if (cc === 64 || cc === 0 || cc === 32 || cc >= 120) return; // pedal, bank select, channel modes
+  if (jv?.knobMessage(cc)) return;
   if (learning) {
     const { ti, l } = learning, pat = viewPattern(ti), lane = pat.cc?.[l];
     learning = null;
@@ -1753,7 +2048,7 @@ function lanesHTML(ti) {
   const PS = pageSize(ti), n = pages(ti), start = v.page * PS, end = start + PS;
   const at = new Map(pat.steps.map(s => [s.i, s]));
   const cols = Array.from({ length: PS }, (_, k) => start + k);
-  const numbers = `<div></div>${cols.map(i => `<div class="lane-num${sel.t === ti && sel.i === i ? ' sel' : ''}${i >= pat.length ? ' beyond' : ''}"
+  const numbers = `<div></div>${cols.map(i => `<div class="lane-num${sel.open && sel.t === ti && sel.i === i ? ' sel' : ''}${i >= pat.length ? ' beyond' : ''}"
     data-act="cell" data-s="${i}" title="Edit step ${i + 1}">${i + 1}</div>`).join('')}`;
   const own = note => (pat.laneLen?.[note] < pat.length ? pat.laneLen[note] : 0);
   const rows = lanesOf(ti).map(note => `<div class="lane-name" data-act="lane-name" data-n="${note}" title="Click to hear it"><span>${esc(laneName(ti, note))}</span>
@@ -1772,7 +2067,7 @@ function lanesHTML(ti) {
     <div class="lane-tools">
       <select data-act="lane-add">${options([['', '+ Add a drum…'], ...KIT.filter(([k]) => !shown.includes(k))], '')}</select>
       ${M.hasOffsets(pat) ? `<button class="small" data-act="quantize" title="Put every hit of this pattern back on the grid (clears the timing offsets)">Quantize timing</button>` : ''}
-      <span class="hint">Click or drag across cells to add or remove hits. ⇧-click a hit for an accent. Click a step number to edit that step (velocity, gate, timing).</span>
+      <span class="hint tip">Click or drag across cells to add or remove hits. ⇧-click a hit for an accent. Click a step number to edit that step (velocity, gate, timing).</span>
     </div>`;
 }
 
@@ -1790,14 +2085,10 @@ function setHit(ti, i, note, on) {
   }
 }
 
-function kitHTML(ti, isOn) {
-  return `<div class="kit">${KIT.map(([note, name]) =>
-    `<button class="pad${isOn(note) ? ' on' : ''}" data-act="key" data-n="${note}">${name}</button>`).join('')}</div>`;
-}
 
 function gridHTML(ti) {
   if (isDrums(song.tracks[ti]) && !views[ti].collapsed) return lanesHTML(ti);
-  if (hasRoll(ti) && views[ti].roll && !views[ti].collapsed) return rollHTML(ti);
+  if (hasRoll(ti)) return rollHTML(ti); // melodic Steps tracks: always the piano roll (Blocks went, Nov 2026)
   const t = song.tracks[ti], v = views[ti], pat = viewPattern(ti);
   const PS = pageSize(ti), n = pages(ti), start = v.page * PS, end = start + PS;
   const cover = M.coverMap(pat);
@@ -1851,30 +2142,36 @@ function rollHTML(ti) {
   const shown = notes.filter(x => x.i < end && x.i + x.len > start && x.note <= top && x.note >= bottom);
   const keys = rows.map(m => `<div class="rk${black(m) ? ' b' : ''}${M.inScale(m, song.scale) ? '' : ' out'}" data-act="roll-key" data-n="${m}" title="${M.noteName(m)}: click to hear it">${m % 12 === 0 || !black(m) && m === top ? M.noteName(m) : ''}</div>`).join('');
   const lanes = rows.map((m, k) => `<div class="rrow${black(m) ? ' b' : ''}${M.inScale(m, song.scale) ? '' : ' out'}${m % 12 === 0 ? ' c' : ''}" style="top:${(k / ROLL_ROWS) * 100}%"></div>`).join('');
-  const cols = Array.from({ length: PS }, (_, k) => start + k).map((i, k) => `<div class="rcol${i % 4 === 0 ? ' beat' : ''}${i >= pat.length ? ' beyond' : ''}" data-s="${i}" style="left:${pct(k)};width:${pct(1)}"></div>`).join('');
+  const t = song.tracks[ti], rt = M.RATES[t.rate], perBar = M.stepsPerBar(song.meter, rt) || 0;
+  const perBeat = Number.isInteger((song.meter.endsWith('/8') ? 48 : 96) / rt) ? (song.meter.endsWith('/8') ? 48 : 96) / rt : 0;
+  const lineOf = i => (perBar && i % perBar === 0 ? ' rbar' : perBeat && i % perBeat === 0 ? ' rbeat' : '');
+  const ruler = Array.from({ length: PS }, (_, k) => start + k).filter(i => lineOf(i)).map(i =>
+    `<span class="${lineOf(i).trim()}" style="left:${pct(i - start)}">${lineOf(i) === ' rbar' ? Math.floor(i / perBar) + 1 : perBar ? `${Math.floor(i / perBar) + 1}.${Math.floor((i % perBar) / perBeat) + 1}` : ''}</span>`).join('');
+  const cols = Array.from({ length: PS }, (_, k) => start + k).map((i, k) => `<div class="rcol${lineOf(i)}${i >= pat.length ? ' beyond' : ''}${sel.open && sel.t === ti && sel.i === i ? ' cursor' : ''}" data-s="${i}" style="left:${pct(k)};width:${pct(1)}"></div>`).join('');
   const blocks = shown.map(x => {
     const a = Math.max(x.i, start), b = Math.min(x.i + x.len, end, pat.length);
     return `<div class="rn${isSel(x) ? ' sel' : ''}${x.i < start ? ' cont' : ''}" data-i="${x.i}" data-n="${x.note}" title="${M.noteName(x.note)}, step ${x.i + 1}, ${x.len} step${x.len > 1 ? 's' : ''}, velocity ${x.vel}"
-      style="left:${pct(a - start)};width:${pct(b - a)};top:${((top - x.note) / ROLL_ROWS) * 100}%;height:${100 / ROLL_ROWS}%;--v:${(0.35 + 0.65 * x.vel / 127).toFixed(2)}">${b - a >= 2 ? `<span>${M.noteName(x.note)}</span>` : ''}${x.i + x.len <= end ? '<i class="rh"></i>' : ''}</div>`;
+      style="left:${pct(a - start)};width:${pct(b - a)};top:${((top - x.note) / ROLL_ROWS) * 100}%;height:${100 / ROLL_ROWS}%;--v:${Math.round(45 + 55 * x.vel / 127)}%">${b - a >= 2 ? `<span>${M.noteName(x.note)}</span>` : ''}${x.i + x.len <= end ? '<i class="rh"></i>' : ''}</div>`;
   }).join('');
   const vels = notes.filter(x => x.i >= start && x.i < end).sort((a, b) => isSel(a) - isSel(b)).map(x =>
-    `<div class="rv${isSel(x) ? ' sel' : ''}" style="left:${pct(x.i - start)};width:${pct(1)};height:${(x.vel / 127) * 100}%"></div>`).join('');
+    `<div class="rv${isSel(x) ? ' sel' : ''}" style="left:${pct(x.i - start)};width:${pct(1)};height:${(x.vel / 127) * 100}%"><i></i></div>`).join('');
   const pager = pagerHTML(ti);
   return `${pager}<div class="piano-roll" style="--c:${COLORS[ti]}">
-    <div class="roll-side"><button class="ghost small" data-act="roll-scroll" data-d="12" title="Show higher notes (or scroll over the roll)">▲${above ? ` ${above}` : ''}</button>
+    <div class="roll-side"><button class="ghost small" data-act="roll-scroll" data-d="12" title="Show higher notes (or ⌥-scroll over the roll)">▲${above ? ` ${above}` : ''}</button>
       <div class="roll-keys" style="--rows:${ROLL_ROWS}">${keys}</div>
       <button class="ghost small" data-act="roll-scroll" data-d="-12" title="Show lower notes">▼${below ? ` ${below}` : ''}</button></div>
     <div class="roll-main">
+      <div class="roll-ruler" aria-hidden="true">${ruler}</div>
       <div class="roll-grid" style="--rows:${ROLL_ROWS}">${lanes}${cols}${blocks}</div>
       <div class="roll-vel" title="Velocity: drag up or down on a note's bar (the selected note, or every note starting there)">${vels}</div>
     </div>
   </div>
   <div class="lane-tools"><label class="field" title="How long a new note is when you click (drag to draw it longer)">New notes <select data-act="roll-len">${options([1, 2, 3, 4, 6, 8, 12, 16].map(k => [k, `${k} step${k > 1 ? 's' : ''}`]), v.rollLen)}</select></label>
-    <span class="hint">Click to add a note (drag to draw it longer), drag a note to move it, drag its end to change its length, right-click to remove it. Selected: ↑ ↓ ← → move it, Delete removes it.</span></div>`;
+    <span class="hint tip">Click to add a note (drag to draw it longer), drag a note to move it, drag its end to change its length, right-click to remove it. Selected: ↑ ↓ ← → move it, Delete removes it.</span></div>`;
 }
 // A finished piano-roll gesture: one undo step, and redraw.
 function rollCommit(ti) { changed(); renderTrack(ti); }
-$('#tracks').addEventListener('pointerdown', e => {
+onTracks('pointerdown', e => {
   const grid = e.target.closest('.roll-grid');
   if (!grid || e.button !== 0) return;
   e.preventDefault();
@@ -1893,6 +2190,7 @@ $('#tracks').addEventListener('pointerdown', e => {
   const orig = { ...target };
   let moved = mode === 'draw';
   v.rollSel = { i: target.i, note: target.note };
+  sel = { t: ti, i: target.i, open: true }; // its step's strip above the grid
   v.lastNote = target.note;
   preview(ti, target.note);
   refreshGrid(ti);
@@ -1910,6 +2208,7 @@ $('#tracks').addEventListener('pointerdown', e => {
     }
     moved = true;
     v.rollSel = { i: target.i, note: target.note };
+    sel.i = target.i;
     M.setRollNotes(pat, notes);
     refreshGrid(ti);
   };
@@ -1922,7 +2221,7 @@ $('#tracks').addEventListener('pointerdown', e => {
   addEventListener('pointermove', move);
   addEventListener('pointerup', up);
 });
-$('#tracks').addEventListener('contextmenu', e => {
+onTracks('contextmenu', e => {
   const el = e.target.closest('.roll-grid .rn');
   if (!el) return;
   e.preventDefault();
@@ -1932,7 +2231,7 @@ $('#tracks').addEventListener('contextmenu', e => {
   rollCommit(ti);
 });
 // Velocity: drag over the lane; each column's notes (or just the selected one) follow the pointer.
-$('#tracks').addEventListener('pointerdown', e => {
+onTracks('pointerdown', e => {
   const lane = e.target.closest('.roll-vel');
   if (!lane) return;
   e.preventDefault();
@@ -1950,32 +2249,34 @@ $('#tracks').addEventListener('pointerdown', e => {
   addEventListener('pointermove', set);
   addEventListener('pointerup', up);
 });
-$('#tracks').addEventListener('wheel', e => {
-  const grid = e.target.closest('.roll-grid, .roll-keys');
+onTracks('wheel', e => {
+  // Only with ⌥: a plain scroll over the roll scrolls the page (it used to be caught here).
+  const grid = e.altKey && e.target.closest('.roll-grid, .roll-keys');
   if (!grid || Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
   e.preventDefault();
   const ti = +trackEl(e).dataset.t, v = views[ti];
   v.rollTop = Math.max(ROLL_ROWS - 1, Math.min(127, rollTop(ti) + (e.deltaY < 0 ? 2 : -2)));
   refreshGrid(ti);
 }, { passive: false });
-$('#tracks').addEventListener('change', e => {
+onTracks('change', e => {
   if (e.target.dataset.act !== 'roll-len') return;
   views[+trackEl(e).dataset.t].rollLen = +e.target.value;
 });
 // Keys for the selected note in the piano roll. Returns true when it handled the key.
 function rollKeys(e, ti) {
   const v = views[ti], pat = viewPattern(ti);
-  if (!hasRoll(ti) || !v.roll || !v.rollSel) return false;
+  if (!hasRoll(ti) || !v.rollSel) return false;
   const notes = M.rollNotes(pat), x = notes.find(n => n.i === v.rollSel.i && n.note === v.rollSel.note);
   if (!x) return false;
   const d = { ArrowUp: [0, e.shiftKey ? 12 : 1], ArrowDown: [0, e.shiftKey ? -12 : -1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] }[e.key];
   if (e.key === 'Delete' || e.key === 'Backspace') { notes.splice(notes.indexOf(x), 1); v.rollSel = null; }
-  else if (e.key === 'Escape') { v.rollSel = null; renderTrack(ti); return true; }
+  else if (e.key === 'Escape') { v.rollSel = null; sel.open = false; renderTrack(ti); return true; }
   else if (d) {
     const i = x.i + d[0], note = x.note + d[1];
     if (i < 0 || i >= pat.length || note < 0 || note > 127) return true;
     Object.assign(x, { i, note, len: Math.min(x.len, pat.length - i) });
     v.rollSel = { i, note };
+    sel.i = i;
     if (d[1]) preview(ti, note);
     if (note > rollTop(ti) || note < rollTop(ti) - ROLL_ROWS + 1) v.rollTop = Math.max(ROLL_ROWS - 1, Math.min(127, note + 6));
   } else return false;
@@ -2017,7 +2318,7 @@ function keyboardHTML(ti, isOn, act) {
   return `<div class="kbd-row">
     <div class="oct"><button class="small" data-act="oct" data-d="12">Oct +</button><button class="small" data-act="oct" data-d="-12">Oct −</button></div>
     <div class="kbd">${keys.join('')}</div>
-    <span class="hint">${act === 'pool-key' ? 'Click keys to choose the pool notes,<br>or play them on your keyboard.' : 'Click a key to set the note; click more for a chord.<br>Or play it on your keyboard.'}</span>
+    <span class="hint">${act === 'pool-key' ? 'Click keys to choose the pool notes,<br>or play them on your keyboard.' : ''}</span>
   </div>`;
 }
 
@@ -2029,24 +2330,26 @@ function offText(s) {
 // A small mark inside a cell showing where its hit falls off the grid (nothing when on it).
 function offMark(off, span = 1) { return off ? `<i class="off-mark" style="--off:${off};--span:${span}" aria-hidden="true"></i>` : ''; }
 
+// The step strip above the grid: the step you picked (a drum step's number, a note in the piano roll,
+// a step of a note pool), only while one is picked; Esc or ✕ closes it. Notes themselves are placed in
+// the grid (the piano roll, the drum lanes) and the pool's keyboard, so it has no keyboard of its own.
+const stepOpen = ti => sel.open && sel.t === ti && (!hasRoll(ti) || !!views[ti].rollSel);
 function editorHTML(ti) {
-  const t = song.tracks[ti], pat = viewPattern(ti), s = M.stepAt(pat, sel.i), pool = t.mode === 'pool';
-  return `<div class="editor">
-    <span class="title">Step ${sel.i + 1}</span>
-    <label class="field"><input type="checkbox" data-act="e-on" ${s ? 'checked' : ''}> On</label>
+  const t = song.tracks[ti], pat = viewPattern(ti), s = M.stepAt(pat, sel.i), pool = t.mode === 'pool', drums = isDrums(t), roll = hasRoll(ti);
+  const what = s && !pool ? s.notes.map(n => (drums ? laneName(ti, n) : M.noteName(n))).join(' ') : '';
+  const all = roll && s?.notes.length > 1 ? ` title="These apply to every note starting on this step (${esc(what)})"` : '';
+  return `<div class="editor step-strip">
+    <span class="title">Step ${sel.i + 1}</span>${what ? `<span class="hint">${esc(what)}</span>` : ''}
+    ${pool ? `<label class="field"><input type="checkbox" data-act="e-on" ${s ? 'checked' : ''}> On</label>` : ''}
     ${s ? `
-      <label class="field" title="How many steps the note is held across">Hold <input type="number" data-act="e-len" min="1" max="${M.maxLen(pat, sel.i)}" value="${s.len}"> steps</label>
-      <label class="field">Velocity <input type="range" data-act="e-vel" min="1" max="127" value="${s.vel}"> <span class="e-vel">${s.vel}</span></label>
-      <label class="field" title="How much of its last step the note sounds for">Gate <input type="range" data-act="e-gate" min="1" max="100" value="${s.gate}"> <span class="e-gate">${s.gate}%</span></label>
-      <label class="field" title="How often this step plays: below 100%, it's left out at random">Chance <select data-act="e-prob">${options(M.PROBS.map(p => [p, `${p}%`]), s.prob || 100)}</select></label>
-      <label class="field" title="Repeat the note this many times across its length (a roll or stutter)">Ratchet <select data-act="e-rat">${options([[1, 'off'], [2, '×2'], [3, '×3'], [4, '×4'], [5, '×5'], [6, '×6'], [8, '×8']], s.rat || 1)}</select></label>
+      ${pool ? `<label class="field" title="How many steps the note is held across">Hold <input type="number" data-act="e-len" min="1" max="${M.maxLen(pat, sel.i)}" value="${s.len}"> steps</label>` : ''}
+      ${roll ? '' : `<label class="field">Velocity <input type="range" data-act="e-vel" min="1" max="127" value="${s.vel}"> <span class="e-vel">${s.vel}</span></label>`}
+      ${drums ? '' : `<label class="field"${all} title="How much of its last step the note sounds for">Gate <input type="range" data-act="e-gate" min="1" max="100" value="${s.gate}"> <span class="e-gate">${s.gate}%</span></label>`}
+      <label class="field"${all || ' title="How often this step plays: below 100%, it\'s left out at random"'}>Chance <select data-act="e-prob">${options(M.PROBS.map(p => [p, `${p}%`]), s.prob || 100)}</select></label>
+      <label class="field"${all || ' title="Repeat the note this many times across its length (a roll or stutter)"'}>Ratchet <select data-act="e-rat">${options([[1, 'off'], [2, '×2'], [3, '×3'], [4, '×4'], [5, '×5'], [6, '×6'], [8, '×8']], s.rat || 1)}</select></label>
       <label class="field" title="Play this step a little early or late (% of a step), on top of swing: a groove's feel. Double-click to put it back on the grid.">Timing <input type="range" class="e-off-range" data-act="e-off" min="-50" max="50" step="1" value="${Math.round((s.off || 0) * 100)}"> <span class="e-off">${offText(s)}</span></label>`
-    : `<span class="hint">Empty step. ${pool ? 'Click the step (or tick On) to make it fire.' : isDrums(t) ? 'Click a drum below, or hit a pad.' : armed === ti ? 'Click a key below or play one to add a note.' : 'Click a key below to add a note, or arm the track (✎) to play notes in.'}</span>`}
-    ${M.hasOffsets(pat) ? `<button class="small" data-act="quantize" title="Put every step of this pattern back on the grid (clears the timing offsets)">Quantize timing</button>` : ''}
-    <button class="ghost small x" data-act="e-close" title="Hide the editor (Esc)">✕</button>
-    ${pool ? keyboardHTML(ti, n => t.pool.notes.includes(n), 'pool-key')
-      : isDrums(t) ? kitHTML(ti, n => !!s && s.notes.includes(n))
-      : keyboardHTML(ti, n => !!s && s.notes.includes(n), 'key')}
+    : `<span class="hint">Empty step. ${pool ? 'Tick On (or click the step) to make it fire.' : 'Click in a drum\'s row to add a hit.'}</span>`}
+    <button class="ghost small x" data-act="e-close" title="Close the step (Esc)">✕</button>
   </div>`;
 }
 
@@ -2062,8 +2365,9 @@ function poolHTML(ti) {
     <button class="ghost small" data-act="p-clear">Clear</button>
     <span class="hint">${armed === ti
       ? (t.pool.latch ? '<b>Armed:</b> play notes on your keyboard to set the pool (a new chord replaces it; keys added while holding join it).' : 'The pool is the keys you\'re holding (Latch keeps them after you let go).')
-      : `<button class="small" data-act="arm" title="Notes you play on your keyboard go into this track">${icon('arm')} Arm</button> to set the pool from your keyboard, or click notes on the keyboard in the step editor.`}
+      : `<button class="small" data-act="arm" title="Notes you play on your keyboard go into this track">${icon('arm')} Arm</button> to set the pool from your keyboard, or click notes on the keyboard below.`}
       Steps set the rhythm: click a step to turn it on; each one that fires plays the next pool note.</span>
+    ${keyboardHTML(ti, n => t.pool.notes.includes(n), 'pool-key')}
   </div>`;
 }
 
@@ -2220,7 +2524,6 @@ async function loadClips() {
         tags: [c.sound?.name ? `played on ${c.sound.name}` : 'clip'], key: null, bpm: c.bpm, rate: '1/16', clip: c };
     });
   } catch { clipItems = []; }
-  document.querySelectorAll('.lib-list').forEach(el => { el.innerHTML = libRows(+el.closest('[data-t]').dataset.t); });
 }
 async function loadMine() {
   try {
@@ -2229,22 +2532,26 @@ async function loadMine() {
       key: p.key && M.SCALES[p.key.type] ? p.key : null, rate: M.RATES[p.rate] ? p.rate : '1/16', mode: p.mode === 'pool' ? 'pool' : 'steps',
     }));
   } catch { myPatterns = []; }
-  document.querySelectorAll('.lib-list').forEach(el => { el.innerHTML = libRows(+el.closest('[data-t]').dataset.t); });
 }
 
-const newLib = () => ({ open: false, q: '', role: 'auto', source: 'all' });
-
-function libItems(ti) {
-  const t = song.tracks[ti], lib = views[ti].lib;
-  const q = lib.q.trim().toLowerCase();
-  const from = { all: [...clipItems, ...myPatterns, ...STOCK], stock: STOCK, mine: myPatterns, clips: clipItems }[lib.source] || [];
-  return from.filter(p => {
-    // Clips' roles are guesses, so Auto shows them all (on Steps tracks).
-    if (p.source === 'clip' && lib.role === 'auto') { if (t.mode === 'pool') return false; }
-    else if (lib.role === 'auto') {
-      if (t.mode === 'pool' ? p.mode !== 'pool' : p.mode === 'pool' || p.role !== M.roleOf(t)) return false;
-    } else if (lib.role !== 'all' && p.role !== lib.role) return false;
-    return !q || [p.name, p.role, M.ROLES[p.role], ...p.tags].join(' ').toLowerCase().includes(q);
+// The pattern library is the picker (core/picker.js) over patterns and clips. A pick goes into the
+// ideas of the pattern on screen, so Original goes back; the picker stays open to try others.
+const libPattern = e => (e.kind === 'clip' ? clipItems.find(c => c.file === e.file)
+  : e.source === 'mine' ? myPatterns.find(p => p.file === e.file) : STOCK.find(p => p.name === e.name));
+function openPatternLibrary(ti, anchor) {
+  const t = song.tracks[ti], v = views[ti], pool = t.mode === 'pool';
+  openPicker({
+    anchor, title: `Patterns for ${t.name}, into pattern ${v.pat}`, kinds: pool ? ['pattern'] : ['pattern', 'clip'], noun: 'patterns', wide: true,
+    // A note-pool track takes rhythms; a steps track everything else, and clips with notes.
+    where: e => { const p = libPattern(e); return !!p && (pool ? p.mode === 'pool' : p.mode !== 'pool'); },
+    side: pool ? 'all' : `type:${M.roleOf(t)}`, typeLabel: 'Roles', typeName: r => M.ROLES[r] || r,
+    rowNote: e => { const p = libPattern(e); if (!p) return ''; return [e.kind === 'clip' ? (p.clip.sound?.name ? `played on ${p.clip.sound.name}` : '') : p.tags.join(', '),
+      `${p.length} steps`, p.key ? M.scaleLabel(p.key) : '', p.bpm ? `~${p.bpm} BPM` : ''].filter(Boolean).join(' · '); },
+    rowExtra: e => { const p = libPattern(e); return p ? miniHTML(p) : ''; },
+    rowActions: e => (e.kind === 'pattern' && e.source === 'mine' ? [{ act: 'del', label: '🗑', title: 'Remove from your library' }] : []),
+    onRowAction: (act, e) => { if (act === 'del') deleteMine(e.file); },
+    onPick: e => { const p = libPattern(e); if (p) useLibrary(ti, p.id); },
+    foot: () => `<span class="hint">Each click tries it in pattern ${v.pat} (it joins the ideas, so Original goes back). Notes are moved to the song's key${song.scale ? ` (${M.scaleLabel(song.scale)})` : ''}; clips play as recorded. ★ in the track header saves a pattern here.</span>`,
   });
 }
 
@@ -2253,34 +2560,6 @@ function miniHTML(p) {
   const cover = M.coverMap(p);
   return `<span class="mini" style="grid-template-columns:repeat(${p.length}, 1fr)">${cover.map((c, i) =>
     `<i class="${c === i ? 'on' : c >= 0 ? 'held' : ''}"></i>`).join('')}</span>`;
-}
-
-function libRows(ti) {
-  const items = libItems(ti);
-  if (!items.length) return `<div class="hint">Nothing matches. ${views[ti].lib.source === 'clips' ? (clipItems.length ? 'Try another search.' : 'No clips yet: keep takes as clips on the Capture tab.') : `Try Role: All${views[ti].lib.source === 'mine' ? ', or save patterns with ★' : ''}.`}</div>`;
-  return items.map(p => `<div class="lib-item" data-act="lib-use" data-id="${esc(p.id)}" title="Try it in pattern ${views[ti].pat}">
-    <span class="lib-name">${p.source === 'mine' ? '★ ' : p.source === 'clip' ? '🎞 ' : ''}${esc(p.name)}</span>
-    <span class="lib-meta">${p.source === 'clip' ? 'clip' : esc(M.ROLES[p.role] || p.role)}${p.mode === 'pool' ? ' rhythm' : ''} · ${esc(p.tags.join(', ') || '—')} · ${p.length} steps${p.key ? ` · ${M.scaleLabel(p.key)}` : ''}${p.bpm ? ` · ~${p.bpm} BPM` : ''}</span>
-    ${miniHTML(p)}
-    ${p.source === 'mine' ? `<button class="ghost small" data-act="lib-del" data-file="${esc(p.file)}" title="Remove from your library">🗑</button>` : '<span></span>'}
-  </div>`).join('');
-}
-
-function libHTML(ti) {
-  const t = song.tracks[ti], lib = views[ti].lib;
-  const auto = t.mode === 'pool' ? 'note-pool rhythms' : M.ROLES[M.roleOf(t)];
-  return `<div class="lib-panel">
-    <div class="ai-row">
-      <span class="ai-mark">${icon('library')} Library</span>
-      <input class="ai-msg" data-act="lib-q" value="${esc(lib.q)}" placeholder="Search names and styles (house, funk, acid…)" spellcheck="false">
-      <label class="field">Role <select data-act="lib-role">${options([['auto', `Auto (${auto})`], ['all', 'All'], ...Object.entries(M.ROLES)], lib.role)}</select></label>
-      <span class="seg-btn">${[['all', 'All'], ['stock', 'Stock'], ['mine', '★ Mine'], ['clips', '🎞 Clips']].map(([val, label]) =>
-        `<button data-act="lib-source" data-val="${val}" class="${lib.source === val ? 'on' : ''}">${label}</button>`).join('')}</span>
-      <button class="ghost small x" data-act="lib" title="Close">✕</button>
-    </div>
-    <div class="lib-list">${libRows(ti)}</div>
-    <div class="hint">Click a pattern to hear it in pattern ${views[ti].pat}; it joins the ideas, so Original goes back. Notes are moved to the song's key${song.scale ? ` (${M.scaleLabel(song.scale)})` : ''}. ★ in the track header saves a pattern here; 🎞 Clips are the ones kept on the Capture tab, played as recorded (not moved to the key).</div>
-  </div>`;
 }
 
 // Puts a library pattern into the ideas list, moved to the song's key.
@@ -2324,6 +2603,7 @@ async function starPattern(ti) {
   try {
     const file = await storage.save('patterns', pattern);
     toast(`★ Saved to your library (${placeOf('patterns', file)})`, 'ok');
+    soundChannel?.postMessage({ type: 'patterns-changed' });
     await loadMine();
   } catch (err) {
     toast(`Couldn't save: ${err.message}`, 'err');
@@ -2334,6 +2614,7 @@ async function deleteMine(file) {
   const p = myPatterns.find(x => x.file === file);
   if (!p || !confirm(`Remove "${p.name}" from your library?${STATIC ? '' : ' (It\'s moved to data/my-patterns/deleted/.)'}`)) return;
   try { await storage.remove('patterns', file); } catch (err) { toast(`Couldn't remove: ${err.message}`, 'err'); }
+  soundChannel?.postMessage({ type: 'patterns-changed' });
   await loadMine();
 }
 
@@ -2502,7 +2783,7 @@ function aiHTML(ti) {
       <label class="field">Options <select data-act="ai-n">${options([[1, 1], [2, 2], [3, 3]], ai.n)}</select></label>
     </div>
     <div class="hint">The track's role, the density and ${role === 'drums' ? 'style' : 'register'} also shape the instant 🎲 button in the track header.</div>
-    ${role === 'drums' ? `<div class="hint">Drums use General MIDI note numbers (36 kick, 38 snare, 42 hat…): point this track at a drum machine, usually on channel 10.</div>` : ''}
+    ${role === 'drums' ? `<div class="hint tip">Drums use General MIDI note numbers (36 kick, 38 snare, 42 hat…): point this track at a drum machine, usually on channel 10.</div>` : ''}
     ${!aiAvailable ? `<div class="ai-error">${esc(aiProblem)}</div>` : ''}
     ${ai.error ? `<div class="ai-error">${esc(ai.error)}</div>` : ''}
   </div>`;
@@ -2717,7 +2998,6 @@ function takeToTrack({ items, fromBar = 0, bpm, synced, ti = sel.t, newRole = nu
 const ROLE_OF_TYPE = { Drums: 'drums', Bass: 'bass', Pad: 'pad', Strings: 'pad', Keys: 'chords', Organ: 'chords', Brass: 'chords' };
 function songFromSounds({ title, sounds = [], parts = false }) {
   const reply = (text, ok = false) => soundChannel?.postMessage({ type: 'song-made', text, ok });
-  if (dirty) { reply(`The Sequencer has unsaved changes to "${song.name}". Save them first, then try again.`); return; }
   if (parts) { // with a first part for every sound (seq/starter.js)
     if (!sounds.length) { reply('No sounds to make tracks from.'); return; }
     const made = starterSong({ title, sounds });
@@ -2741,23 +3021,32 @@ function songFromSounds({ title, sounds = [], parts = false }) {
   reply(`Started "${s.name}" with ${s.tracks.length} tracks${sounds.length > list.length ? ` (the first ${list.length} sounds; a song has ${M.MAX_TRACKS} tracks at most)` : ''}.`, true);
 }
 
-// The Jam tab made a song of a jam (jam/tosong.js): opened as a new, unsaved song.
-function songFromJam({ song: made, notes = [] }) {
-  const reply = (text, ok = false) => soundChannel?.postMessage({ type: 'song-made', text, ok });
-  if (dirty) { reply(`The Sequencer has unsaved changes to "${song.name}". Save them first, then try again.`); return; }
-  try { load(made, null, true); } catch (err) { reply(`Couldn't make the song: ${err.message}`); return; }
-  prefs.mode = 'song'; savePrefs(); engine.setMode('song'); renderTop(); paintSong(); // so Play runs the sections
-  parent.postMessage({ type: 'switch-view', view: 'sequencer' }, location.origin);
-  reply(`"${song.name}" is a song now: ${song.tracks.length} track${song.tracks.length === 1 ? '' : 's'}, ${song.song.length} section${song.song.length === 1 ? '' : 's'}. ${notes.join(' ')} It isn't saved yet, and the jam is unchanged.`, true);
+// A jam saved before the Jam became a view of the song (an instrument file of kind 'jam'): opened as
+// an unsaved song, a track per layer and a section per moment, its loops kept (jam/tosong.js), in
+// the Jam view. The old file stays where it is.
+function openJam(raw, file) {
+  const clean = x => (x?.kind === 'lab' && x.patch ? x : null);
+  const made = jamToSong(cleanJam(raw, clean));
+  if (!made) { toast(`Nothing was looping in ${file ? `"${raw?.name || file}"` : 'that jam'}, so there's nothing to open.`, 'err'); return false; }
+  load(made.song, null, true);
+  showView('jam');
+  toast(`"${song.name}" opens as a song: ${song.tracks.length} track${song.tracks.length === 1 ? '' : 's'} and ${song.song.length} section${song.song.length === 1 ? '' : 's'}, its loops kept.${made.notes.map(t => ` ${t}`).join('')} Save it to keep it as a song.`, 'ok');
+  return true;
+}
+async function openJamFile(file) {
+  try {
+    const p = await storage.get('instruments', file);
+    if (!isJamFile(p)) throw new Error('not a jam');
+    openJam(p.jam, file);
+  } catch (err) { toast(`Couldn't open that jam: ${err.message}`, 'err'); }
 }
 
 // Capture put a clip into a saved song and asks to see it: opened unless that would lose changes.
 async function openSongFor(file) {
   const reply = (text, ok = false) => soundChannel?.postMessage({ type: 'take-result', text, ok });
-  if (dirty && file !== fileName) { reply(`The Sequencer has unsaved changes to "${song.name}". Save them first, then open the song again.`); return; }
   try { load(await storage.get('sequences', file), file); } catch (err) { reply(`Couldn't open ${file}: ${err.message}`); return; }
   refreshOpenList();
-  reply(`Opened "${song.name}" in the Sequencer.`, true);
+  reply(`Opened "${song.name}" in Song.`, true);
   parent.postMessage({ type: 'switch-view', view: 'sequencer' }, location.origin);
 }
 // The XL's output port name, for new tracks given an XL sound.
@@ -2837,12 +3126,12 @@ function onRecorderMessage(m) {
   switch (m.type) {
     case 'get-seq-state': postSeqState(true); postTransport(); return true;
     case 'audition-take': auditionTake(m); return true;
+    case 'open-jam': openJamFile(m.file); return true; // the Library's Open on a saved jam
     case 'stop-audition': stopAudition(); return true;
     case 'take-to-track': takeToTrack(m); return true;
-    case 'open-song': openSongFor(m.file); return true;
+    case 'open-song': if (m.demo) { load(demoSong(), null); parent.postMessage({ type: 'switch-view', view: 'sequencer' }, location.origin); } else openSongFor(m.file); return true;
     case 'sequences-changed': refreshOpenList(); return true;
     case 'new-song-from-sounds': songFromSounds(m); return true;
-    case 'song-from-jam': songFromJam(m); return true;
     // Capture making an audio file: the master effects, and a track's settings if it plays on one.
     case 'rack-edit': onRackEdit(m); return true;
     case 'get-mix': soundChannel?.postMessage({ type: 'mix', masterFx: song.masterFx || null, track: song.tracks[m.ti] ? trackCopy(m.ti) : null }); return true;
@@ -2895,12 +3184,12 @@ function poolStep(ti, i, on) {
 function select(ti, i, open = true) {
   const prev = sel.t;
   sel = { t: ti, i, open };
-  if (prev !== ti) postSeqState();
-  if (prev !== ti && song.tracks[prev]) renderTrack(prev);
-  renderTrack(ti);
+  if (insp !== 'track') { insp = 'track'; renderInspector(); }
+  if (prev !== ti) { postSeqState(); edFill = false; renderTracks(); } // the editor shows the new track
+  else renderTrack(ti);
   // Live switching: the XL plays the selected track's sound.
   const t = song.tracks[ti];
-  if (prev !== ti && prefs.soundFollows && t.sound && isXLOut(t.out) && liveSound !== ti) sendSound(ti);
+  if (prev !== ti && soundFollowsOn() && t.sound && isXLOut(t.out) && liveSound !== ti) sendSound(ti);
 }
 
 // A pattern button (or the picker's menu): in loop mode it becomes the track's pattern (from the
@@ -2932,11 +3221,14 @@ function addNoteAt(ti, i) {
 
 const trackEl = e => e.target.closest('[data-t]');
 
-$('#tracks').addEventListener('click', e => {
+onTracks('click', e => {
   const el = e.target.closest('[data-act]'), tEl = trackEl(e);
   if (!el || !tEl) return;
   const ti = +tEl.dataset.t, t = song.tracks[ti], v = views[ti], pat = viewPattern(ti);
   const s = M.stepAt(pat, sel.i);
+  if (el.dataset.act === 'ed-menu') { edMenu = edMenu === el.dataset.m ? null : el.dataset.m; renderTrack(ti); return; }
+  // A button in a menu does its thing and closes the menu (Steps / Note pool stay open to show the change).
+  if (edMenu && el.tagName === 'BUTTON' && el.closest('.ed-menu') && el.dataset.act !== 'mode') edMenu = null;
   switch (el.dataset.act) {
     case 'head':
       if (e.target === el || e.target.classList.contains('dot') || e.target.classList.contains('th-row')) select(ti, sel.t === ti ? sel.i : 0, sel.open);
@@ -2946,11 +3238,13 @@ $('#tracks').addEventListener('click', e => {
       if (sel.t !== ti) select(ti, 0, sel.open);
       const chip = () => document.querySelector(`#trk-${ti} [data-act="plays"]`);
       if (t.out === M.COMPUTER) pickTrackSound(ti, chip());
-      else if (isXLOut(t.out)) { if (!v.snd.open) openSounds(ti); }
-      else document.querySelector(`#trk-${ti} [data-act="${t.out !== M.COMPUTER && outPort(t.out) ? 'prog' : 'out'}"]`)?.focus();
+      else if (isXLOut(t.out)) { if (!v.snd.open) openSounds(ti, 'plays'); }
+      else { edMenu = 'track'; renderTrack(ti); document.querySelector(`#trk-${ti} [data-act="${outPort(t.out) ? 'prog' : 'out'}"]`)?.focus(); }
       break;
     }
     case 'feel-edit': v.feelOpen = !v.feelOpen; renderTrack(ti); break;
+    case 'ed-fill': edFill = el.dataset.f === '1'; renderTrack(ti); break;
+    case 'ed-own': ownBox(ti, edSec); break;
     case 'col':
       v.collapsed = !v.collapsed;
       prefs.collapsed = views.map(x => x.collapsed); savePrefs();
@@ -2975,32 +3269,17 @@ $('#tracks').addEventListener('click', e => {
       toast(`Pattern ${name} removed. ⌘Z brings it back.`);
       break;
     }
-    case 'copy':
-      clipboard = M.copyPattern(pat);
-      toast(`Copied ${t.name} pattern ${v.pat}. Use Paste on any pattern.`);
-      renderTracks();
-      break;
-    case 'paste': if (clipboard) edit(ti, () => { t.patterns[v.pat] = M.copyPattern(clipboard); }); break;
-    case 'clear': edit(ti, () => { pat.steps = []; }); break;
+    case 'copy': copyBox(ti, edSec); break;
+    case 'paste': pasteBox(ti, edSec); break;
+    case 'clear': clearBox(ti, edSec); break;
     case 'mode': if (t.mode !== el.dataset.m) edit(ti, () => { t.mode = el.dataset.m; }); break;
-    case 'view': v.roll = el.dataset.v === 'roll'; prefs.roll = { ...prefs.roll, [ti]: v.roll }; savePrefs(); renderTrack(ti); break;
     case 'roll-key': preview(ti, +el.dataset.n); break;
     case 'roll-scroll': v.rollTop = Math.max(ROLL_ROWS - 1, Math.min(127, rollTop(ti) + +el.dataset.d)); refreshGrid(ti); break;
     case 'mute': edit(ti, () => { t.mute = !t.mute; }); break;
-    case 'fx-off': if (t.fx) edit(ti, () => { if (t.fx.off) delete t.fx.off; else t.fx.off = true; }); break;
+    case 'fx-off': if (t.fx) { edit(ti, () => { if (t.fx.off) delete t.fx.off; else t.fx.off = true; }); renderMixer(); } break;
     case 'arm': toggleArm(ti); break;
     case 'solo': t.solo = !t.solo; changed(); renderTracks(); break;
-    case 'del-track':
-      if (song.tracks.length <= 1) { toast('A song needs at least one track.'); break; }
-      if (!confirm(`Remove the track "${t.name}"? (Undo can bring it back.)`)) break;
-      M.removeTrack(song, ti);
-      views.splice(ti, 1);
-      liveSound = null;
-      armed = armed === ti ? null : armed > ti ? armed - 1 : armed;
-      if (sel.t >= ti && sel.t > 0) sel.t--;
-      changed();
-      renderSong(); renderTracks();
-      break;
+    case 'del-track': removeTrack(ti); break;
     case 'page': v.page = +el.dataset.pg; renderTrack(ti); break;
     case 'cell': case 'blk':
       if (e.target.classList.contains('handle')) break;
@@ -3010,7 +3289,7 @@ $('#tracks').addEventListener('click', e => {
     case 'e-on':
       edit(ti, () => { if (el.checked) addNoteAt(ti, sel.i); else M.removeStep(pat, sel.i); });
       break;
-    case 'e-close': sel.open = false; renderTrack(ti); break;
+    case 'e-close': sel.open = false; v.rollSel = null; renderTrack(ti); break;
     case 'quantize': {
       let k = 0;
       edit(ti, () => { k = M.quantizeTiming(pat); });
@@ -3018,17 +3297,6 @@ $('#tracks').addEventListener('click', e => {
       break;
     }
     case 'oct': v.kbdLow = Math.max(0, Math.min(84, v.kbdLow + +el.dataset.d)); renderTrack(ti); break;
-    case 'key': {
-      const n = +el.dataset.n;
-      v.lastNote = n;
-      edit(ti, () => {
-        if (!s) M.putStep(pat, sel.i, { notes: [n] });
-        else if (s.notes.includes(n)) { s.notes = s.notes.filter(x => x !== n); if (!s.notes.length) M.removeStep(pat, sel.i); }
-        else s.notes = [...s.notes, n].sort((a, b) => a - b);
-      });
-      if (M.stepAt(pat, sel.i)?.notes.includes(n)) preview(ti, n);
-      break;
-    }
     case 'pool-key': {
       const n = +el.dataset.n, has = t.pool.notes.includes(n);
       edit(ti, () => { t.pool.notes = has ? t.pool.notes.filter(x => x !== n) : [...t.pool.notes, n]; });
@@ -3060,29 +3328,12 @@ $('#tracks').addEventListener('click', e => {
         toast(`${t.name} now uses ${t.sound.name || 'this sound'}. Changes you make in the microKORG XL editor are remembered for this track.`, 'ok');
       } else toast('Open a sound in the microKORG XL editor first.');
       break;
-    case 'lib':
-      v.lib.open = !v.lib.open;
-      renderTrack(ti);
-      if (v.lib.open) document.querySelector(`#trk-${ti} [data-act="lib-q"]`)?.focus();
-      break;
-    case 'lib-source': v.lib.source = el.dataset.val; renderTrack(ti); break;
+    case 'lib': openPatternLibrary(ti, el); break;
     case 'pick-sound': pickTrackSound(ti, el); break;
+    case 'edit-sound': editTrackSound(ti); break;
     case 'snd':
-      if (v.snd.open) { endTrying(ti); v.snd.open = false; renderTrack(ti); } else openSounds(ti);
+      if (v.snd.open) closeSoundPicker(); else openSounds(ti);
       break;
-    case 'snd-try': { const x = sounds?.find(y => y.key === el.dataset.key); if (x) trySound(ti, x); break; }
-    case 'snd-back': endTrying(ti); renderTrack(ti); break;
-    case 'snd-use': {
-      const x = sounds?.find(y => y.key === v.snd.trying);
-      if (!x) break;
-      t.sound = { name: x.name.trim(), data: [...x.data] };
-      v.snd.trying = null;
-      v.snd.open = false;
-      changed();
-      sendSound(ti); // also shows it in the microKORG XL editor, where edits are kept for this track
-      toast(`${t.name} now uses ${t.sound.name}.`, 'ok');
-      break;
-    }
     case 'lib-use': if (!e.target.closest('[data-act="lib-del"]')) useLibrary(ti, el.dataset.id); break;
     case 'lib-del': deleteMine(el.dataset.file); break;
     case 'star': starPattern(ti); break;
@@ -3100,23 +3351,14 @@ $('#tracks').addEventListener('click', e => {
     case 'cc-learn': {
       const l = +el.dataset.l;
       learning = learning?.ti === ti && learning.l === l ? null : { ti, l };
-      if (learning && !prefs.keysIn) toast('Choose your keyboard under MIDI in first.');
+      if (learning && !keysIn()) toast('Choose your keyboard under Setup (top bar) first.');
       renderTrack(ti);
       break;
     }
   }
 });
 
-$('#tracks').addEventListener('keydown', e => {
-  if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && e.target.closest('.snd-panel')) {
-    e.preventDefault();
-    e.stopPropagation();
-    const ti = +trackEl(e).dataset.t, items = sndItems(ti).slice(0, 400);
-    if (!items.length) return;
-    const k = items.findIndex(x => x.key === views[ti].snd.trying);
-    trySound(ti, items[Math.max(0, Math.min(items.length - 1, k < 0 ? 0 : k + (e.key === 'ArrowDown' ? 1 : -1)))]);
-    return;
-  }
+onTracks('keydown', e => {
   if (e.target.dataset.act === 'ai-msg' && e.key === 'Enter') {
     e.preventDefault();
     const ti = +trackEl(e).dataset.t;
@@ -3134,7 +3376,7 @@ function toggleArm(ti) {
   if (armed !== null) toast(`${song.tracks[ti].name} is armed: notes you play go into it.`);
 }
 
-$('#tracks').addEventListener('dblclick', e => {
+onTracks('dblclick', e => {
   // Double-clicking the Timing slider puts the step back on the grid.
   if (e.target.dataset?.act === 'e-off') {
     const ti = +trackEl(e).dataset.t, s = M.stepAt(viewPattern(ti), sel.i);
@@ -3154,7 +3396,7 @@ $('#tracks').addEventListener('dblclick', e => {
 });
 
 // Inputs: 'input' for live sliders, 'change' for everything else.
-$('#tracks').addEventListener('input', e => {
+onTracks('input', e => {
   const el = e.target, tEl = trackEl(e);
   if (tEl && el.dataset.act === 'ai-msg') { views[+tEl.dataset.t].ai.message = el.value; return; }
   if (tEl && el.dataset.act === 'vol') {
@@ -3180,18 +3422,6 @@ $('#tracks').addEventListener('input', e => {
     if (t.fx) { t.fx.mix = +el.value / 100; changed({ coalesce: true }); }
     return;
   }
-  if (tEl && el.dataset.act === 'snd-q') {
-    const ti = +tEl.dataset.t;
-    views[ti].snd.q = el.value;
-    tEl.querySelector('.snd-panel .lib-list').innerHTML = sndRows(ti);
-    return;
-  }
-  if (tEl && el.dataset.act === 'lib-q') {
-    const ti = +tEl.dataset.t;
-    views[ti].lib.q = el.value;
-    tEl.querySelector('.lib-list').innerHTML = libRows(ti);
-    return;
-  }
   if (!tEl || !['e-vel', 'e-gate', 'e-off'].includes(el.dataset.act)) return;
   const ti = +tEl.dataset.t, s = M.stepAt(viewPattern(ti), sel.i);
   if (!s) return;
@@ -3207,12 +3437,30 @@ $('#tracks').addEventListener('input', e => {
   refreshGrid(ti);
 });
 
-$('#tracks').addEventListener('change', e => {
+onTracks('change', e => {
   const el = e.target, tEl = trackEl(e);
   if (!tEl) return;
   const ti = +tEl.dataset.t, t = song.tracks[ti], v = views[ti], pat = viewPattern(ti);
   switch (el.dataset.act) {
-    case 'name': t.name = el.value.trim().slice(0, 24) || `Track ${ti + 1}`; changed(); renderSong(); break;
+    case 'name': t.name = el.value.trim().slice(0, 24) || `Track ${ti + 1}`; changed(); renderSong(); renderTrack(ti); break;
+    case 'ed-follow': prefs.follow = el.checked; savePrefs(); break;
+    case 'ed-plays': {
+      // What the section in the editor plays: a pattern, silence, a new one or a copy.
+      const x = song.song[edSec];
+      let p = el.value || null;
+      if (p === '__new') {
+        const unused = n => { const u = M.patternUses(song, ti, n); return !u.sections.length && !u.fills.length && !t.patterns[n].steps.length && !t.patterns[n].loops; };
+        p = M.patternNames(t).find(unused) || M.addPattern(t, { length: pat.length });
+      } else if (p === '__copy') p = M.addPattern(t, { copy: t.patterns[x.play[ti]] });
+      if (p === undefined || p === '__new' || p === '__copy') p = null;
+      if (el.value && !p) { toast(`A track has at most ${M.MAX_PATTERNS} patterns.`); renderTrack(ti); break; }
+      x.play[ti] = p;
+      edFill = false;
+      if (p) { v.pat = p; v.page = 0; }
+      changed();
+      renderTrack(ti);
+      break;
+    }
     case 'len': edit(ti, () => {
       pat.length = Math.max(1, Math.min(M.MAX_STEPS, Math.round(+el.value) || 1));
       // Notes past the end are kept (hidden), so making a pattern longer again brings them back.
@@ -3230,7 +3478,7 @@ $('#tracks').addEventListener('change', e => {
     }); break;
     case 'out': edit(ti, () => { t.out = el.value; }); if (liveSound === ti && !isXLOut(t.out)) liveSound = null; break;
     case 'ch': edit(ti, () => { t.ch = +el.value; }); break;
-    case 'fx': edit(ti, () => { t.fx = pickFx(el.value, t.fx); }); break;
+    case 'fx': edit(ti, () => { t.fx = pickFx(el.value, t.fx); }); renderMixer(); break;
     case 'prog': {
       edit(ti, () => { t.program = el.value === '' ? null : +el.value; });
       const port = outPort(t.out);
@@ -3264,16 +3512,13 @@ $('#tracks').addEventListener('change', e => {
     case 'ai-n': v.ai.n = +el.value; break;
     case 'idea-put': if (el.value) putIdea(ti, el.value); break;
     case 'idea-cross': if (el.value !== '') crossIdea(ti, +el.value); break;
-    case 'lib-role': v.lib.role = el.value; renderTrack(ti); break;
-    case 'snd-type': v.snd.type = el.value; renderTrack(ti); break;
-    case 'snd-bank': v.snd.bank = el.value; renderTrack(ti); break;
     case 'lane-add': if (el.value) { v.lanes = [...(v.lanes || []), +el.value]; preview(ti, +el.value); renderTrack(ti); } break;
     case 'p-latch': edit(ti, () => { t.pool.latch = el.checked; }); break;
   }
 });
 
 // Drum grid: click or drag along a row to paint hits (or erase, if the first cell was on).
-$('#tracks').addEventListener('pointerdown', e => {
+onTracks('pointerdown', e => {
   const cell = e.target.closest('.lane-cell');
   if (!cell) return;
   e.preventDefault();
@@ -3308,7 +3553,7 @@ $('#tracks').addEventListener('pointerdown', e => {
 });
 
 // Controller lanes: click or drag to draw values; ⌥ (Alt) clears.
-$('#tracks').addEventListener('pointerdown', e => {
+onTracks('pointerdown', e => {
   const cell = e.target.closest('.cc-cell');
   if (!cell) return;
   e.preventDefault();
@@ -3332,7 +3577,7 @@ $('#tracks').addEventListener('pointerdown', e => {
 });
 
 // Drag a note's right edge to change how long it's held.
-$('#tracks').addEventListener('pointerdown', e => {
+onTracks('pointerdown', e => {
   if (!e.target.classList.contains('handle')) return;
   e.preventDefault();
   const blk = e.target.closest('.blk'), ti = +trackEl(e).dataset.t, si = +blk.dataset.s;
@@ -3356,19 +3601,38 @@ $('#tracks').addEventListener('pointerdown', e => {
 });
 
 // Song grid
-$('#song').addEventListener('click', e => {
+onSong('click', e => {
   const el = e.target.closest('[data-act]');
   if (!el) return;
   const i = +el.dataset.sec, n = song.song.length;
   switch (el.dataset.act) {
-    case 'cell': {
-      // Click = the track's next pattern, then silent; ⇧-click goes back.
-      const sec = song.song[i], ti = +el.dataset.t, order = [...M.patternNames(song.tracks[ti]), null];
-      sec.play[ti] = order[(order.indexOf(sec.play[ti]) + (e.shiftKey ? order.length - 1 : 1)) % order.length];
-      songSel = i;
-      break;
+    case 'cell': case 'tl-track': {
+      // A box opens that track in that section in the editor; a track's name opens it in the section
+      // already open.
+      const ti = +el.dataset.t;
+      if (el.dataset.act === 'cell') { edSec = i; songSel = i; edFill = false; }
+      openEditor(ti);
+      return;
     }
-    case 'sec-pick': songSel = i; renderSong(); return;
+    case 'tl-sound': chooseSound(+el.dataset.t); return;
+    case 'tl-arm': toggleArm(+el.dataset.t); timelineSoon(); return;
+    case 'tl-mute': case 'tl-solo': {
+      const t = song.tracks[+el.dataset.t];
+      if (el.dataset.act === 'tl-mute') t.mute = !t.mute; else t.solo = !t.solo;
+      changed();
+      renderTracks();
+      return;
+    }
+    case 'sec-pick':
+      songSel = i; insp = 'section';
+      // While a section loops, picking another moves the loop there (on the next bar when playing).
+      if (loopSec !== null && loopSec !== i) {
+        loopSec = i;
+        engine.loopSection = i;
+        if (engine.playing && prefs.mode === 'song') engine.jumpTo = i;
+      }
+      renderSong();
+      return;
     case 'sec-play': playFrom(songSel); return;
     case 'sec-loop':
       loopSec = loopSec === songSel ? null : songSel;
@@ -3387,42 +3651,16 @@ $('#song').addEventListener('click', e => {
     }
     case 'auto-del': song.auto.splice(+el.dataset.k, 1); resetAuto(); break;
     case 'open-chords': prefs.chordsOpen = true; savePrefs(); renderChords(); $('#chords').scrollIntoView({ block: 'center', behavior: 'smooth' }); return;
-    case 'add-sec': {
-      if (n >= M.MAX_SECTIONS) { toast(`A song has at most ${M.MAX_SECTIONS} sections.`); return; }
-      const last = song.song.at(-1);
-      song.song.push({ ...JSON.parse(JSON.stringify(last)), name: undefined });
-      delete song.song.at(-1).name;
-      songSel = song.song.length - 1;
-      break;
-    }
-    case 'sec-dup': {
-      if (n >= M.MAX_SECTIONS) { toast(`A song has at most ${M.MAX_SECTIONS} sections.`); return; }
-      const copy = JSON.parse(JSON.stringify(song.song[songSel]));
-      song.song.splice(songSel + 1, 0, copy);
-      if (loopSec !== null && loopSec > songSel) loopSec++;
-      songSel++;
-      break;
-    }
-    case 'sec-move': {
-      const to = songSel + +el.dataset.d;
-      if (to < 0 || to >= n) return;
-      [song.song[songSel], song.song[to]] = [song.song[to], song.song[songSel]];
-      if (loopSec === songSel) loopSec = to; else if (loopSec === to) loopSec = songSel;
-      songSel = to;
-      break;
-    }
-    case 'del-sec':
-      if (n <= 1) return;
-      song.song.splice(songSel, 1);
-      if (loopSec === songSel) loopSec = null; else if (loopSec !== null && loopSec > songSel) loopSec--;
-      songSel = Math.max(0, songSel - 1);
-      break;
+    case 'add-sec': addSection(); return;
+    case 'sec-dup': dupSection(songSel); return;
+    case 'sec-move': moveSection(songSel, +el.dataset.d); return;
+    case 'del-sec': if (removeSection(songSel)) { changed(); renderSong(); renderTracks(); } return;
     default: return;
   }
   changed();
   renderSong();
 });
-$('#song').addEventListener('change', e => {
+onSong('change', e => {
   const a = e.target.dataset.act;
   if (a === 'auto-ti' || a === 'auto-target' || a === 'auto-cc') {
     if (a === 'auto-ti') autoPick.ti = +e.target.value;
@@ -3462,6 +3700,7 @@ $('#song').addEventListener('change', e => {
   }
   if (e.target.dataset.act !== 'bars') return;
   song.song[+e.target.dataset.sec].bars = +e.target.value;
+  delete song.song[+e.target.dataset.sec].fit; // set by hand: it no longer grows with its patterns
   changed();
   renderSong();
 });
@@ -3508,68 +3747,32 @@ document.querySelectorAll('#mode button').forEach(b => b.onclick = () => {
   prefs.mode = b.dataset.m; savePrefs();
   engine.setMode(prefs.mode);
   if (prefs.mode !== 'song') resetAuto();
-  renderTop(); paintSong();
-});
-$('#follow').onchange = e => { prefs.follow = e.target.checked; savePrefs(); };
-$('#sound-follows').checked = prefs.soundFollows;
-$('#sound-follows').onchange = e => { prefs.soundFollows = e.target.checked; savePrefs(); };
-// Open the Clock out menu towards whichever side has room (the top bar wraps on narrow windows).
-$('#clock-out').addEventListener('toggle', () => {
-  const r = $('#clock-out').getBoundingClientRect(), body = $('#clock-list');
-  const rightward = r.right - 260 < 8;
-  body.style.left = rightward ? '0' : 'auto';
-  body.style.right = rightward ? 'auto' : '0';
+  renderTop(); paintSong(); renderTracks(); // the editor's heading: pattern buttons in Loop patterns
 });
 $('#song-col').onclick = () => { prefs.songOpen = !prefs.songOpen; savePrefs(); renderSong(); };
-$('#song').addEventListener('keydown', e => { if (e.target.dataset.act === 'sec-name' && e.key === 'Enter') e.target.blur(); });
+onSong('keydown', e => { if (e.target.dataset.act === 'sec-name' && e.key === 'Enter') e.target.blur(); });
 let songResize = null; // bar widths follow the window
 addEventListener('resize', () => { clearTimeout(songResize); songResize = setTimeout(renderSong, 150); });
-$('#collapse-all').onclick = () => {
-  const all = views.every(v => v.collapsed);
-  views.forEach(v => { v.collapsed = !all; });
-  prefs.collapsed = views.map(v => v.collapsed); savePrefs();
-  $('#collapse-all').textContent = all ? 'Collapse all' : 'Expand all';
-  renderTracks();
-};
 // + Add track: pick what it's for (STARTER_TRACKS in putclip.js).
 function addTrackOf(role) {
   const s = STARTER_TRACKS[role], t = addStarterTrack(song, role);
   if (!t) { toast(`Up to ${M.MAX_TRACKS} tracks.`); return; }
   syncViews();
-  sel = { t: song.tracks.length - 1, i: 0, open: true };
+  sel = { t: song.tracks.length - 1, i: 0, open: false };
   changed();
   renderSong(); renderTracks();
-  document.querySelector(`#trk-${song.tracks.length - 1}`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-  toast(`Added ${t.name}, playing ${s.sound} on the computer. Change its sound or Out on its second row.`);
+  toast(`Added ${t.name}, playing ${s.sound} on the computer. It's open in the editor.`);
 }
 $('#add-track-menu').innerHTML = Object.entries(STARTER_TRACKS).map(([role, s]) =>
   `<button role="menuitem" data-role="${role}"><b>${esc(M.ROLES[role])}</b><span>${esc(s.blurb)} · starts with ${esc(s.sound)}</span></button>`).join('');
 $('#add-track').onclick = () => { $('#add-track-menu').hidden = !$('#add-track-menu').hidden; };
 $('#add-track-menu').onclick = e => { const b = e.target.closest('[data-role]'); if (!b) return; $('#add-track-menu').hidden = true; addTrackOf(b.dataset.role); };
 document.addEventListener('pointerdown', e => { if (!e.target.closest('.add-track-wrap')) $('#add-track-menu').hidden = true; });
-$('#keys-in').onchange = e => { prefs.keysIn = e.target.value || null; prefs.keysInAuto = false; savePrefs(); held.length = 0; };
-// Clicking the amber light (or its text) switches MIDI in to the port the notes came from.
-for (const id of ['#keys-led', '#keys-last']) $(id).addEventListener('click', e => {
-  if (!lastOther) return;
-  e.preventDefault();
-  prefs.keysIn = lastOther; prefs.keysInAuto = false; savePrefs();
-  held.length = 0;
-  lastOther = null;
-  $('#keys-last').textContent = '';
-  $('#keys-last').classList.remove('fix');
-  renderPorts();
-  toast(`MIDI in: ${$('#keys-in').selectedOptions[0]?.textContent}`, 'ok');
-});
-$('#thru').checked = prefs.thru;
+onSetting(name => { if (name === 'keysIn') { held.length = 0; renderPorts(); } if (name === 'clockOut') updateClockTargets(); });
+// Keys play the track, Send clock and XL sound follows moved to Setup (shared settings, Nov 2026).
+if (setting('thru') === undefined) setSettings({ thru: prefs.thru !== false, clockOut: prefs.clockOut || [], soundFollows: prefs.soundFollows !== false });
 showAudioDelay($('#audio-delay'), synth.context);
-$('#thru').onchange = e => { prefs.thru = e.target.checked; savePrefs(); };
-$('#clock-list').addEventListener('change', e => {
-  prefs.clockOut = [...document.querySelectorAll('#clock-list input[value]:checked')].map(x => x.value);
-  savePrefs();
-  renderPorts();
-});
 document.addEventListener('click', e => {
-  if (!e.target.closest('#clock-out')) $('#clock-out').open = false;
   if (!e.target.closest('#click-menu')) $('#click-menu').open = false;
 });
 
@@ -3598,9 +3801,6 @@ renderClick();
 let saved = [];
 async function refreshOpenList() {
   try { saved = await storage.list('sequences'); } catch { saved = []; }
-  $('#open').innerHTML = `<option value="">Open…</option>`
-    + saved.map(f => `<option value="${esc(f.file)}">${esc(f.name)}</option>`).join('')
-    + `<option value="__demo">Demo song</option>`;
 }
 
 // Same rule as serve.py's safe_stem, so we can warn before replacing another song's file.
@@ -3624,18 +3824,23 @@ async function save() {
     saveWorking();
     renderFileBar();
     refreshOpenList();
+    soundChannel?.postMessage({ type: 'sequences-changed' });
     toast(`Saved to ${placeOf('sequences', file)}`, 'ok');
   } catch (err) {
     toast(`Couldn't save: ${err.message}.${STATIC ? '' : ' Is serve.py running?'}`, 'err');
   }
 }
 
-const discardOk = () => !dirty || confirm(`Discard unsaved changes to "${song.name}"?`);
+// Revert: the saved version again (what you had stays one Undo away).
+$('#revert').onclick = async () => {
+  if (!fileName) return;
+  try { load(await storage.get('sequences', fileName), fileName); } catch (err) { toast(`Couldn't open ${fileName}: ${err.message}`, 'err'); }
+};
 
 $('#save').onclick = save;
 // New: the New song dialog (seq/newsongui.js). What it makes opens as a new, unsaved song in Play
 // song mode, so Play runs its sections.
-$('#new').onclick = () => openNewSong({
+const newSongEnv = () => ({
   dirty: () => dirty, songName: () => song.name, save, toast,
   ai: () => ({ available: aiAvailable, problem: aiProblem }),
   empty: () => load(M.newSong(), null),
@@ -3645,21 +3850,40 @@ $('#new').onclick = () => openNewSong({
     prefs.mode = 'song'; savePrefs(); engine.setMode('song'); renderTop(); paintSong();
   },
 });
-$('#open').onchange = async e => {
-  const file = e.target.value;
-  e.target.value = '';
-  if (!file || !discardOk()) return;
-  if (file === '__demo') { load(demoSong(), null); return; }
-  try {
-    load(await storage.get('sequences', file), file);
-  } catch (err) {
-    toast(`Couldn't open ${file}: ${err.message}`, 'err');
-  }
-};
+$('#new').onclick = () => openNewSong(newSongEnv());
+// First run (nothing kept in this browser yet): the welcome, a kind of music, and the song it makes
+// opens in the Jam view, playing its first section, ready to play along and loop.
+function welcome() {
+  localStorage.setItem('mkxl.welcomed', '1');
+  parent.postMessage({ type: 'switch-view', view: 'sequencer' }, location.origin);
+  const env = newSongEnv(), made = env.load;
+  openNewSong({
+    ...env, welcome: true,
+    load(s) {
+      made(s);
+      // The fullest section (the most tracks playing), so the whole groove is heard, not the intro.
+      const plays = song.song.map(x => x.play.filter(Boolean).length), si = plays.indexOf(Math.max(...plays));
+      showView('jam');
+      jamSection(si);
+      play({ from: si });
+      setTimeout(() => toast(`${song.name}, ${song.bpm} bpm, is playing. Pick a track (1–8), play along, then press Loop (Enter): what you played repeats. Sections (⇧1–9) are the parts of the song; Arrange shows it all.`, 'ok'), 400);
+    },
+  });
+}
+// Open…: the picker over your songs and the Demo (core/picker.js).
+$('#open').onclick = e => openPicker({
+  anchor: e.currentTarget, title: 'Open a song', kinds: ['song', 'jam'], closeOnPick: true, current: fileName ? `song:m:${fileName}` : null,
+  async onPick(x) {
+    if (x.kind === 'jam') { openJam(x.item.patch.jam, x.file); return; } // an old jam, as a song
+    if (x.source === 'factory') { load(x.item.song, null); return; }
+    try { load(await storage.get('sequences', x.file), x.file); } catch (err) { toast(`Couldn't open ${x.file}: ${err.message}`, 'err'); }
+  },
+});
 $('#delete').onclick = async () => {
   if (!fileName || !confirm(`${STATIC ? 'Delete' : 'Move'} "${song.name}"${STATIC ? '' : ' to data/sequences/deleted/'}? It stays open here, unsaved.`)) return;
   try {
     await storage.remove('sequences', fileName);
+    soundChannel?.postMessage({ type: 'sequences-changed' });
     fileName = null;
     dirty = true;
     saveWorking();
@@ -3677,6 +3901,247 @@ $('#undo').onclick = undo;
 $('#redo').onclick = redo;
 
 // ---------------------------------------------------------------------------------------------
+// What a box, a section or a track can do: shared by the buttons, the right-click menus and the keys.
+
+// The pattern a box shows: in Play song mode the section's (or its fill, when the editor shows it),
+// in Loop patterns the one lit on the track's buttons.
+function boxPatName(ti, si) {
+  if (prefs.mode === 'loop') return views[ti].pat;
+  const x = song.song[si];
+  return (edFill && si === edSec && ti === sel.t && x?.fill?.[ti]) || x?.play[ti] || null;
+}
+let clipFrom = '';
+function copyBox(ti, si) {
+  const t = song.tracks[ti], p = boxPatName(ti, si);
+  if (!t) return;
+  if (!p || !t.patterns[p]) { toast(`${t.name} is silent in ${secName(si)}: nothing to copy.`); return; }
+  clipboard = M.copyPattern(t.patterns[p]);
+  clipFrom = prefs.mode === 'loop' ? `${t.name}'s pattern ${p}` : `${t.name} in ${secName(si)}`;
+  toast(`Copied ${clipFrom}. Click another box and press ⌘V (or right-click it) to paste it there.`, 'ok');
+  if (edMenu) renderTrack(sel.t);
+}
+// Pasting into a box changes only that box: a silent box, or one whose pattern other sections also
+// play, gets a new pattern; otherwise its pattern is replaced.
+function pasteBox(ti, si) {
+  const t = song.tracks[ti], v = views[ti];
+  if (!t) return;
+  if (!clipboard) { toast('Nothing copied yet: open a box and press ⌘C (or right-click it).'); return; }
+  if (prefs.mode === 'loop') {
+    t.patterns[v.pat] = M.copyPattern(clipboard);
+    changed(); renderTrack(ti);
+    toast(`Pasted ${clipFrom} over ${t.name}'s pattern ${v.pat}. ⌘Z undoes it.`, 'ok');
+    return;
+  }
+  const x = song.song[si], p = x.play[ti];
+  let name = p;
+  if (!p || boxShared(ti, si)) {
+    name = M.addPattern(t, { copy: clipboard });
+    if (!name) { toast(`A track has at most ${M.MAX_PATTERNS} patterns.`); return; }
+    x.play[ti] = name;
+  } else t.patterns[p] = M.copyPattern(clipboard);
+  if (sel.t === ti && edSec === si) { v.pat = name; v.page = 0; edFill = false; }
+  changed(); renderTrack(ti);
+  toast(`Pasted ${clipFrom} into ${t.name} in ${secName(si)}${name !== p ? ` (as pattern ${name}${p ? `; the other sections still play ${p}` : ''})` : ''}. ⌘Z undoes it.`, 'ok');
+}
+function clearBox(ti, si) {
+  const t = song.tracks[ti], p = boxPatName(ti, si);
+  if (!p || !t.patterns[p]) return;
+  const shared = prefs.mode !== 'loop' && boxShared(ti, si);
+  t.patterns[p].steps = [];
+  changed(); renderTrack(ti);
+  toast(`Cleared ${t.name}'s pattern ${p}${shared ? `, here and in ${shared.join(', ')}` : ''}. ⌘Z brings it back.`);
+}
+function setBoxPlays(ti, si, p) {
+  song.song[si].play[ti] = p;
+  if (sel.t === ti && edSec === si) { edFill = false; if (p) { views[ti].pat = p; views[ti].page = 0; } }
+  changed(); renderTrack(ti);
+}
+// The section gets its own copy of the pattern it shares with others.
+function ownBox(ti, si) {
+  const t = song.tracks[ti], x = song.song[si], p = x.play[ti], name = p && M.addPattern(t, { copy: t.patterns[p] });
+  if (!p) return;
+  if (!name) { toast(`A track has at most ${M.MAX_PATTERNS} patterns.`); return; }
+  x.play[ti] = name;
+  if (sel.t === ti && edSec === si) { views[ti].pat = name; views[ti].page = 0; }
+  changed(); renderTrack(ti);
+  toast(`${secName(si)} plays its own pattern ${name} now (a copy of ${p}); the other sections still play ${p}.`, 'ok');
+}
+// A new, empty section (silent on every track, as long as the one before it) after section `after`
+// (the end of the song by default); the editor goes there.
+function addSection(after = song.song.length - 1) {
+  if (song.song.length >= M.MAX_SECTIONS) { toast(`A song has at most ${M.MAX_SECTIONS} sections.`); return; }
+  forgetTakes();
+  const x = JSON.parse(JSON.stringify(song.song[after] || song.song.at(-1)));
+  x.play = x.play.map(() => null);
+  delete x.fill; delete x.name; delete x.fit;
+  song.song.splice(after + 1, 0, x);
+  if (loopSec !== null && loopSec > after) loopSec++;
+  songSel = edSec = after + 1;
+  edFill = false;
+  changed(); renderSong(); renderTracks();
+  toast(`${secName(songSel)} added, silent for now: click a box in it and choose what it plays, or paste into it (⌘V).`, 'ok');
+}
+function dupSection(i) {
+  if (!song.song[i]) return;
+  if (song.song.length >= M.MAX_SECTIONS) { toast(`A song has at most ${M.MAX_SECTIONS} sections.`); return; }
+  forgetTakes();
+  song.song.splice(i + 1, 0, JSON.parse(JSON.stringify(song.song[i])));
+  if (loopSec !== null && loopSec > i) loopSec++;
+  songSel = edSec = i + 1;
+  changed(); renderSong(); renderTracks();
+  toast(`${secName(i)} duplicated: the copy (${secName(i + 1)}) plays the same patterns, so editing one edits both until you make a box its own.`, 'ok');
+}
+function moveSection(i, d) {
+  const to = i + d;
+  if (to < 0 || to >= song.song.length) return;
+  forgetTakes();
+  [song.song[i], song.song[to]] = [song.song[to], song.song[i]];
+  if (loopSec === i) loopSec = to; else if (loopSec === to) loopSec = i;
+  if (songSel === i) songSel = to;
+  if (edSec === i) edSec = to; else if (edSec === to) edSec = i;
+  changed(); renderSong(); renderTracks();
+}
+function removeTrack(ti) {
+  const t = song.tracks[ti];
+  if (song.tracks.length <= 1) { toast('A song needs at least one track.'); return; }
+  if (!confirm(`Remove the track "${t.name}"? (Undo can bring it back.)`)) return;
+  M.removeTrack(song, ti);
+  forgetTakes(); // takes are kept by track and section number
+  views.splice(ti, 1);
+  liveSound = null;
+  armed = armed === ti ? null : armed > ti ? armed - 1 : armed;
+  if (sel.t >= ti && sel.t > 0) sel.t--;
+  edMenu = null;
+  changed();
+  renderSong(); renderTracks();
+}
+// A track's sound, chosen from its row: the sound picker (computer), the XL's sounds, or the track
+// menu's Out and program for other gear.
+function chooseSound(ti) {
+  const t = song.tracks[ti];
+  openEditor(ti);
+  const at = document.querySelector(`#song [data-tsound="${ti}"]`);
+  if (t.out === M.COMPUTER) pickTrackSound(ti, at);
+  else if (isXLOut(t.out)) { if (!views[ti].snd.open) openSounds(ti, 'plays'); }
+  else { edMenu = 'track'; renderTrack(ti); document.querySelector(`#trk-${ti} [data-act="${outPort(t.out) ? 'prog' : 'out'}"]`)?.focus(); }
+}
+function openTrackMenu(ti, focus) {
+  openEditor(ti);
+  edMenu = 'track';
+  renderTrack(ti);
+  const box = document.querySelector(`#trk-${ti} .ed-menu`);
+  box?.scrollIntoView({ block: 'nearest' });
+  if (focus) { const i = box?.querySelector(`[data-act="${focus}"]`); i?.focus(); i?.select?.(); }
+}
+
+// Right-click menus: one at a time, closed by a pick, a click elsewhere, Esc or scrolling.
+let ctxEl = null;
+function closeCtx() { ctxEl?.remove(); ctxEl = null; }
+function ctxMenu(e, title, items) {
+  e.preventDefault();
+  closeCtx();
+  const m = document.createElement('div');
+  m.className = 'ctx-menu';
+  m.setAttribute('role', 'menu');
+  if (title) m.insertAdjacentHTML('beforeend', `<div class="ctx-title">${esc(title)}</div>`);
+  for (const it of items.filter(Boolean)) {
+    if (it === '-') { m.append(document.createElement('hr')); continue; }
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.setAttribute('role', 'menuitem');
+    b.disabled = !!it.disabled;
+    if (it.on) b.classList.add('on');
+    b.innerHTML = `<span>${it.on ? '✓ ' : ''}${esc(it.label)}</span>${it.key ? `<kbd>${esc(it.key)}</kbd>` : ''}`;
+    b.onclick = () => { closeCtx(); it.run(); };
+    m.append(b);
+  }
+  document.body.append(m);
+  const r = m.getBoundingClientRect();
+  m.style.left = `${Math.max(4, Math.min(e.clientX, innerWidth - r.width - 4))}px`;
+  m.style.top = `${Math.max(4, Math.min(e.clientY, innerHeight - r.height - 4))}px`;
+  ctxEl = m;
+  m.querySelector('button:not(:disabled)')?.focus();
+}
+addEventListener('pointerdown', e => { if (ctxEl && !ctxEl.contains(e.target)) closeCtx(); }, true);
+addEventListener('scroll', e => { if (ctxEl && !ctxEl.contains(e.target)) closeCtx(); }, true);
+addEventListener('blur', closeCtx);
+addEventListener('keydown', e => {
+  if (ctxEl) {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); closeCtx(); return; }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault(); e.stopImmediatePropagation();
+      const bs = [...ctxEl.querySelectorAll('button:not(:disabled)')], k = bs.indexOf(document.activeElement);
+      bs[(k + (e.key === 'ArrowDown' ? 1 : -1) + bs.length) % bs.length]?.focus();
+    }
+    return;
+  }
+  // Esc closes the editor's menu, also from a box inside it.
+  if (e.key === 'Escape' && edMenu) { e.preventDefault(); e.stopImmediatePropagation(); edMenu = null; renderTrack(sel.t); }
+}, true);
+// A click outside the editor's menu (and its button) closes it.
+document.addEventListener('pointerdown', e => {
+  if (!edMenu || e.target.closest('.ed-menu, [data-act="ed-menu"], .sound-picker, .sp-pop, .picker')) return;
+  edMenu = null;
+  setTimeout(() => renderTrack(sel.t)); // after this click has been handled
+});
+
+$('#song').addEventListener('contextmenu', e => {
+  const cell = e.target.closest('.tl-cell'), sec = e.target.closest('.tl-sec'), row = e.target.closest('.tl-track');
+  if (cell) {
+    const ti = +cell.dataset.t, si = +cell.dataset.sec, t = song.tracks[ti], x = song.song[si], p = x.play[ti];
+    edSec = si; songSel = si; edFill = false; openEditor(ti);
+    const shared = boxShared(ti, si);
+    ctxMenu(e, `${t.name} in ${secName(si)}`, [
+      { label: 'Silent here', on: !p, run: () => setBoxPlays(ti, si, null) },
+      ...M.patternNames(t).slice(0, 12).map(n => ({ label: `Plays pattern ${n}`, on: p === n, run: () => setBoxPlays(ti, si, n) })),
+      '-',
+      { label: 'Copy', key: '⌘C', disabled: !p, run: () => copyBox(ti, si) },
+      { label: clipboard ? `Paste ${clipFrom}` : 'Paste', key: '⌘V', disabled: !clipboard, run: () => pasteBox(ti, si) },
+      shared && { label: `Make it this section's own (it's shared with ${shared.length > 2 ? `${shared.length} sections` : shared.join(', ')})`, run: () => ownBox(ti, si) },
+      p && { label: 'Clear the notes', run: () => clearBox(ti, si) },
+      '-',
+      { label: 'Duplicate section', key: '⌘D', run: () => dupSection(si) },
+      { label: 'New empty section after', key: '⇧⌘D', run: () => addSection(si) },
+    ]);
+    return;
+  }
+  if (sec) {
+    const si = +sec.dataset.sec, n = song.song.length;
+    songSel = si; renderSong();
+    ctxMenu(e, secName(si), [
+      { label: 'Play from here', run: () => playFrom(si) },
+      { label: 'Loop it', on: loopSec === si, run: () => { loopSec = loopSec === si ? null : si; engine.loopSection = loopSec; if (loopSec !== null) playFrom(si); renderSong(); } },
+      { label: 'Rename, length, fills…', run: () => { songSel = si; insp = 'section'; renderSong(); renderInspector(); const i = $('#insp-sec [data-act="sec-name"]'); i?.focus(); i?.select(); } },
+      '-',
+      { label: 'Duplicate', key: '⌘D', run: () => dupSection(si) },
+      { label: 'New empty section after', key: '⇧⌘D', run: () => addSection(si) },
+      { label: 'Move earlier', disabled: si === 0, run: () => moveSection(si, -1) },
+      { label: 'Move later', disabled: si >= n - 1, run: () => moveSection(si, 1) },
+      '-',
+      { label: 'Remove section', disabled: n <= 1, run: () => { if (removeSection(si)) { changed(); renderSong(); renderTracks(); toast(`Section removed. ⌘Z brings it back.`); } } },
+    ]);
+    return;
+  }
+  if (row) {
+    const ti = +row.querySelector('[data-t]').dataset.t, t = song.tracks[ti];
+    ctxMenu(e, t.name, [
+      { label: 'Open in the editor', run: () => openEditor(ti) },
+      { label: 'Choose its sound…', run: () => chooseSound(ti) },
+      { label: 'Rename…', run: () => openTrackMenu(ti, 'name') },
+      { label: 'Settings (role, rate, feel)…', run: () => openTrackMenu(ti) },
+      '-',
+      { label: 'Mute', key: 'M', on: !!t.mute, run: () => { t.mute = !t.mute; changed(); renderTracks(); } },
+      { label: 'Solo', on: !!t.solo, run: () => { t.solo = !t.solo; changed(); renderTracks(); } },
+      { label: 'Arm (your keys play into it)', on: armed === ti, run: () => { toggleArm(ti); timelineSoon(); } },
+      '-',
+      { label: 'Remove track…', run: () => removeTrack(ti) },
+    ]);
+  }
+});
+$('#tl-add-sec').onclick = () => addSection();
+$('#tl-dup-sec').onclick = () => dupSection(songSel);
+
+// ---------------------------------------------------------------------------------------------
 // Keyboard shortcuts
 
 document.addEventListener('keydown', e => {
@@ -3684,6 +4149,12 @@ document.addEventListener('keydown', e => {
   if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); save(); return; }
   if (e.target.closest('input, select, textarea')) return;
   if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
+  if (mod && !e.altKey && prefs.view !== 'jam') {
+    const k = e.key.toLowerCase();
+    if (k === 'c' && !String(getSelection())) { e.preventDefault(); copyBox(sel.t, edSec); return; }
+    if (k === 'v') { e.preventDefault(); pasteBox(sel.t, edSec); return; }
+    if (k === 'd') { e.preventDefault(); if (e.shiftKey) addSection(songSel); else dupSection(songSel); return; }
+  }
   if (mod || e.altKey) return;
   const ti = sel.t, t = song.tracks[ti], pat = viewPattern(ti), s = M.stepAt(pat, sel.i);
   if (rollKeys(e, ti)) return;
@@ -3697,6 +4168,7 @@ document.addEventListener('keydown', e => {
   switch (e.key) {
     case ' ': e.preventDefault(); if (engine.playing) stop(); else play(); break;
     case 'r': case 'R': setRec(!rec.on); break;
+    case 'm': case 'M': if (prefs.view !== 'jam' && t) { t.mute = !t.mute; changed(); renderTracks(); toast(`${t.name} ${t.mute ? 'muted' : 'back on'}.`); } break;
     case '1': case '2': case '3': case '4': case '5': case '6': case '7': case '8': {
       const n = +e.key - 1;
       if (song.tracks[n] && n !== ti) select(n, Math.min(sel.i, M.coverMap(viewPattern(n)).length - 1), sel.open);
@@ -3722,6 +4194,94 @@ document.addEventListener('keydown', e => {
 });
 
 // ---------------------------------------------------------------------------------------------
+// Two ways to work on the song: Arrange (all of the above) and Jam (jamview.js), which plays the
+// section you're in over and over and puts what you loop into it.
+
+const latencyMs = () => { const ac = synth.context(); return ac ? ((ac.baseLatency || 0) + (ac.outputLatency || 0)) * 1000 : 0; };
+// Take section i out of the song (never the last one). While playing, sections after it move up
+// one, and if it's the one playing, the song goes to what's now in its place on the next bar.
+function removeSection(i) {
+  if (song.song.length <= 1 || !song.song[i]) return false;
+  song.song.splice(i, 1);
+  forgetTakes();
+  const last = song.song.length - 1, fix = k => (k === null || k === undefined ? k : k > i ? k - 1 : Math.min(k, last));
+  if (loopSec === i) loopSec = prefs.view === 'jam' ? Math.min(i, last) : null; else loopSec = fix(loopSec);
+  songSel = prefs.view === 'jam' ? Math.min(i, last) : Math.max(0, i - 1);
+  if (engine.playing) {
+    const was = engine.section;
+    engine.section = fix(was);
+    engine.loopSection = loopSec;
+    if (engine.jumpTo !== null) engine.jumpTo = engine.jumpTo === i ? null : fix(engine.jumpTo);
+    if (was === i) engine.jumpTo = engine.section;
+    if (engine.from !== undefined && engine.from !== null) engine.from = fix(engine.from);
+  }
+  return true;
+}
+// The Jam view plays the song's sections: with Repeat section on (the default) the one you're in
+// over and over, off the song straight through from it.
+function jamSection(i) {
+  const repeat = jv?.repeat() ?? true;
+  songSel = i;
+  loopSec = repeat ? i : null;
+  engine.loopSection = loopSec;
+  if (prefs.mode !== 'song') { prefs.mode = 'song'; savePrefs(); if (engine.playing) { engine.from = i; engine.setMode('song'); } }
+  else if (engine.playing && engine.section !== i) engine.jumpTo = i;
+}
+jv = attachJamView({
+  engine, toast, colors: COLORS,
+  song: () => song,
+  changed: o => changed(o),
+  renderArrange: () => renderAll(), // and the Jam view
+  section: () => (engine.playing && engine.mode === 'song' ? engine.section : Math.min(songSel, song.song.length - 1)),
+  goSection: i => { jamSection(i); renderSong(); },
+  removeSection: i => removeSection(i),
+  selTrack: () => Math.min(sel.t, song.tracks.length - 1),
+  selectTrack: ti => select(ti, 0, sel.open),
+  latencyMs, onScreen,
+  setBpm: v => { song.bpm = v; renderTop(); },
+  play: ({ at, from }) => { jamSection(from); play({ at, from }); },
+  // Start the section again from a loop just made (nothing was heard there, so nothing is cut off).
+  restart: ({ at, from }) => { if (perf || stem) return; stop(); jamSection(from); play({ at, from }); },
+  clicking: () => engine.playing && clickOn(),
+  playStop: () => { if (engine.playing) stop(); else { jamSection(songSel); play({ from: songSel }); } },
+  allOff: ti => labSynths.get(ti)?.synth.allOff(),
+  labFor,
+  undo,
+  soundName: ti => { const t = song.tracks[ti]; return t.out === M.COMPUTER ? (t.inst ? t.inst.name : `${t.voice} (test voice)`) : isXLOut(t.out) ? (t.sound?.name || 'XL sound') : `${portLabel(outPort(t.out) || { name: t.out })} ch ${t.ch}`; },
+  canEdit: ti => { const t = song.tracks[ti]; return t.out === M.COMPUTER && !!t.inst; },
+  editSound: ti => editTrackSound(ti),
+  pickSound: (ti, anchor) => {
+    const t = song.tracks[ti];
+    if (t.out === M.COMPUTER) pickTrackSound(ti, anchor);
+    else if (isXLOut(t.out)) openSounds(ti, 'plays');
+    else toast(`${t.name} plays ${portLabel(outPort(t.out) || { name: t.out })}: choose its program in Arrange.`);
+  },
+  volumeChanged: ti => { const t = song.tracks[ti]; if (t.out !== M.COMPUTER) sendVolume(t); else if (t.inst) labFor(ti); },
+  addTrackMenu: () => { $('#jam-add-menu').hidden = !$('#jam-add-menu').hidden; },
+});
+$('#jam-add-menu').innerHTML = $('#add-track-menu').innerHTML;
+$('#jam-add-menu').onclick = e => { const b = e.target.closest('[data-role]'); if (!b) return; $('#jam-add-menu').hidden = true; addTrackOf(b.dataset.role); jv.tracksChanged(); jv.render(); };
+document.addEventListener('pointerdown', e => { if (!e.target.closest('.add-track-wrap')) $('#jam-add-menu').hidden = true; });
+function showView(v) {
+  prefs.view = v === 'jam' ? 'jam' : 'arrange';
+  savePrefs();
+  const jam = prefs.view === 'jam';
+  $('#arrange').hidden = jam;
+  $('#jam-view').hidden = !jam;
+  document.querySelectorAll('#views button').forEach(b => b.classList.toggle('on', b.dataset.v === prefs.view));
+  document.body.classList.toggle('jamming', jam);
+  if (jam) jamSection(engine.playing && engine.mode === 'song' ? engine.section : Math.min(songSel, song.song.length - 1));
+  // The Jam view repeats the section you're in; Arrange plays the song through unless you Loop it.
+  else if (loopSec !== null) { loopSec = null; engine.loopSection = null; }
+  jv.show(jam);
+  renderTop();
+  if (!jam) renderSong();
+}
+$('#views').onclick = e => { const v = e.target.closest('[data-v]')?.dataset.v; if (v) showView(v); };
+// While playing, the Jam view's playheads need the page's 'playing' look.
+setInterval(() => document.body.classList.toggle('playing', engine.playing), 200);
+
+// ---------------------------------------------------------------------------------------------
 // Start
 
 {
@@ -3731,10 +4291,19 @@ document.addEventListener('keydown', e => {
     try { load(w.song, w.fileName || null, !!w.dirty); ok = true; } catch { /* fall back to the demo */ }
   }
   if (!ok) load(demoSong(), null);
+  if (!ok && !localStorage.getItem('mkxl.welcomed')) setTimeout(welcome, 300);
   refreshOpenList();
   refreshInstruments();
   loadMine();
   loadClips();
   initMidi();
   soundChannel?.postMessage({ type: 'get-program' });
+  showView(prefs.view);
+  // The Jam tab's unsaved jam, from before the Jam was a view of the song: opened once as an unsaved
+  // song (the song you had stays one Undo away), then forgotten.
+  try {
+    const old = JSON.parse(localStorage.getItem('mkxl.jam.working') || 'null');
+    localStorage.removeItem('mkxl.jam.working');
+    if (old?.dirty && old.jam) openJam(old.jam, null);
+  } catch { /* nothing to bring over */ }
 }

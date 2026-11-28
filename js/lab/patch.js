@@ -143,7 +143,7 @@ export const MODULES = {
     label: 'Sampler', scope: 'voice', audioOut: true,
     help: 'Plays one of your recordings (data/audio/) across the keyboard: at its own pitch on the root note, higher and lower around it. Keys plays while you hold a key; Loop repeats the loop part while you hold it; One-shot plays to the end whatever you do.',
     params: [
-      file('file', 'Sample', { help: 'A recording (Capture → Audio) or a file you imported' }),
+      file('file', 'Sample', { help: 'One of your recordings (Library) or a file you imported' }),
       choice('mode', 'Mode', ['keys', 'loop', 'one-shot'], 'keys'),
       num('root', 'Root note', 0, 127, 60, { step: 1, unit: 'note', help: 'The key that plays the sample at its own pitch' }),
       num('start', 'Start', 0, 1, 0, { help: 'Where in the sample to start (trim the beginning)' }),
@@ -160,7 +160,7 @@ export const MODULES = {
     label: 'Granular', scope: 'voice', audioOut: true,
     help: 'Plays a recording as a cloud of tiny overlapping grains: freeze one moment of it into a pad, smear it into a texture, or scan slowly through it. Its settings change sounding notes as you move them.',
     params: [
-      file('file', 'Sample', { help: 'A recording (Capture → Audio) or a file you imported' }),
+      file('file', 'Sample', { help: 'One of your recordings (Library) or a file you imported' }),
       num('root', 'Root note', 0, 127, 60, { step: 1, unit: 'note', help: 'The key that plays the grains at the recording\'s own pitch' }),
       num('position', 'Position', 0, 1, 0.3, { help: 'Where in the recording the grains come from' }),
       num('spread', 'Spread', 0, 1, 0.1, { help: 'How far around the position each grain is taken from, at random' }),

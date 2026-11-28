@@ -16,3 +16,6 @@ recordings/
 
 # Throwaway data folder for the "editor-test" server (.claude/launch.json)
 test-data/
+
+# Built by tools/make-app.sh (it holds this folder's path)
+Ostinato.app/

@@ -55,6 +55,7 @@
 // C G"; '' = none), and a track's `follow` ('move' | 'fit'; absent = plays as written).
 
 import { normalizePatch, cleanRack, SYNC } from '../lab/patch.js';
+import { cleanLoops } from '../jam/model.js';
 
 export const FORMAT = 'mkxl-seq';
 export const VERSION = 1;
@@ -182,6 +183,9 @@ export function cleanMix(m) {
 
 // Checks and repairs a song from a file, localStorage or the AI. Unknown fields are dropped,
 // numbers are clamped, and missing parts get defaults. Throws only if it isn't a song at all.
+// "Moment 1", "Moment 2"…: names old jams' sections got when opened as songs (Nov 2026). They're
+// dropped, so those sections are numbered like every other unnamed one.
+const OLD_NAME = /^Moment \d+$/;
 export function normalizeSong(raw) {
   if (!raw || typeof raw !== 'object' || !Array.isArray(raw.tracks)) throw new Error('not a sequencer song');
   const scale = raw.scale && SCALES[raw.scale.type] ? { root: clamp(raw.scale.root, 0, 11, 0), type: raw.scale.type } : null;
@@ -194,14 +198,15 @@ export function normalizeSong(raw) {
       return p === null ? null : hasPattern(t, p) ? p : 'A';
     }),
     ...(METERS.includes(sec?.meter) ? { meter: sec.meter } : {}),
-    ...(typeof sec?.name === 'string' && sec.name.trim() ? { name: sec.name.trim().slice(0, 24) } : {}),
+    ...(typeof sec?.name === 'string' && sec.name.trim() && !OLD_NAME.test(sec.name.trim()) ? { name: sec.name.trim().slice(0, 24) } : {}),
     ...cleanFill(sec?.fill, tracks.length, tracks),
+    ...(sec?.fit === true ? { fit: true } : {}), // its bars follow its longest pattern (sections made by jamming)
   }));
   if (!song.length) song.push({ bars: 4, play: tracks.map(() => 'A') });
   return {
     format: FORMAT, version: VERSION,
     name: String(raw.name ?? 'Untitled').slice(0, 60) || 'Untitled',
-    bpm: clamp(raw.bpm, 20, 300, 120),
+    bpm: Number.isFinite(+raw.bpm) ? Math.min(300, Math.max(20, Math.round(+raw.bpm * 10) / 10)) : 120, // tenths: a first loop in the Jam view sets it from your playing
     swing: clamp(raw.swing, 50, 75, 50),
     scale, meter: METERS.includes(raw.meter) ? raw.meter : '4/4', chords: cleanChords(raw.chords), tracks, song, auto: cleanAuto(raw.auto, tracks.length),
     masterFx: cleanFx(raw.masterFx), mix: cleanMix(raw.mix),
@@ -294,6 +299,9 @@ export function cleanPattern(p, { length, onlyBelow = MAX_STEPS } = {}) {
     if (Number.isInteger(note) && note >= 0 && note <= 127 && Number.isInteger(len) && len >= 1 && len <= MAX_STEPS) laneLen[note] = len;
   }
   if (Object.keys(laneLen).length) out.laneLen = laneLen;
+  // A pattern made of loops played in (js/seq/loops.js): its steps are worked out from them.
+  const loops = p?.loops ? cleanLoops(p.loops) : [];
+  if (loops.length) out.loops = loops;
   return out;
 }
 
@@ -607,7 +615,8 @@ export function drumStep(i, hits, fields = {}) {
 
 export const copyPattern = p => ({ length: p.length, ...(p.beats ? { beats: p.beats } : {}), ...(p.laneLen ? { laneLen: { ...p.laneLen } } : {}),
   steps: p.steps.map(s => ({ ...s, notes: [...s.notes], ...(s.nv ? { nv: { ...s.nv } } : {}), ...(s.nl ? { nl: { ...s.nl } } : {}), ...(s.no ? { no: { ...s.no } } : {}) })),
-  ...(p.cc?.length ? { cc: p.cc.map(l => ({ ...l, steps: l.steps.map(s => ({ ...s })) })) } : {}) });
+  ...(p.cc?.length ? { cc: p.cc.map(l => ({ ...l, steps: l.steps.map(s => ({ ...s })) })) } : {}),
+  ...(p.loops?.length ? { loops: JSON.parse(JSON.stringify(p.loops)) } : {}) });
 
 // ---- note pool ----
 

@@ -38,7 +38,7 @@ export const PAD_GROUPS = [
     num('nBursts', 'Bursts', 1, 4, 1, { step: 1, help: 'Quick repeats at the start, like the hands of a clap' }),
   ] },
   { title: 'Sample', help: 'One of your recordings (a real drum, a hit you made), played with the layers above', params: [
-    file('sFile', 'Sample', { help: 'A recording (Capture → Audio) or a file you imported' }),
+    file('sFile', 'Sample', { help: 'One of your recordings (Library) or a file you imported' }),
     num('sLevel', 'Level', 0, 1.5, 1),
     num('sTune', 'Tune', -24, 24, 0, { unit: 'st', step: 0.5 }),
     num('sStart', 'Start', 0, 1, 0, { help: 'Trim the beginning' }),

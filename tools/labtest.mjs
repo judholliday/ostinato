@@ -375,4 +375,25 @@ assert.ok(VOWELS.length === 5 && VOWELS.every(f => f.length === 3 && f[0] < f[1]
   console.log(`   macros: no Tone on ${none.tone.length}, no Mood on ${none.mood.length}, no Shape on ${none.shape.length} of ${FACTORY.length}`);
   if (process.env.MACROS) console.log(none);
 }
+// Ask AI: a factory sound written as the AI answers (compact, settings as {key, value}) comes back the same.
+{
+  const A = await import('../js/lab/aidesign.js');
+  const asAnswer = s => { const c = A.compact(s);
+    return { ...c, summary: 'x', arp: s.arp ? { ...s.arp, latch: !!s.arp.latch } : { mode: 'off' },
+      modules: c.modules.map(m => ({ ...m, params: Object.entries(m.params).map(([key, value]) => ({ key, value })) })),
+      audio: s.audio, mod: s.mod }; };
+  for (const s of FACTORY.filter(x => !x.modules.some(m => m.type === 'drums' || m.type === 'rack'))) {
+    const { patch, notes } = A.fromAnswer(asAnswer(s));
+    assert.deepEqual(notes, [], `${s.name}: read back cleanly`);
+    const strip = p => JSON.stringify({ ...p, cc: {}, macros: undefined, modules: p.modules.map(m => ({ ...m, params: Object.fromEntries(Object.entries(m.params).map(([k, v]) => [k, typeof v === 'number' ? Math.round(v * 1000) / 1000 : v])) })) });
+    assert.equal(strip(patch), strip(s), `${s.name}: the same sound after the AI's format`);
+  }
+  const bad = A.fromAnswer({ name: 'X', type: 'Pad', modules: [{ id: 'osc1', type: 'osc', params: [{ key: 'colour', value: 1 }] }, { id: 'lfo1', type: 'lfo', params: [] }],
+    audio: [{ from: 'osc1', to: 'out' }], mod: [], arp: { mode: 'off' } });
+  assert.ok(bad.notes.some(n => /colour/.test(n)) && bad.notes.some(n => /Not heard/.test(n)), 'unknown settings and unheard modules are reported');
+  assert.equal(A.levelVolume(0.8, -17).volume, 0.8);
+  assert.equal(A.levelVolume(0.8, -12).volume, 0.4);
+  assert.match(A.levelVolume(0.8, -90).note, /no sound/);
+  assert.match(A.levelVolume(0.5, -40).note, /Quiet/);
+}
 console.log(`ok — Lab patches (${FACTORY.length} factory sounds)`);

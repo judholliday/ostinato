@@ -1062,4 +1062,44 @@ function run(song, { ms, mode = 'loop', pool = () => [] } = {}) {
   const played = renderSong(demo).tracks.map(x => x.notes.length);
   assert.ok(played.every(k => k > 10) && played.reduce((x, y) => x + y) > 600, `the demo plays (${played})`);
 }
+// Switching sections: a pattern both play carries on where it was; the same section again starts
+// from the top; a pattern joining mid-section (the Jam view's Loop) comes in step with the section.
+{
+  const two = () => {
+    const song = newSong();
+    song.tracks[0].patterns.A = { length: 32, steps: [{ i: 0, notes: [36], vel: 100, gate: 50, len: 1 }, { i: 16, notes: [38], vel: 100, gate: 50, len: 1 }] };
+    song.song = [{ bars: 1, play: ['A'] }, { bars: 1, play: ['A'] }];
+    return song;
+  };
+  const hits = r => r.notes.filter(n => n.at < 5900).map(n => [n.note, Math.round(n.at)]);
+  assert.deepEqual(hits(run(two(), { ms: 7000, mode: 'song' })), [[36, 0], [38, 2000], [36, 4000]], 'a shared 2-bar pattern carries on over 1-bar sections');
+  let t = 1000;
+  const out = [];
+  const song = two();
+  const e = new Engine({ song: () => song, now: () => t, rng: () => 0, sink: { note: (ti, note, vel, at) => out.push([ti, note, Math.round(at - 1040)]) } });
+  e.mode = 'song';
+  e.loopSection = 0;
+  e.play();
+  for (; t < 6000; t += 25) e.pump();
+  e.stop();
+  assert.deepEqual(out.filter(x => x[2] < 5900).map(x => [x[1], x[2]]), [[36, 0], [36, 2000], [36, 4000]], 'a section repeating starts from its top');
+  // follow(): a silent track gets a pattern a bar and a quarter into a 4-bar section.
+  const s2 = newSong();
+  s2.tracks.push(newTrack(1));
+  s2.tracks[1].patterns.A = { length: 16, steps: [0, 4, 8, 12].map((i, k) => ({ i, notes: [60 + k], vel: 100, gate: 50, len: 1 })) };
+  s2.song = [{ bars: 4, play: ['A', null] }];
+  const o2 = [];
+  t = 1000;
+  const e2 = new Engine({ song: () => s2, now: () => t, rng: () => 0, sink: { note: (ti, note, vel, at) => o2.push([ti, note, Math.round(at - 1040)]) } });
+  e2.mode = 'song';
+  e2.play();
+  for (; t < 3500; t += 25) e2.pump();
+  e2.follow(1, 'A');
+  for (; t < 6000; t += 25) e2.pump();
+  e2.stop();
+  const joined = o2.filter(x => x[0] === 1);
+  assert.ok(joined.length >= 4);
+  for (const [, note, at] of joined) assert.equal(note, 60 + Math.round((at % 2000) / 500), `in step with the section at ${at} ms`);
+  assert.ok(e2.patternStart(0) === null, 'not playing');
+}
 console.log('ok — sequencer model and engine');

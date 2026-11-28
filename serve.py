@@ -27,6 +27,8 @@ Serves the editor on http://localhost:8765 (Web MIDI needs a localhost origin) a
                      sequencer songs, stored as JSON in sequences/ (files are read as /sequences/<file>)
   POST /api/pattern  have the AI write sequencer patterns for one track; streams like /api/design
   POST /api/song     have the AI write a whole new song (tracks, patterns, sections); streams the same way
+  POST /api/lab-design  have the AI design an Ostinato Synth sound (a Sound Lab patch); streams the same way
+  GET  /api/lab-designs  recent Ostinato Synth designs (data/lab-designs/)
   GET  /api/patterns, POST /api/patterns, POST /api/patterns/delete
                      the user's saved patterns (the sequencer's library), one JSON per pattern in my-patterns/
   GET  /api/clips, POST /api/clips, POST /api/clips/delete
@@ -76,6 +78,8 @@ PATTERN_TIMEOUT = 240
 PATTERN_PROMPT = ROOT / 'tools' / 'pattern_prompt.md'
 SONG_PROMPT = ROOT / 'tools' / 'song_prompt.md'
 SONG_TIMEOUT = 600
+LAB_TIMEOUT = 600  # an Ostinato Synth sound (the Sound Lab's Ask AI)
+LAB_DESIGNS = DATA / 'lab-designs'  # one JSON per request, like ai-designs/ for the XL
 
 DESIGN_ITEM = {
     'type': 'object',
@@ -202,6 +206,64 @@ def pattern_schema(n, names, pool):
         option['required'].append('pool')
     return {'type': 'object', 'required': ['options'], 'properties': {
         'options': {'type': 'array', 'items': option, 'minItems': n, 'maxItems': n}}}
+
+
+def ensure_lab_prompt():
+    """Rebuild ai/lab/ (the Sound Lab AI's prompt and enums) when the Lab's code is newer. Returns
+    (enums, problem)."""
+    target, enums = AI / 'lab' / 'system.md', AI / 'lab' / 'enums.json'
+    sources = [*(ROOT / 'js' / 'lab').glob('*.js'), ROOT / 'tools' / 'build_lab_prompt.mjs', ROOT / 'js' / 'core' / 'storage.js']
+    newest = max((p.stat().st_mtime for p in sources if p.exists()), default=0)
+    if not (target.exists() and enums.exists() and target.stat().st_mtime >= newest):
+        node = shutil.which('node', path=tool_env()['PATH'])
+        if not node:
+            return None, 'Node.js is needed to prepare the AI\'s instructions but was not found.'
+        r = subprocess.run([node, str(ROOT / 'tools' / 'build_lab_prompt.mjs')], cwd=ROOT, capture_output=True, text=True, env=tool_env())
+        if r.returncode != 0:
+            return None, f'Preparing the AI\'s instructions failed: {r.stderr.strip()[:300]}'
+    try:
+        return json.loads(enums.read_text()), None
+    except (OSError, ValueError) as e:
+        return None, f'Could not read ai/lab/enums.json: {e}'
+
+
+def lab_schema(n, enums):
+    """The answer for /api/lab-design: n options, each a whole patch. Settings are {key, value} pairs
+    (an open object can't be used with strict structured output); the page checks it all again
+    with normalizePatch."""
+    value = {'anyOf': [{'type': 'number'}, {'type': 'string'}, {'type': 'boolean'}]}
+    module = {'type': 'object', 'required': ['id', 'type', 'params'], 'properties': {
+        'id': {'type': 'string'}, 'type': {'type': 'string', 'enum': enums['modules']},
+        'params': {'type': 'array', 'items': {'type': 'object', 'required': ['key', 'value'], 'properties': {'key': {'type': 'string'}, 'value': value}}}}}
+    link = {'type': 'object', 'required': ['from', 'to'], 'properties': {'from': {'type': 'string'}, 'to': {'type': 'string'}}}
+    mod = {'type': 'object', 'required': ['from', 'to', 'amount'], 'properties': {'from': {'type': 'string'}, 'to': {'type': 'string'}, 'amount': {'type': 'number'}}}
+    arp = {'type': 'object', 'required': ['mode', 'rate', 'octaves', 'gate', 'latch'], 'properties': {
+        'mode': {'type': 'string', 'enum': enums['arpModes']}, 'rate': {'type': 'string', 'enum': enums['arpRates']},
+        'octaves': {'type': 'integer', 'minimum': 1, 'maximum': 4}, 'gate': {'type': 'number', 'minimum': 5, 'maximum': 100}, 'latch': {'type': 'boolean'}}}
+    option = {'type': 'object', 'required': ['name', 'type', 'about', 'summary', 'voices', 'volume', 'play', 'glide', 'arp', 'modules', 'audio', 'mod'], 'properties': {
+        'name': {'type': 'string'}, 'type': {'type': 'string', 'enum': enums['types']}, 'about': {'type': 'string'}, 'summary': {'type': 'string'},
+        'voices': {'type': 'integer', 'minimum': 1, 'maximum': enums['maxVoices']}, 'volume': {'type': 'number', 'minimum': 0, 'maximum': 1},
+        'play': {'type': 'string', 'enum': enums['playModes']}, 'glide': {'type': 'number', 'minimum': 0, 'maximum': 2}, 'arp': arp,
+        'modules': {'type': 'array', 'items': module, 'minItems': 1, 'maxItems': enums['maxModules']},
+        'audio': {'type': 'array', 'items': link, 'minItems': 1}, 'mod': {'type': 'array', 'items': mod}}}
+    return {'type': 'object', 'required': ['options'], 'properties': {
+        'options': {'type': 'array', 'items': option, 'minItems': n, 'maxItems': n}}}
+
+
+def _lab_design_file(stamp):
+    return LAB_DESIGNS / f'{stamp}.json'
+
+
+def recent_lab_designs(limit=40):
+    """Newest first: {file, time, request, mode, status, error, results}."""
+    out = []
+    for f in sorted(LAB_DESIGNS.glob('*.json'), reverse=True)[:limit]:
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        out.append({'file': f.name, **{k: d.get(k) for k in ('time', 'request', 'mode', 'status', 'error', 'results', 'base')}})
+    return out
 
 
 def ensure_ai_reference():
@@ -791,6 +853,7 @@ def delete_clip(name):
 
 design_lock = threading.Lock()
 pattern_lock = threading.Lock()
+lab_lock = threading.Lock()
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -845,6 +908,8 @@ class Handler(SimpleHTTPRequestHandler):
                     return self._json(502, {'error': str(e)[:400]})
             if self.path == '/api/designs':
                 return self._json(200, recent_designs())
+            if self.path == '/api/lab-designs':
+                return self._json(200, recent_lab_designs())
             if self.path == '/api/my-sounds':
                 return self._json(200, list_my_sounds())
             if self.path == '/api/types':
@@ -983,6 +1048,17 @@ class Handler(SimpleHTTPRequestHandler):
             finally:
                 pattern_lock.release()
             return
+        if self.path == '/api/lab-design':
+            ready, problem = providers.available()
+            if not ready:
+                return self._json(503, {'error': problem})
+            if not lab_lock.acquire(blocking=False):
+                return self._json(409, {'error': 'Already designing a sound. Wait for it to finish.'})
+            try:
+                self._lab_design(req)
+            finally:
+                lab_lock.release()
+            return
         if self.path != '/api/design':
             return self._json(404, {'error': 'not found'})
         try:
@@ -1044,6 +1120,50 @@ class Handler(SimpleHTTPRequestHandler):
             'system_file': PATTERN_PROMPT, 'prompt': prompt, 'schema': pattern_schema(n, names, bool(req.get('pool'))),
             'cwd': work, 'timeout': PATTERN_TIMEOUT, 'no_result': 'The AI did not return a pattern.'}, send)
         send({'type': 'error', 'text': error} if error else {'type': 'result', 'output': out})
+
+    def _lab_design(self, req):
+        """Designs an Ostinato Synth sound: new from a description, or a change to the sound the
+        page sends (its patch, written as the AI answers, and the earlier requests about it). The
+        request and answer are kept in data/lab-designs/, so a design isn't lost if the page goes."""
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/x-ndjson')
+        self.end_headers()
+        send = self._sender()
+        enums, problem = ensure_lab_prompt()
+        if problem:
+            return send({'type': 'error', 'text': problem})
+        message = str(req.get('message') or '').strip()[:4000]
+        if not message:
+            return send({'type': 'error', 'text': 'Say what sound you want.'})
+        n = req.get('options')
+        n = n if isinstance(n, int) and 1 <= n <= 3 else 1
+        current = req.get('current') if isinstance(req.get('current'), dict) else None
+        earlier = [str(x)[:1000] for x in (req.get('history') or []) if str(x).strip()][-8:]
+        prompt = f"<request>\n{message}\n</request>\n\n"
+        if current:
+            prompt += ('Change this sound (its current patch; settings left out are at their defaults):\n'
+                       f"{json.dumps(current, separators=(',', ':'))[:40000]}\n\n")
+            if earlier:
+                prompt += 'Earlier requests about this sound, oldest first:\n' + '\n'.join(f'- {x}' for x in earlier) + '\n\n'
+        prompt += f"Give {n} option{'s' if n > 1 else ''}."
+        LAB_DESIGNS.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime('%Y-%m-%d-%H%M%S')
+        path = _lab_design_file(stamp)
+        record = {'time': time.strftime('%Y-%m-%dT%H:%M:%S'), 'request': message, 'mode': 'change' if current else 'new',
+                  'base': (current or {}).get('name'), 'status': 'running', 'results': []}
+        path.write_text(json.dumps(record, indent=1))
+        work = AI / 'lab'  # holds only the generated instructions: Claude Code picks up no project files
+        send({'type': 'step', 'text': 'Designing the sound' if not current else 'Changing the sound'})
+        out, _, error = providers.run({
+            'system_file': work / 'system.md', 'prompt': prompt, 'schema': lab_schema(n, enums),
+            'cwd': work, 'timeout': LAB_TIMEOUT, 'no_result': 'The AI did not return a sound.'}, send)
+        record.update({'status': 'error', 'error': error} if error else {'status': 'done', 'results': (out or {}).get('options', [])})
+        try:
+            path.write_text(json.dumps(record, indent=1))
+            commit_data(f'AI sound design: {message[:60]}')
+        except OSError:
+            pass
+        send({'type': 'error', 'text': error} if error else {'type': 'result', 'output': out, 'file': path.name})
 
     def _song(self, req):
         """Writes a whole new song for the Sequencer's New song dialog: the page sends what was

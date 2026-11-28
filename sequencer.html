@@ -3,9 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Sequencer · Ostinato</title>
+  <title>Song · Ostinato</title>
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="sequencer.css">
+  <link rel="stylesheet" href="jam.css">
   <link rel="stylesheet" href="theme.css">
   <!-- These pages run inside index.html, which keeps both alive so playback never stops. -->
   <script>if (top === self) location.replace('index.html' + location.search + '#sequencer');</script>
@@ -36,7 +37,7 @@
         <label><input type="radio" name="click" value="on"> Always</label>
         <label title="With Rec on, Play clicks four beats before the sequencer starts"><input type="checkbox" id="count-in"> Count in one bar when recording</label>
         <label>Volume <input type="range" id="click-vol" min="0" max="100"></label>
-        <span class="hint">The click plays on the computer, not the XL.</span>
+        <span class="hint tip">The click plays on the computer, not the XL.</span>
       </div>
     </details>
     </div>
@@ -46,22 +47,20 @@
       <select id="scale-type"></select>
     </label>
     <span class="spacer"></span>
-    <label class="field" title="Notes played here go to the selected track: they fill in steps, set the note pool, or just play through">MIDI in <select id="keys-in"></select>
-      <span id="keys-led" class="keys-led" title="Lights up when notes arrive from your keyboard">●</span><span id="keys-last" class="keys-last"></span></label>
     <span id="audio-delay" class="status-pill" hidden></span>
-    <label class="field" title="Also send the keys you play to the selected track's output. Turn this off if your keyboard makes its own sound too (e.g. the XL with Local Control on)."><input type="checkbox" id="thru"> Keys play the track</label>
-    <details class="dropdown" id="clock-out">
-      <summary class="field" title="Send MIDI clock and start/stop, so other gear (and the XL's arpeggiator) follows this tempo">Send clock <span id="clock-sum"></span></summary>
-      <div class="dropdown-body" id="clock-list"></div>
-    </details>
     <span id="midi-status" class="status-pill">MIDI…</span>
   </header>
 
   <section class="filebar">
+    <span class="seg-btn view-seg" id="views" role="tablist" aria-label="How to work on the song">
+      <button data-v="arrange" title="Arrange: the song on a timeline, its patterns step by step, chords, mixer and export">Arrange</button>
+      <button data-v="jam" title="Jam: play, press Loop, and what you played repeats on the selected track in the section you're in. Same song, same Save and Undo">Jam</button>
+    </span>
     <input id="song-name" maxlength="60" spellcheck="false" autocomplete="off" aria-label="Song name">
     <span id="dirty" class="dirty" hidden>unsaved</span>
+    <button id="revert" class="ghost small" hidden title="Go back to the saved version of this song (what you have now stays one Undo away)">Revert</button>
     <button id="save" class="accent" title="Save to data/sequences/ (⌘S)">Save</button>
-    <select id="open" title="Open a saved song"></select>
+    <button id="open" class="ghost" title="Open one of your songs, or the Demo">Open…</button>
     <button id="new" class="ghost" title="Start a new song: choose a kind of music and its tracks, have one made for you (by rules or by the AI), or start empty">New song…</button>
     <button id="delete" class="ghost" title="Move this song to data/sequences/deleted/">Delete</button>
     <button id="export" class="ghost" title="Download the song (its sections, played once through) as a MIDI file with one track per sequencer track, e.g. to drag into Ableton Live">Export .mid</button>
@@ -70,7 +69,8 @@
     <button id="redo" class="ghost small" title="Redo (⇧⌘Z)">↷ Redo</button>
   </section>
 
-  <main class="wrap">
+  <main class="wrap arrange" id="arrange">
+  <div class="arr-main">
     <h2 class="section-head">
       <button class="ghost collapse" id="song-col" title="Show or hide the song">▾</button> Song
       <span class="seg-btn" id="mode">
@@ -79,7 +79,22 @@
       </span>
       <span class="hint plain" id="song-sum"></span>
     </h2>
+    <p class="loop-note" id="loop-note" hidden><b>Loop patterns:</b> each track repeats the pattern lit on its buttons (A, B…), and clicking another switches it at the next bar. The sections below aren't playing: choose <b>Play song</b> to hear them in order.</p>
     <div class="song" id="song"></div>
+    <div class="tl-tools">
+      <span class="add-track-wrap"><button class="ghost small" id="add-track" aria-haspopup="true">+ Add track</button>
+        <div class="add-track-menu" id="add-track-menu" hidden role="menu"></div></span>
+      <button class="ghost small" id="tl-add-sec" title="A new, empty section at the end of the song (⇧⌘D: right after the selected one)">+ Section</button>
+      <button class="ghost small" id="tl-dup-sec" title="A copy of the selected section, right after it (⌘D)">Duplicate section</button>
+      <span class="hint tip">Right-click a box, a section or a track for more.</span>
+    </div>
+
+    <section class="cell-editor" id="cell-ed" aria-label="The track and section you clicked">
+      <div class="inspector sec-insp" id="insp-sec" hidden></div>
+      <div class="ed-body" id="ed-body">
+        <div class="ed-main" id="tracks"></div>
+      </div>
+    </section>
 
     <h2 class="section-head">
       <button class="ghost collapse" id="chords-col" title="Show or hide the chord track">▸</button> Chords
@@ -91,27 +106,57 @@
     <h2 class="section-head">
       <button class="ghost collapse" id="mix-col" title="Show or hide the mixer">▸</button> Mixer
       <span class="hint plain" id="mix-sum"></span>
-      <button class="ghost small plain" id="render-song" title="Render the whole song (once through its sections) to an audio file in Capture's Recordings, as one mix or one file per track (stems). Computer sounds only.">⤓ Render song…</button>
+      <button class="ghost small plain" id="render-song" title="Render the whole song (once through its sections) to an audio file in your recordings (Library), as one mix or one file per track (stems). Computer sounds only.">⤓ Render song…</button>
     </h2>
     <div class="render-bar" id="render-bar" hidden></div>
     <div class="mixer" id="mixer" hidden></div>
 
-
-    <h2 class="section-head">Tracks
-      <button class="ghost small plain" id="collapse-all">Collapse all</button>
-      <label class="field plain" title="While playing, show the page and pattern that's playing"><input type="checkbox" id="follow"> Follow playhead</label>
-      <label class="field plain" title="Selecting an XL track (click it, or press 1–8) sends its sound to the XL, for quick switching while playing"><input type="checkbox" id="sound-follows"> XL sound follows selected track</label>
-    </h2>
-    <div id="tracks"></div>
-    <span class="add-track-wrap"><button class="ghost small" id="add-track" aria-haspopup="true">+ Add track</button>
-      <div class="add-track-menu" id="add-track-menu" hidden role="menu"></div></span>
-
-    <p class="help">
-      Click a step to edit it, double-click to turn it on or off (on a note-pool track, one click turns it on), and drag a note's right edge to hold it longer.
-      Keys: <kbd>Space</kbd> play/stop, <kbd>←</kbd><kbd>→</kbd> move, <kbd>↑</kbd><kbd>↓</kbd> transpose (<kbd>⇧</kbd> octave),
-      <kbd>Enter</kbd> add a note, <kbd>⌫</kbd> delete, <kbd>Esc</kbd> close the editor, <kbd>1</kbd>–<kbd>8</kbd> select a track.
-      With a track armed (✎, or double-click its header) and the sequencer stopped, notes played on your keyboard fill in the selected step, then move to the next one.
+    <p class="help tip">
+      Click a track's box on the timeline to open it in the editor below; click a section's name for its settings. Right-click a box, a section or a track for what you can do with it.
+      In the editor: click to add a note (drag to draw it longer), drag a note to move it, right-click a note to remove it; on a drum track click or drag along a row.
+      Keys: <kbd>Space</kbd> play/stop, <kbd>⌘C</kbd> <kbd>⌘V</kbd> copy the open box's pattern and paste it into another box, <kbd>⌘D</kbd> duplicate the selected section, <kbd>M</kbd> mute the track,
+      <kbd>←</kbd><kbd>→</kbd> move, <kbd>↑</kbd><kbd>↓</kbd> transpose (<kbd>⇧</kbd> octave), <kbd>⌫</kbd> delete, <kbd>Esc</kbd> close a menu or the step, <kbd>1</kbd>–<kbd>8</kbd> select a track, <kbd>⌥</kbd>-scroll over the piano roll for higher or lower notes.
+      With a track armed (● on its row) and the sequencer stopped, notes played on your keyboard fill in the selected step, then move to the next one.
     </p>
+  </div>
+  </main>
+
+  <main class="wrap jam" id="jam-view" hidden>
+    <section class="jam-panel" aria-label="Loop controls">
+      <div class="jam-big">
+        <button id="clear" class="jam-key jam-clear" title="Clear (Backspace): forgets what you've just played on this track; with nothing waiting, takes the track's newest loop out of this section"><b>Clear</b><small id="clear-what"></small></button>
+        <button id="loop" class="jam-key jam-loop" title="Loop (Enter): what you just played on the selected track starts repeating in this section. Play something else and press it again to put another loop on top"><i class="led"></i><b>Loop</b><small id="loop-what"></small></button>
+      </div>
+      <div class="jam-fit">
+        <span class="jam-h" title="How new loops are made">New loops</span>
+        <span class="seg-btn" id="jam-fit"><button data-fit="longest" title="A new loop is as long as the longest pattern already playing in this section, and what you play comes back exactly where it fell against it. Play for longer and it's twice as long">Sit in the longest</button><button data-fit="played" title="A new loop is as long as you played: from the bar you started in to the bar where you pressed Loop">As long as played</button></span>
+        <button id="jam-quant" class="small click-key" title="Timing help for new loops. On: notes close to a sixteenth go onto it, others stay as played. Off: exactly as played. Either way you can change a loop's timing afterwards: click the loop"><i class="led"></i> Timing help</button>
+      </div>
+      <div class="jam-moments">
+        <span class="jam-h" title="The song's sections. The one lit is where you are, and what you loop goes into it. With Repeat section on it repeats until you go to another (on the next bar); off, the song plays on through them">Sections</span>
+        <div id="jam-sections" class="moment-keys"></div>
+        <button id="jam-section-add" class="small" title="A new section after this one that starts as a copy of it, to build on (on the next bar while playing)">+ Section</button>
+        <button id="jam-section-del" class="small ghost" title="Take the section you're in (the one lit) out of the song. Undo brings it back">Remove</button>
+        <button id="jam-repeat" class="small click-key" title="On: the section you're in plays over and over. Off: the song plays through its sections and you jam over all of it; Loop puts what you played into the section that's playing"><i class="led"></i> Repeat section</button>
+        <button id="jam-section-prev" class="small ghost" title="The section before (←)">◀</button>
+        <button id="jam-section-next" class="small ghost" title="The next section (→)">▶</button>
+        <span id="jam-meter" class="hint" hidden>The Jam view counts bars of 4/4, and this song has other time signatures, so loops may not line up with its bars.</span>
+      </div>
+      <button id="jam-pads-btn" class="ghost small" title="Set pads or buttons on your controller to Loop, Clear, tracks, sections and more">Pads<span id="jam-pads-sum"></span></button>
+    </section>
+    <section id="jam-pads" class="jam-pads" aria-label="Controller pads" hidden>
+      <p class="hint">Click an action, then press a pad or button on your controller (the keyboard chosen under Setup). It can send a note, a controller or a program change. A pad set here no longer plays the track; click an action twice to clear it.</p>
+      <div id="jam-pads-list" class="pads-list"></div>
+    </section>
+    <section id="jam-macros" class="jam-macros" aria-label="The selected track's Tone, Mood and Shape"></section>
+    <section id="jam-looptools" class="jam-looptools" aria-label="The selected loop's timing"></section>
+    <section id="jam-layers" class="jam-layers" aria-label="Tracks"></section>
+    <div class="add-row"><span class="add-track-wrap"><button id="jam-add" class="small" aria-haspopup="true" title="Another track, with its own sound">+ Add track</button>
+      <div class="add-track-menu" id="jam-add-menu" hidden role="menu"></div></span></div>
+    <p class="help tip">Pick a track, play, then press <b>Loop</b> (<kbd>Enter</kbd>): what you just played repeats, in the section that's lit. Pick another track and do it again, or stay and stack a second loop on top; loops can be different lengths.
+      <b>+ Section</b> copies this section so you can build on it, or drop things out. <b>Arrange</b> shows the same song as patterns on a timeline.
+      <kbd>Space</kbd> plays and stops, <kbd>Backspace</kbd> clears, <kbd>1</kbd>–<kbd>8</kbd> pick a track, <kbd>M</kbd> mutes it, <kbd>⇧1</kbd>–<kbd>⇧9</kbd> go to a section, <kbd>Q</kbd> changes the selected loop's timing.
+      With no controller, play on the computer keyboard: <kbd>A</kbd>–<kbd>K</kbd> white keys, <kbd>W</kbd> <kbd>E</kbd> <kbd>T</kbd> <kbd>Y</kbd> <kbd>U</kbd> black keys, <kbd>Z</kbd> <kbd>X</kbd> octave.</p>
   </main>
 
   <div id="toasts" class="toasts"></div>

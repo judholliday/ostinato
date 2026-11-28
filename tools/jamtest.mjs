@@ -1,7 +1,6 @@
-// Offline checks for the Jam tab's loop logic and clock: node tools/jamtest.mjs (also run by selftest.mjs)
+// Offline checks for the Jam's loop logic (js/jam/model.js), old jams as songs and loops on a song: node tools/jamtest.mjs (also run by selftest.mjs)
 import assert from 'node:assert/strict';
 import * as J from '../js/jam/model.js';
-import { JamEngine, LOOKAHEAD } from '../js/jam/engine.js';
 
 const { BAR, TPB, STEP } = J;
 const snd = name => ({ kind: 'lab', name, patch: { name } });
@@ -85,13 +84,38 @@ const snd = name => ({ kind: 'lab', name, patch: { name } });
   assert.equal(J.makeLoop([{ t: 0, off: 9, note: 36, vel: 100 }, { t: BAR - 24, off: BAR - 10, note: 36, vel: 100 }], { start: 0, length: BAR, press: BAR, tail: 12 }).notes.length, 2);
   // A first loop pressed late or early: the notes say where it ends.
   const beats = [0, 500, 1000, 1250, 1500];
-  assert.ok(Math.abs(J.fitLength(beats, 2090) - 2000) < 6, `late press: ${J.fitLength(beats, 2090)}`);
-  assert.ok(Math.abs(J.fitLength(beats, 1925) - 2000) < 6, `early press: ${J.fitLength(beats, 1925)}`);
-  assert.equal(J.fitLength(beats, 2000), 2000);
-  assert.equal(J.fitLength([0, 700], 2090), 2090, 'two notes say too little');
-  assert.equal(J.fitLength([0, 310, 835, 1190, 1777], 2090), 2090, 'free playing is left as it is');
+  assert.ok(Math.abs(J.fitFirst(beats, 2090) - 2000) < 8, `late press: ${J.fitFirst(beats, 2090)}`);
+  assert.ok(Math.abs(J.fitFirst(beats, 1925) - 2000) < 8, `early press: ${J.fitFirst(beats, 1925)}`);
+  assert.ok(Math.abs(J.fitFirst(beats, 2000) - 2000) < 1);
+  assert.equal(J.fitFirst([0, 700], 2090), 2090, 'two notes say too little');
   // Slightly loose playing still finds it.
-  assert.ok(Math.abs(J.fitLength([0, 512, 990, 1262, 1495, 1760], 2070) - 2000) < 25);
+  assert.ok(Math.abs(J.fitFirst([0, 512, 990, 1262, 1495, 1760], 2070) - 2000) < 25);
+  // Notes played freely: whatever grid is found by chance, the loop stays close to what the press
+  // gave (a phrase mustn't lose its end), over many random phrases.
+  let seed = 5, big = 0;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let k = 0; k < 600; k++) {
+    const ms = 1500 + rnd() * 3000, n = 5 + Math.floor(rnd() * 8);
+    const t = [0, ...Array.from({ length: n - 1 }, () => rnd() * ms * 0.95)].sort((x, y) => x - y);
+    if (Math.abs(J.fitFirst(t, ms) / ms - 1) > 0.085) big++;
+  }
+  assert.ok(big <= 18, `free playing: ${big} of 600 random phrases had their length moved by more than 8.5%`);
+  // The first note is the one: a loop made from the fitted length has it at position 0.
+  {
+    const hits = [0, 262, 508, 741, 1010, 1255, 1493, 1760], press = 2075, dur = J.fitFirst(hits, press), per = dur / BAR;
+    const loop = J.makeLoop(hits.map(t => ({ t: t / per, off: t / per + 10, note: 36, vel: 100 })), { start: 0, length: BAR, press: press / per, quantize: true, tail: 12 });
+    assert.equal(loop.notes[0].pos, 0);
+    assert.equal(loop.notes[0].raw, 0);
+    assert.ok(Math.abs(dur - 2010) < 25, `its length: ${dur}`);
+  }
+  // Loop pressed straight after the last hit, an eighth before the bar line: still one bar.
+  const eighths = [0, 250, 500, 750, 1000, 1250, 1500, 1750];
+  assert.ok(Math.abs(J.fitFirst(eighths, 1760) - 2000) < 12, `pressed an eighth early: ${J.fitFirst(eighths, 1760)}`);
+  // Four kicks could be many things: with so few notes the press is believed (to 6%).
+  assert.ok(Math.abs(J.fitFirst([0, 500, 1000, 1500], 1760) - 1760) < 110);
+  // Swung eighths (triplet feel) aren't pulled onto sixteenths or to another tempo.
+  const swung = [0, 333, 500, 833, 1000, 1333, 1500, 1833];
+  assert.ok(Math.abs(J.fitFirst(swung, 2030) - 2000) < 12, `swing: ${J.fitFirst(swung, 2030)}`);
 }
 // Only the phrase just played is looped (the user's 16-bar loop with the phrase at the end).
 {
@@ -186,53 +210,6 @@ const snd = name => ({ kind: 'lab', name, patch: { name } });
   assert.ok(J.isJamFile(f) && f.format === 'mkxl-inst' && Array.isArray(f.modules) && f.name === 'Jam: T');
   assert.deepEqual(J.cleanJam(f.jam), jam, 'a saved jam comes back the same');
 }
-// The clock: notes on time, once each; a loop made mid-flight; mute; a change at the next bar; tempo.
-{
-  let now = 0;
-  const out = [], clicks = [];
-  const jam = J.cleanJam({ bpm: 120, click: true, layers: [{ sound: snd('a'), loops: [{ offset: 0, length: BAR, notes: [{ pos: 0, len: 24, note: 60, vel: 100 }, { pos: TPB * 2, len: 24, note: 62, vel: 100 }] }] }, { sound: snd('b') }] });
-  const e = new JamEngine({ now: () => now, note: (li, note, vel, at, dur) => out.push({ li, note, at: Math.round(at), dur: Math.round(dur) }), click: (at, accent) => clicks.push([Math.round(at), accent]) });
-  e.jam = jam;
-  e.play(0);
-  const run = until => { for (; now < until; now += 25) e.pump(); };
-  run(4000); // two bars at 120
-  assert.deepEqual(out.filter(n => n.at < 4000).map(n => [n.at, n.note]), [[0, 60], [1000, 62], [2000, 60], [3000, 62]]);
-  assert.equal(out[0].dur, 125);
-  assert.deepEqual(clicks.slice(0, 5), [[0, true], [500, false], [1000, false], [1500, false], [2000, true]]);
-  // A loop added now (bar 3, a little late) plays from here on, including what's inside the look-ahead.
-  now = 4010;
-  const tick = e.tickAt(now);
-  jam.layers[1].loops.push({ offset: 0, length: BAR, notes: [{ pos: Math.ceil(tick - BAR * 2) + 2, len: 12, note: 40, vel: 90 }, { pos: TPB * 3, len: 12, note: 41, vel: 90 }] });
-  out.length = 0;
-  run(6000);
-  assert.deepEqual(out.filter(n => n.li === 1 && n.at < 6000).map(n => n.note), [40, 41], 'the new loop is heard in the bar it was made');
-  // Muted layers are silent and come back in place.
-  jam.layers[0].muted = true;
-  out.length = 0;
-  run(8000);
-  assert.ok(out.every(n => n.li === 1));
-  jam.layers[0].muted = false;
-  out.length = 0;
-  run(10000);
-  assert.deepEqual(out.filter(n => n.li === 0 && n.at >= 8000 + LOOKAHEAD && n.at < 10000).map(n => n.at), [9000], 'no pile of missed notes after unmuting');
-  // A change queued for the next bar: old loops up to the line, new ones from it.
-  now = 10300;
-  const at = e.atNextBar(() => { jam.layers[0].loops = [{ offset: 0, length: BAR, notes: [{ pos: 0, len: 24, note: 72, vel: 100 }] }]; });
-  assert.equal(at, BAR * 6);
-  out.length = 0;
-  run(14000);
-  const l0 = out.filter(n => n.li === 0);
-  assert.deepEqual(l0.filter(n => n.at < 14000).map(n => [n.at, n.note]), [[11000, 62], [12000, 72]]);
-  // Tempo: the clock carries on from where it is.
-  now = 14000;
-  e.setBpm(60);
-  assert.ok(Math.abs(e.tickAt(now) - BAR * 7) < 0.01);
-  assert.ok(Math.abs(e.tickAt(now + 4000) - BAR * 8) < 0.01);
-  e.stop();
-  out.length = 0;
-  run(15000);
-  assert.equal(out.length, 0);
-}
 // A jam as a song: tracks, patterns per different set of loops, sections per moment, timing kept.
 {
   const { jamToSong } = await import('../js/jam/tosong.js');
@@ -252,7 +229,7 @@ const snd = name => ({ kind: 'lab', name, patch: { name } });
   const made = jamToSong(jam), s = made.song;
   assert.equal(s.bpm, 97);
   assert.deepEqual(s.tracks.map(t => [t.name, t.role, t.rate, t.inst.name]), [['Drums', 'drums', '1/32', '909 Kit'], ['Bass', 'bass', '1/16', 'Finger Bass']], 'a track per layer that has loops');
-  assert.deepEqual(s.song.map(x => [x.name, x.bars, x.play]), [['Moment 1', 1, ['A', null]], ['Moment 2', 2, [null, 'A']], ['Now', 4, ['B', 'B']]], 'a section per moment, then what is looping now');
+  assert.deepEqual(s.song.map(x => [x.name, x.bars, x.play]), [[undefined, 1, ['A', null]], [undefined, 2, [null, 'A']], [undefined, 4, ['B', 'B']]], 'a section per moment, then what is looping now');
   assert.equal(s.tracks[1].vol, 71, 'half the level is about -6 dB');
   const [dA, dB] = [s.tracks[0].patterns.A, s.tracks[0].patterns.B];
   assert.equal(dA.length, 32);
@@ -280,4 +257,92 @@ const snd = name => ({ kind: 'lab', name, patch: { name } });
   assert.ok(o.notes.some(t => /16 bars/.test(t)));
   assert.equal(jamToSong(J.cleanJam({ layers: [{ sound: sound('Nylon Pluck') }] })), null);
 }
-console.log('ok — Jam loops, clock and songs');
+// Loops on a song (seq/loops.js): what the Jam view does. Loop goes on this section's pattern (new
+// when silent, copied when shared), sections grow with it, a hand edit makes it ordinary.
+{
+  const L = await import('../js/seq/loops.js');
+  const M = await import('../js/seq/model.js');
+  const { renderSong } = await import('../js/seq/midifile.js');
+  const n = (pos, note, len = 20, vel = 100) => ({ pos, len, note, vel });
+  const song = M.newSong();
+  song.swing = 62; // loops aren't swung: what was played is what you hear
+  song.tracks = [M.newTrack(0, { name: 'Drums', role: 'drums' }), M.newTrack(1, { name: 'Bass', role: 'bass' })];
+  song.song = [{ bars: 1, play: [null, null], fit: true }];
+  const beat = { offset: 0, length: BAR, notes: [n(0, 36), n(96, 38), n(192, 36), n(290, 38)] };
+  let r = L.addLoop(song, 0, 0, beat);
+  assert.equal(r.made, 'new');
+  assert.equal(song.song[0].play[0], r.name);
+  const p = song.tracks[0].patterns[r.name];
+  assert.equal(p.loops.length, 1);
+  assert.equal(p.length, 16);
+  assert.deepEqual(p.steps.map(x => x.i), [0, 4, 8, 12]);
+  assert.equal(L.settleLoops(song).length, 0, 'derived steps match their loops');
+  // A 2-bar bass makes the section 2 bars.
+  r = L.addLoop(song, 0, 1, { offset: 0, length: BAR * 2, notes: [n(0, 36, 90), n(BAR + 48, 43)] });
+  assert.equal(song.song[0].bars, 2, 'the section grows with its longest pattern');
+  // + Section copies; a loop added there copies the shared pattern, so the first section stays.
+  const si = L.newSectionFrom(song, 0);
+  assert.equal(si, 1);
+  assert.deepEqual(song.song[1].play, song.song[0].play);
+  const before = JSON.stringify(song.tracks[0].patterns[song.song[0].play[0]]);
+  r = L.addLoop(song, 1, 0, { offset: 0, length: BAR, notes: [0, 48, 96, 144, 192, 240, 288, 336].map(x => n(x, 42, 10, 70)) });
+  assert.equal(r.made, 'copy');
+  assert.notEqual(song.song[1].play[0], song.song[0].play[0]);
+  assert.equal(JSON.stringify(song.tracks[0].patterns[song.song[0].play[0]]), before, 'the other section did not change');
+  assert.equal(L.loopsAt(song, 1, 0).length, 2);
+  // Clear takes the newest loop out; the last one leaves the track silent here.
+  assert.ok(L.removeLoop(song, 1, 0));
+  assert.equal(L.loopsAt(song, 1, 0).length, 1);
+  assert.ok(L.removeLoop(song, 1, 1) && song.song[1].play[1] === null, 'nothing left: silent in this section');
+  assert.ok(song.song[0].play[1], 'and still playing in the first');
+  // What plays is the loops' ticks exactly, unswung.
+  const played = renderSong(M.normalizeSong(song)).tracks[0].notes.filter(x => x.tick < BAR).map(x => [Math.round(x.tick), x.note]);
+  assert.deepEqual(played, [[0, 36], [96, 38], [192, 36], [290, 38]]);
+  // A loop on an ordinary pattern keeps what it played as the first loop.
+  const s2 = M.newSong();
+  s2.swing = 50;
+  s2.tracks[0].patterns.A = { length: 16, steps: [{ i: 0, notes: [60], vel: 100, gate: 50, len: 1 }, { i: 8, notes: [67], vel: 90, gate: 50, len: 2 }] };
+  s2.song = [{ bars: 1, play: ['A'] }];
+  r = L.addLoop(s2, 0, 0, { offset: 0, length: BAR, notes: [n(48, 64)] });
+  assert.equal(r.made, null);
+  assert.equal(s2.tracks[0].patterns.A.loops.length, 2);
+  assert.deepEqual(s2.tracks[0].patterns.A.steps.map(x => [x.i, x.notes]), [[0, [60]], [2, [64]], [8, [67]]]);
+  // Editing the steps by hand: what you hear stays, the loops go.
+  const pa = s2.tracks[0].patterns.A;
+  pa.steps.push({ i: 12, notes: [72], vel: 100, gate: 50, len: 1 });
+  assert.deepEqual(L.settleLoops(s2), [{ ti: 0, name: 'A' }]);
+  assert.equal(pa.loops, undefined);
+  assert.equal(pa.steps.length, 4);
+  // Loops survive saving and loading, and a section's fit.
+  const back = M.normalizeSong(JSON.parse(JSON.stringify(song)));
+  assert.equal(back.tracks[0].patterns[back.song[0].play[0]].loops.length, 1);
+  assert.equal(back.song[1].fit, true);
+  assert.equal(L.settleLoops(back).length, 0, 'still matching after a round trip');
+  // Changing a loop's timing (copying the pattern when shared).
+  const tight = L.changeLoop(back, 0, 0, 0, l => J.requantize(l, { mode: 'tight', grid: 24 }));
+  assert.ok(tight);
+  assert.deepEqual(back.tracks[0].patterns[back.song[0].play[0]].steps.map(x => x.off), [undefined, undefined, undefined, undefined]);
+}
+// Takes: one pass's notes, a take as a loop, and putting one in a section of set length.
+{
+  const L = await import('../js/seq/loops.js'), M = await import('../js/seq/model.js'), TK = await import('../js/seq/takes.js');
+  const played = [{ t: BAR * 4 - 5, off: BAR * 4 + 40, note: 48, vel: 100 }, { t: BAR * 4 + 98, off: null, note: 50, vel: 90 }, { t: BAR * 8 - 6, off: BAR * 8 + 20, note: 52, vel: 80 }];
+  const notes = TK.passNotes(played, BAR * 4, BAR * 4);
+  assert.deepEqual(notes.map(x => [x.raw, x.note]), [[-5, 48], [98, 50]], 'a note just ahead of the downbeat is the pass\'s; one just ahead of the next pass is not');
+  assert.equal(notes[1].len, BAR * 4 - 98, 'a held note lasts to the end of the pass');
+  const loop = TK.takeLoop({ notes, length: BAR * 4 });
+  assert.deepEqual(loop.notes.map(x => [x.pos, x.note]), [[0, 48], [96, 50]], 'onto the grid with timing help (the early one on the one)');
+  assert.equal(loop.notes[0].raw, BAR * 4 - 5, 'where it was played is kept');
+  const list = [];
+  for (let n = 1; n <= TK.MAX_TAKES + 2; n++) TK.keepTake(list, { n }, 2);
+  assert.equal(list.length, TK.MAX_TAKES);
+  assert.ok(list.some(x => x.n === 2), 'the take in use is kept');
+  const song = M.normalizeSong({ bpm: 120, tracks: [{ name: 'Bass' }], song: [{ bars: 4, play: ['A'] }, { bars: 4, play: ['A'] }] });
+  song.tracks[0].patterns.A.steps.push({ i: 0, notes: [36], vel: 100, gate: 100, len: 1 });
+  const r = L.setLoops(song, 0, 0, [loop]);
+  assert.equal(r.made, 'copy', 'another section plays A, so this one gets its own');
+  assert.equal(song.song[1].play[0], 'A');
+  assert.equal(song.tracks[0].patterns[song.song[0].play[0]].loops.length, 1);
+  assert.equal(song.song[0].bars, 4);
+}
+console.log('ok — Jam loops, old jams as songs, loops on a song, takes');

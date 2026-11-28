@@ -25,7 +25,8 @@ import { notesToSample, zonesFor, tidy, releaseTime, makeLoop, buildPatch, noteN
 import { storage, placeOf } from '../core/storage.js';
 import { kv } from '../core/kv.js';
 import { STATIC } from '../core/mode.js';
-import { QWERTY, QWERTY_LABEL, attachQwerty } from '../core/qwerty.js';
+import { QWERTY, attachQwerty } from '../core/qwerty.js';
+import { keysIn, resolveKeysIn, onSetting } from '../core/settings.js';
 
 const $ = sel => document.querySelector(sel);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -43,7 +44,7 @@ function toast(text, kind = '', undo = null) {
   $('#toasts').append(el);
   setTimeout(() => el.remove(), undo ? 10000 : kind === 'err' ? 7000 : 3500);
 }
-const prefs = { midiIn: null, keepTakes: 50, tab: 'takes', clipSort: 'new', perfLen: 'song', countIn: true, perfAudio: false, audioIn: null, ...store.get('prefs', {}) };
+const prefs = { keepTakes: 50, tab: 'takes', clipSort: 'new', perfLen: 'song', countIn: true, perfAudio: false, audioIn: null, ...store.get('prefs', {}) };
 // Per audio device: which input to record ('0', '1' or 'both') and its measured delay (ms).
 prefs.devices ||= {};
 const dev = () => (prefs.devices[prefs.audioIn] ||= {});
@@ -79,7 +80,6 @@ channel.onmessage = e => {
     renderPerf();
   } else if (m.type === 'stem') onStem(m);
   else if (m.type === 'own-level') { if (isOwn()) showLevel(m.peak); }
-  else if (m.type === 'recordings-changed') refreshRecordings();
   else if (m.type === 'seq-state') { seq = m; renderPerf(); renderTakes(); refreshEditor(); }
   else if (m.type === 'sounding') noteSound(m);
   else if (m.type === 'program' && Array.isArray(m.data)) {
@@ -217,7 +217,7 @@ function takeSound(take) {
   for (const x of snd.log) { if (x.t <= take.start + 500) e = x; else break; }
   e ||= snd.log.find(x => x.t <= take.end);
   if (e && snd.byKey[e.k]) return snd.byKey[e.k];
-  const input = inputs().find(p => p.name === prefs.midiIn);
+  const input = inputs().find(p => p.name === keysIn());
   return input && looksLikeSynthIn(input) ? xlNow : null;
 }
 const soundName = s => (!s ? '' : s.kind === 'xl' ? `${s.name} (XL)` : s.kind === 'lab' ? `${s.name} (Lab)` : s.name);
@@ -323,11 +323,11 @@ function renderTakes() {
   const el = $('#takes');
   const takes = allTakes(), done = takes.filter(t => !t.live);
   for (const id of picked) if (!done.some(t => t.id === id)) picked.delete(id);
-  const input = inputs().find(p => p.name === prefs.midiIn);
+  const input = inputs().find(p => p.name === keysIn());
   $('#takes-count').textContent = done.length || '';
   $('#takes-keep').value = String(prefs.keepTakes);
-  $('#takes-sum').textContent = (!prefs.midiIn || prefs.midiIn === QWERTY ? 'Everything played on the computer keyboard (and the Sound Lab\'s keys) becomes a take; choose your MIDI keyboard under Capture from to include it.'
-    : `Everything played on ${input ? portLabel(input) : prefs.midiIn} and the computer keyboard becomes a take.`)
+  $('#takes-sum').textContent = (!keysIn() || keysIn() === QWERTY ? 'Everything played on the computer keyboard (and the Sound Lab\'s keys) becomes a take; choose your MIDI keyboard under Setup (top bar) to include it.'
+    : `Everything played on ${input ? portLabel(input) : keysIn()} and the computer keyboard becomes a take.`)
     + ' Takes are kept in this browser, not backed up: Keep one to save it as a clip.';
   renderPicked(done);
   if (el.contains(document.activeElement) && document.activeElement.matches('input, select')) return;
@@ -346,10 +346,10 @@ function renderTakes() {
       <div class="take-info"><b>${take.live ? (take.kind ? 'Recording…' : 'Playing now…') : ago(take.end)}</b>
         · ${clock(take.end - take.start)} · ${take.notes.length} note${take.notes.length > 1 ? 's' : ''}
         · <span class="hint">${take.kind ? 'performance, ' : ''}${take.synced ? `with the sequencer at ${bpm} BPM` : 'free time'} · ${bars} bar${bars > 1 ? 's' : ''}</span>
-        ${take.synced && cap.runs.get(take.notes[0].run)?.notes.length ? '<span class="backing-tag" title="What the Sequencer played was recorded too: Open it to hear them together, Keep keeps both">+ backing</span>' : ''}
+        ${take.synced && cap.runs.get(take.notes[0].run)?.notes.length ? '<span class="backing-tag" title="What the song was playing was recorded too: Open it to hear them together, Keep keeps both">+ backing</span>' : ''}
         <div class="take-sound hint" title="The sound it was played on">🔊 ${sound ? esc(soundName(sound)) : 'sound not known'}${clip ? ` · <span class="kept" title="A clip was saved from it">★ ${esc(clip.name)}</span>` : ''}</div></div>
       <div class="take-actions">
-        <button data-act="keep" ${take.live ? 'disabled' : ''} title="Save the whole take as a clip (Clips tab), with its sound. To keep only part of it, Open it.">★ Keep</button>
+        <button data-act="keep" ${take.live ? 'disabled' : ''} title="Save the whole take as a clip (in the Library), with its sound. To keep only part of it, Open it.">★ Keep</button>
         <button data-act="open" ${take.live ? 'disabled' : ''} title="See it all on a timeline: select part of it, loop it, save it as a clip or put it into a song">${icon('edit')} Open</button>
         <button class="ghost small" data-act="mid" title="Download this take as a MIDI file, as played (not quantized)">.mid</button>
         <button class="ghost small" data-act="del" ${take.live ? 'disabled' : ''} title="Forget this take (Undo brings it back)">✕</button>
@@ -392,7 +392,7 @@ function forget(takes) {
     renderTakes();
   });
 }
-// Saves whole takes as clips (Clips tab).
+// Saves whole takes as clips (listed in the Library).
 async function keepTakes(takes) {
   let n = 0;
   for (const take of takes) {
@@ -410,93 +410,27 @@ async function keepTakes(takes) {
   picked.clear();
   await refreshClips();
   channel.postMessage({ type: 'clips-changed' });
-  flashTab('clips');
   toast(`Kept ${n === 1 ? `"${takeName(takes[0])}"` : `${n} takes`} in Clips${STATIC ? '' : ' (data/clips/)'}.`, 'ok');
 }
 
 // ---- clips: saved selections of takes (data/clips/, see editor.js) ----
 
-let clips = [], clipPlaying = null;
+let clips = []; // for the takes' ★ and the editor
 async function refreshClips() {
   try { clips = await storage.list('clips'); } catch { clips = []; }
-  renderClips();
   renderTakes();
 }
-function clipRoll(c) {
-  const span = Math.max(1, c.length || 1), ns = c.notes.map(n => n.note);
-  const lo = Math.min(...ns), hi = Math.max(...ns), rows = Math.max(12, hi - lo + 1), top = hi + Math.floor((rows - (hi - lo + 1)) / 2);
-  return `<svg class="roll" viewBox="0 0 1000 ${rows}" preserveAspectRatio="none" aria-hidden="true">${c.notes.map(n =>
-    `<rect x="${(n.pos / span * 1000).toFixed(1)}" y="${top - n.note}" width="${Math.max(4, n.len / span * 1000).toFixed(1)}" height="1"/>`).join('')}</svg>`;
-}
-const dateOf = c => (c.created || c.modified || '').slice(0, 10);
-function renderClips() {
-  const el = $('#clips');
-  $('#clips-count').textContent = clips.length || '';
-  $('#clip-sort').value = prefs.clipSort;
-  if (!clips.length) { el.innerHTML = '<div class="hint">None yet. ★ Keep a take, or open one, select the part you want and save it as a clip.</div>'; return; }
-  const q = $('#clip-search').value.trim().toLowerCase();
-  const list = clips.filter(c => !q || `${c.name} ${c.sound ? soundName(c.sound) : ''}`.toLowerCase().includes(q));
-  const when = c => c.created || c.modified || '';
-  list.sort(prefs.clipSort === 'name' ? (a, b) => a.name.localeCompare(b.name)
-    : prefs.clipSort === 'old' ? (a, b) => when(a).localeCompare(when(b)) : (a, b) => when(b).localeCompare(when(a)));
-  if (!list.length) { el.innerHTML = `<div class="hint">No clip matches "${esc(q)}".</div>`; return; }
-  el.innerHTML = list.map(c => {
-    const bars = Math.round((c.length || 0) / (TICKS_PER_BEAT * 4) * 100) / 100;
-    return `<div class="clip-card" data-file="${esc(c.file)}">
-      <div class="clip-name"><b>${esc(c.name)}</b><span class="hint">${dateOf(c)}</span></div>
-      <div class="take-top"><button class="ghost play-take" data-act="play" title="${clipPlaying === c.file ? 'Stop' : `Play it on ${c.sound ? esc(soundName(c.sound)) : 'the sequencer\'s selected track'}`}">${clipPlaying === c.file ? '■' : '▶'}</button>
-        <span class="roll-open" data-act="open" title="Open it in the editor">${clipRoll(c)}</span></div>
-      <div class="take-info hint">${bars} bar${bars === 1 ? '' : 's'} · ${c.bpm} BPM · ${c.notes.length} notes · 🔊 ${c.sound ? esc(soundName(c.sound)) : 'no sound kept'}${c.backing ? ` · <span class="backing-tag" title="▶ plays it with what the Sequencer played">+ backing: ${esc(backingTracks(c.backing).join(', '))}</span>` : ''}</div>
-      <div class="take-actions">
-        <button data-act="put" title="Put it into a track: of the song open in the Sequencer, a new track, another saved song or a new song">→ Song…</button>
-        <button data-act="open" title="Open it in the editor: loop it, trim it, rename it">${icon('edit')} Open</button>
-        <span class="spacer"></span>
-        <button class="ghost small" data-act="del" title="Remove this clip (moved to data/clips/deleted/)">✕</button></div>
-    </div>`;
-  }).join('');
-}
-$('#clip-search').addEventListener('input', renderClips);
-$('#clip-sort').onchange = e => { prefs.clipSort = e.target.value; savePrefs(); renderClips(); };
-
-// ---- the Takes / Clips / Recordings tabs ----
-function showTab(tab) {
-  prefs.tab = ['takes', 'clips', 'recordings'].includes(tab) ? tab : 'takes';
-  savePrefs();
-  document.querySelectorAll('.lib-tabs [data-tab]').forEach(b => { b.classList.toggle('on', b.dataset.tab === prefs.tab); b.setAttribute('aria-selected', b.dataset.tab === prefs.tab); });
-  document.querySelectorAll('.lib-pane').forEach(p => { p.hidden = p.dataset.pane !== prefs.tab; });
-}
-// A tab that just got something new: a short highlight.
-function flashTab(tab) {
-  const b = document.querySelector(`.lib-tabs [data-tab="${tab}"]`);
-  b?.classList.remove('flash'); void b?.offsetWidth; b?.classList.add('flash');
-}
-document.querySelector('.lib-tabs').addEventListener('click', e => { const b = e.target.closest('[data-tab]'); if (b) showTab(b.dataset.tab); });
-showTab(prefs.tab);
-
-$('#clips').addEventListener('click', async e => {
-  const el = e.target.closest('[data-act]'), c = clips.find(x => x.file === el?.closest('[data-file]')?.dataset.file);
-  if (!c) return;
-  if (el.dataset.act === 'open') openClip(c);
-  else if (el.dataset.act === 'put') openClipToPut(c);
-  else if (el.dataset.act === 'play') {
-    channel.postMessage({ type: 'stop-audition' });
-    clearTimeout(cap.auditionTimer);
-    if (clipPlaying === c.file) clipPlaying = null;
-    else {
-      const ms = 60000 / (c.bpm * TICKS_PER_BEAT);
-      channel.postMessage({ type: 'audition-take', sound: c.sound, notes: c.notes.map(n => ({ dt: n.pos * ms, dur: n.len * ms, note: n.note, vel: n.vel })), backing: backingToPlay(c.backing, ms), bpm: c.bpm });
-      clipPlaying = c.file;
-      cap.auditionTimer = setTimeout(() => { clipPlaying = null; renderClips(); }, c.length * ms + 400);
-    }
-    renderClips();
-  } else if (el.dataset.act === 'del') {
-    if (!confirm(`Remove the clip "${c.name}"?`)) return;
-    try { await storage.remove('clips', c.file); toast(`Removed "${c.name}".`); } catch (err) { toast(`Couldn't remove it: ${err.message}`, 'err'); }
-    if (editing()?.src.file === c.file) closeEditor();
-    refreshClips();
-    channel.postMessage({ type: 'clips-changed' });
-  }
+// Clips and recordings are listed in the Library (js/library/ui.js); it asks for a clip to be opened
+// or put into a song here, where the take editor is.
+channel.addEventListener('message', async e => {
+  const m = e.data;
+  if (m?.type !== 'capture-open-clip' && m?.type !== 'capture-put-clip') return;
+  if (!clips.some(x => x.file === m.file)) await refreshClips();
+  const c = clips.find(x => x.file === m.file);
+  if (c) (m.type === 'capture-put-clip' ? openClipToPut : openClip)(c);
 });
+$('#drawer-close').onclick = () => parent.postMessage({ type: 'close-drawer' }, location.origin);
+addEventListener('keydown', e => { if (e.key === 'Escape' && !e.defaultPrevented && !document.querySelector('dialog[open], .sound-picker')) parent.postMessage({ type: 'close-drawer' }, location.origin); });
 
 function renderPerf() {
   const lens = [['song', seq?.mode === 'song' ? `The song (${seq.songBars} bars)` : 'The song sections'], ['4', '4 bars'], ['8', '8 bars'], ['16', '16 bars'], ['32', '32 bars'], ['open', 'Until I stop']];
@@ -587,19 +521,19 @@ $('#perf-go').onclick = () => {
 addEventListener('keydown', e => {
   if (editorKey(e)) { e.preventDefault(); return; }
   // Delete or Backspace forgets the ticked takes (with Undo).
-  if ((e.key === 'Delete' || e.key === 'Backspace') && picked.size && prefs.tab === 'takes' && !e.target.closest?.('input:not([type=checkbox]), select, textarea')) {
+  if ((e.key === 'Delete' || e.key === 'Backspace') && picked.size && !e.target.closest?.('input:not([type=checkbox]), select, textarea')) {
     e.preventDefault();
     forget(allTakes().filter(t => !t.live && picked.has(t.id)));
   }
 });
 
-// New takes while another tab shows: a count on the Capture tab (core/topbar.js) until you look.
+// New takes while the drawer is closed: a count on the Recent button (core/topbar.js) until you look.
 let showing = false, seenTakes = null, news = 0;
 const finishedTakes = () => allTakes().filter(t => !t.live).length;
 function postNews() { channel.postMessage({ type: 'capture-news', count: news }); }
 addEventListener('message', e => {
-  if (e.origin !== location.origin || e.data?.type !== 'view') return;
-  showing = e.data.view === 'capture';
+  if (e.origin !== location.origin || e.data?.type !== 'drawer') return;
+  showing = !!e.data.open;
   if (showing && news) { news = 0; postNews(); }
   seenTakes = finishedTakes();
 });
@@ -615,41 +549,18 @@ function countNews() {
 
 let midi = null;
 const inputs = () => (midi ? [...midi.inputs.values()].filter(p => p.state !== 'disconnected') : []);
-let ledTimer = null;
 function onMidi(e) {
-  const d = e.data;
-  if ((d[0] & 0xf0) === 0x90 && d[2] > 0) {
-    $('#led').className = 'keys-led ok';
-    clearTimeout(ledTimer);
-    ledTimer = setTimeout(() => { $('#led').className = 'keys-led'; }, 300);
-  }
-  captureEvent(d, e.timeStamp);
+  captureEvent(e.data, e.timeStamp);
 }
+// The keyboard you play is chosen once for every tab, under Setup in the top bar (core/settings.js);
+// Capture keeps what's played on it (and on the computer keyboard, from any tab).
 function wireMidi() {
-  const ins = inputs();
-  // Chosen for you (not by you): the computer keyboard when no MIDI keyboard was there. That
-  // gives way to a real keyboard as soon as one is connected. (Old settings without the flag
-  // count as chosen for you.)
-  const auto = prefs.midiInAuto !== false;
-  if (!prefs.midiIn || (prefs.midiIn !== QWERTY && !ins.some(p => p.name === prefs.midiIn)) || (prefs.midiIn === QWERTY && auto && ins.length)) {
-    // What the sequencer listens to, else a controller keyboard (the MPK mini), else the first;
-    // with no MIDI keyboard at all, the computer keyboard.
-    const seqIn = (() => { try { return JSON.parse(localStorage.getItem('mkxl.seq.prefs'))?.keysIn; } catch { return null; } })();
-    const guess = ins.find(p => p.name === seqIn) || ins.find(p => /mpk|akai/i.test(p.name)) || ins[0];
-    const next = guess ? guess.name : QWERTY;
-    if (next !== prefs.midiIn && prefs.midiIn) toast(`Capturing from ${guess ? portLabel(guess) : QWERTY_LABEL} now.`);
-    prefs.midiIn = next;
-    prefs.midiInAuto = true;
-    savePrefs();
-  }
-  // Every input is listened to: the chosen one is captured; notes from another show a prompt.
-  for (const p of ins) { p.onmidimessage = p.name === prefs.midiIn ? onMidi : e => otherNote(p, e); p.open?.().catch(() => {}); }
-  $('#midi-in').innerHTML = `<option value="">— none —</option>${ins.map(p => `<option value="${esc(p.name)}">${esc(portLabel(p))}</option>`).join('')}`
-    + `<option value="${QWERTY}">${QWERTY_LABEL}</option>`;
-  $('#midi-in').value = prefs.midiIn || '';
+  const ins = inputs(), keys = resolveKeysIn(ins);
+  for (const p of ins) { p.onmidimessage = p.name === keys ? onMidi : null; if (p.name === keys) p.open?.().catch(() => {}); }
   renderTakes();
   renderPerf();
 }
+onSetting(name => { if (name === 'keysIn') wireMidi(); });
 async function initMidi() {
   if (new URLSearchParams(location.search).has('sim')) await import('../../tools/fakesynth.js');
   // Without Web MIDI (or with it blocked), the computer keyboard still works.
@@ -660,24 +571,6 @@ async function initMidi() {
   midi.onstatechange = wireMidi;
   wireMidi();
 }
-$('#midi-in').onchange = e => { prefs.midiIn = e.target.value || null; prefs.midiInAuto = false; savePrefs(); $('#other-in').hidden = true; wireMidi(); };
-// Notes from a keyboard Capture isn't listening to: offer to capture from it instead.
-function otherNote(port, e) {
-  if ((e.data[0] & 0xf0) !== 0x90 || !e.data[2]) return;
-  const b = $('#other-in');
-  b.hidden = false;
-  b.dataset.port = port.name;
-  b.textContent = `♪ Notes from ${portLabel(port)}: capture from it`;
-  b.title = `You're playing ${portLabel(port)}, but Capture is listening to ${prefs.midiIn === QWERTY ? 'the computer keyboard' : prefs.midiIn || 'nothing'}. Click to capture from ${portLabel(port)}.`;
-}
-$('#other-in').onclick = e => {
-  prefs.midiIn = e.target.dataset.port;
-  prefs.midiInAuto = false;
-  savePrefs();
-  e.target.hidden = true;
-  wireMidi();
-  toast(`Capturing from ${$('#midi-in').selectedOptions[0]?.textContent || prefs.midiIn}.`, 'ok');
-};
 
 
 // ---------------------------------------------------------------------------------------------
@@ -849,8 +742,6 @@ async function exportAudio({ name, bpm, items, sound, backing, length }) {
   if (peak > 0.99) out.forEach(d => { for (let i = 0; i < d.length; i++) d[i] *= 0.99 / peak; });
   try {
     const file = await storage.save('audio', encodeWav(out, sr), name);
-    refreshRecordings();
-    flashTab('recordings');
     channel.postMessage({ type: 'recordings-changed' });
     toast(`Saved "${file}" in Recordings${STATIC ? '' : ` (${placeOf('audio', file)})`}.${left.length ? ` Not in it: ${left.join('; ')}.` : ''}${live && latencyUnknown() ? ' The delay hasn\'t been measured (Measure delay), so the recorded part may be slightly late.' : ''}`, left.length ? '' : 'ok');
     return file;
@@ -862,12 +753,11 @@ async function saveWav(chans, name) {
   const wav = encodeWav(chans, audio.sampleRate);
   try {
     const file = await storage.save('audio', wav, name);
-    toast(`Saved to ${placeOf('audio', file)}. It's in the Sound Lab's Sample menus (Sampler, Granular, drum pads) too.`, 'ok');
+    toast(`Saved to ${placeOf('audio', file)}: it's in the Library (Recordings), and the Sound Lab's Sample settings.`, 'ok');
     channel.postMessage({ type: 'recordings-changed' }); // so the other tabs' menus list it
   } catch (err) {
     toast(`Couldn't save the recording: ${err.message}.${STATIC ? '' : ' Is serve.py running?'}`, 'err');
   }
-  refreshRecordings();
 }
 
 // Free recording: from ● to ■.
@@ -1033,7 +923,6 @@ async function sampleXL() {
     releases.sort((a, b) => a - b);
     const patch = buildPatch({ name, zones, loop: smp.loop && zones.some(z => z.loopEnd > z.loopStart), release: releases[Math.floor(releases.length / 2)], type: 'Other' });
     const file = await storage.save('instruments', patch);
-    refreshRecordings();
     channel.postMessage({ type: 'recordings-changed' });
     channel.postMessage({ type: 'instruments-changed' });
     smp.running = null;
@@ -1078,45 +967,13 @@ function onStem(m) {
   else { const w = stemWait; stemWait = null; w.resolve({ start: w.start, ms: w.ms }); }
 }
 
-async function refreshRecordings() {
-  let list = [];
-  try { list = await storage.list('audio'); } catch { /* server down */ }
-  $('#rec-count').textContent = list.length || '';
-  $('#recordings').innerHTML = list.length ? list.map(x => `<div class="recording" data-file="${esc(x.file)}">
-      <span class="rname" title="${esc(x.file)}">${esc(x.name)}</span><span class="hint">${clock(x.seconds * 1000)} · ${(x.size / 1e6).toFixed(1)} MB</span>
-      <a download="${esc(x.file)}" title="Download (or drag into Ableton)">⬇</a>
-      <button class="ghost small" data-act="rspec" title="See its frequencies over time and paint on them (erase, quieter, louder, smear); saves a new recording">Spectrogram</button>
-      <button class="ghost small" data-act="rdel" title="${STATIC ? 'Delete' : 'Move to data/audio/deleted/'}">✕</button>
-      <audio controls preload="none"></audio>
-    </div>`).join('') : '<div class="hint">No recordings yet.</div>';
-  // Their addresses: files at home, or blobs kept in this browser.
-  for (const el of $('#recordings').querySelectorAll('[data-file]')) {
-    const url = await storage.audioUrl(el.dataset.file);
-    el.querySelector('a').href = url;
-    el.querySelector('audio').src = url;
-  }
-}
-$('#recordings').addEventListener('click', async e => {
-  if (e.target.dataset.act === 'rspec') {
-    const { openSpectroEditor } = await import('../core/spectroedit.js');
-    openSpectroEditor({ file: e.target.closest('[data-file]').dataset.file, onSaved: () => refreshRecordings() });
-    return;
-  }
-  if (e.target.dataset.act !== 'rdel') return;
-  const file = e.target.closest('[data-file]').dataset.file;
-  if (!confirm(STATIC ? `Delete "${file}"?` : `Move "${file}" to data/audio/deleted/?`)) return;
-  await storage.remove('audio', file);
-  refreshRecordings();
-});
-
 // Typing notes while the panel has the focus: captured here, and played by the page underneath.
-attachQwerty({ active: () => prefs.midiIn === QWERTY, from: 'recorder', channel, onMode: text => toast(text), drums: () => !!seq?.track?.drums,
-  onMessage: (d, ts) => { captureEvent(d, ts); if ((d[0] & 0xf0) === 0x90 && d[2] > 0) { $('#led').className = 'keys-led ok'; clearTimeout(ledTimer); ledTimer = setTimeout(() => { $('#led').className = 'keys-led'; }, 300); } } });
+attachQwerty({ active: () => keysIn() === QWERTY, from: 'recorder', channel, onMode: text => toast(text), drums: () => !!seq?.track?.drums,
+  onMessage: (d, ts) => captureEvent(d, ts) });
 
 // Keeps "2 min ago" current.
 setInterval(() => { if (!document.hidden) renderTakes(); }, 15000);
 
-if (STATIC) document.querySelector('[data-pane="recordings"] .hint').textContent = 'Audio you recorded, kept in this browser: download the ones you want to keep.';
 // The take editor (editor.js) and what it needs from here.
 initEditor({
   channel, toast, download,
@@ -1124,7 +981,7 @@ initEditor({
   outputs: () => (midi ? [...midi.outputs.values()] : []),
   takeBpm, setTakeBpm: (id, bpm) => { cap.bpm.set(id, bpm); renderTakes(); },
   takeSound, takeBacking, exportAudio,
-  clipsChanged: () => { refreshClips(); flashTab('clips'); channel.postMessage({ type: 'clips-changed' }); },
+  clipsChanged: () => { refreshClips(); channel.postMessage({ type: 'clips-changed' }); },
 });
 wireEditor();
 
@@ -1133,5 +990,4 @@ renderPerf();
 refreshClips();
 initMidi();
 fillDevices().then(() => { if (prefs.audioIn) useAudio(prefs.audioIn); else if (STATIC) useAudio(OWN); else renderAudio(); });
-refreshRecordings();
 channel.postMessage({ type: 'get-seq-state' });

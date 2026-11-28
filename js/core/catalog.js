@@ -14,6 +14,8 @@ export const instrumentName = id => INSTRUMENTS.find(i => i.id === id)?.name || 
 
 export const TYPE_ORDER = ['Bass', 'Lead', 'Pad', 'Keys', 'Pluck', 'Bell', 'Strings', 'Brass', 'Organ', 'Synth', 'Arp', 'Drums', 'FX', 'Vocoder', 'Other'];
 const XL_TYPES = { 'Bells & Mallets': 'Bell', 'Pluck & Stab': 'Pluck', 'Arp & Sequence': 'Arp', 'Drums & Hits': 'Drums', 'FX & Noise': 'FX' };
+// One vocabulary for every instrument's types (the XL's "Pluck & Stab" is a Pluck).
+export const commonType = t => XL_TYPES[t] || t;
 export const typeRank = t => (TYPE_ORDER.includes(t) ? TYPE_ORDER.indexOf(t) : TYPE_ORDER.length);
 
 // Ostinato Synth's sounds: the factory bank and My Sounds (data/instruments/). Cheap; reload freely.
@@ -47,7 +49,7 @@ export function deviceSounds(id, { reload = false } = {}) {
   if (reload) deviceCache.delete(id);
   if (!deviceCache.has(id)) {
     deviceCache.set(id, dev.sounds.load({ reload }).then(list => list.map(x => ({
-      key: `${id}:${x.key}`, instrument: id, name: (x.name || '').trim() || '—', type: XL_TYPES[x.type] || x.type,
+      key: `${id}:${x.key}`, instrument: id, name: (x.name || '').trim() || '—', type: commonType(x.type),
       bank: dev.sounds.bankLabel(x.bank), mine: x.bank === dev.sounds.MY_BANK, sound: { kind: id, name: (x.name || '').trim(), data: x.data },
     }))).catch(() => []));
   }

@@ -10,26 +10,32 @@
     html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; }
     iframe { display: block; width: 100%; height: 100%; border: 0; }
     iframe[hidden] { display: none; }
+    /* Recent playing (recorder.html) is a drawer over whichever view is showing. */
+    #capture { position: fixed; top: 0; right: 0; width: min(780px, 94vw); height: 100%; z-index: 10; box-shadow: -12px 0 32px rgba(0, 0, 0, .35); }
   </style>
 </head>
 <body>
   <!--
-    Hosts Ostinato's views and shows one at a time: Sequencer, Jam, Sound Lab, Capture and Instruments
-    (for now, the microKORG XL editor). All stay loaded, so the sequencer keeps playing, Capture
-    keeps capturing and the XL editor keeps following the synth while you switch.
+    Hosts Ostinato's views and shows one at a time: Song (Arrange and Jam), Sounds and Library. Sounds is two
+    pages, one editor per kind of sound: the Sound Lab (lab, Ostinato Synth sounds) and the microKORG XL
+    editor (instruments); 'sounds' shows whichever was used last, and opening a sound shows its own. Recent playing (recorder.html, once the Capture tab) is a
+    drawer over them. All stay loaded, so the sequencer keeps playing, capture keeps capturing and
+    the XL editor keeps following the synth while you switch.
     The pages ask to switch with postMessage({ type: 'switch-view', view }) and are told which
-    view is showing with { type: 'view', view }.
+    view is showing with { type: 'view', view }; the drawer opens with { type: 'open-drawer' },
+    'toggle-drawer' or 'close-drawer' (and 'switch-view' to capture), and every page is told
+    { type: 'drawer', open }.
   -->
-  <iframe id="sequencer" title="Sequencer" allow="midi" hidden></iframe>
-  <iframe id="jam" title="Jam" allow="midi" hidden></iframe>
-  <iframe id="lab" title="Sound Lab" allow="midi" hidden></iframe>
-  <iframe id="capture" title="Capture" allow="midi; microphone" hidden></iframe>
-  <iframe id="instruments" title="Instruments: microKORG XL" allow="midi" hidden></iframe>
+  <iframe id="sequencer" title="Song" allow="midi" hidden></iframe>
+  <iframe id="lab" title="Sounds: Ostinato Synth" allow="midi" hidden></iframe>
+  <iframe id="library" title="Library" hidden></iframe>
+  <iframe id="capture" title="Recent playing" allow="midi; microphone" hidden></iframe>
+  <iframe id="instruments" title="Sounds: microKORG XL" allow="midi" hidden></iframe>
   <script>
     // The travel version (anywhere but this Mac's own server; see js/core/mode.js) has no XL
     // editor: it needs the synth and the server. It works offline once loaded (sw.js).
     const STATIC = new URLSearchParams(location.search).has('static') || !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
-    const frames = Object.fromEntries(['sequencer', 'jam', 'lab', 'capture', 'instruments'].map(id => [id, document.getElementById(id)]));
+    const frames = Object.fromEntries(['sequencer', 'lab', 'library', 'capture', 'instruments'].map(id => [id, document.getElementById(id)]));
     if (STATIC) {
       frames.instruments.remove();
       delete frames.instruments;
@@ -40,20 +46,35 @@
     try { localStorage.removeItem('mkxl.qwerty.chords'); } catch { /* storage unavailable */ }
     // A fresh address each time, so a browser never restores an out-of-date copy of a page.
     const fresh = `${location.search ? `${location.search}&` : '?'}v=${Date.now()}`;
-    const pages = { sequencer: 'sequencer.html', jam: 'jam.html', lab: 'lab.html', capture: 'recorder.html', instruments: 'editor.html' };
+    const pages = { sequencer: 'sequencer.html', lab: 'lab.html', library: 'library.html', capture: 'recorder.html', instruments: 'editor.html' };
     for (const [id, f] of Object.entries(frames)) f.src = `${pages[id]}${fresh}`;
     // Older names for the views (bookmarks, and pages that still ask for them).
     const ALIASES = { editor: 'instruments', recorder: 'capture' };
     let current = null, previous = 'sequencer';
+    // Which editor the Sounds tab shows: the one used last.
+    let sounds = 'lab';
+    try { if (localStorage.getItem('mkxl.sounds') === 'instruments' && frames.instruments) sounds = 'instruments'; } catch { /* storage unavailable */ }
 
+    let drawer = false;
+    function setDrawer(open) {
+      drawer = !!open;
+      frames.capture.hidden = !drawer;
+      if (drawer) frames.capture.contentWindow.focus(); else frames[current]?.contentWindow.focus();
+      for (const f of Object.values(frames)) f.contentWindow?.postMessage({ type: 'drawer', open: drawer }, location.origin);
+    }
     function show(view) {
       view = ALIASES[view] || view;
-      if (!frames[view]) view = 'sequencer';
+      if (view === 'capture') { setDrawer(true); if (current) return; view = 'sequencer'; }
+      if (view === 'sounds') view = sounds;
+      // The Jam is a view of the song in the Sequencer page (Arrange | Jam) since Nov 2026.
+      if (view === 'jam') { frames.sequencer.contentWindow?.postMessage({ type: 'song-view', view: 'jam' }, location.origin); view = 'sequencer'; }
+      if (!frames[view]) view = view === 'instruments' ? 'lab' : 'sequencer';
+      if (view === 'lab' || view === 'instruments') { sounds = view; try { localStorage.setItem('mkxl.sounds', view); } catch { /* storage unavailable */ } }
       if (view !== current && current) previous = current;
       current = view;
-      for (const [name, frame] of Object.entries(frames)) frame.hidden = name !== view;
+      for (const [name, frame] of Object.entries(frames)) if (name !== 'capture') frame.hidden = name !== view;
       history.replaceState(null, '', `${location.search}#${view}`);
-      frames[view].contentWindow.focus();
+      if (!drawer) frames[view].contentWindow.focus();
       for (const f of Object.values(frames)) f.contentWindow?.postMessage({ type: 'view', view }, location.origin);
       syncTitle();
     }
@@ -66,11 +87,17 @@
 
     addEventListener('message', e => {
       if (e.origin !== location.origin) return;
-      // toggle: Capture's shortcut (⌥R) goes there, or back to where you were.
-      if (e.data?.type === 'switch-view') show(e.data.toggle && (ALIASES[e.data.view] || e.data.view) === current ? previous : e.data.view);
-      else if (e.data?.type === 'view-hello') e.source?.postMessage({ type: 'view', view: current }, location.origin); // a page loaded
+      const m = e.data;
+      // toggle: a shortcut that goes there, or back to where you were (⌥R toggles the drawer).
+      if (m?.type === 'switch-view' && (ALIASES[m.view] || m.view) === 'capture') setDrawer(m.toggle ? !drawer : true);
+      else if (m?.type === 'switch-view') show(m.toggle && (ALIASES[m.view] || m.view) === current ? previous : m.view);
+      else if (m?.type === 'open-drawer') setDrawer(true);
+      else if (m?.type === 'close-drawer') setDrawer(false);
+      else if (m?.type === 'toggle-drawer') setDrawer(!drawer);
+      else if (m?.type === 'view-hello') { e.source?.postMessage({ type: 'view', view: current }, location.origin); e.source?.postMessage({ type: 'drawer', open: drawer }, location.origin); } // a page loaded
     });
     addEventListener('hashchange', () => show(location.hash.slice(1)));
+    addEventListener('keydown', e => { if (e.key === 'Escape' && drawer) setDrawer(false); });
     for (const frame of Object.values(frames)) frame.addEventListener('load', syncTitle);
     show(location.hash.slice(1));
   </script>

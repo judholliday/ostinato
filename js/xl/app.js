@@ -106,6 +106,17 @@ function announceProgram() {
 if (soundChannel) soundChannel.onmessage = e => {
   const m = e.data || {};
   if (m.type === 'get-program') announceProgram();
+  // From the Sound Lab's Ask AI (its "microKORG XL" choice, or ⚙ AI settings): the AI Designer.
+  if (m.type === 'xl-ask-ai') {
+    state.tab = 'ai';
+    if (m.settings) { aiSet.open = true; loadAiSettings(); }
+    if (m.message && !ai.running) { if (ai.context) startFresh(); ai.draft = m.message; }
+    render();
+    document.getElementById('ai-input')?.focus();
+  }
+  if (m.type === 'get-xl-status') soundChannel.postMessage({ type: 'xl-status', ...xlStatus });
+  if (m.type === 'xl-find') findSynth();
+  if (m.type === 'xl-ports') $('#xl-conn').open = true; // Setup's Choose ports…: shown with the editor
   // The sequencer has already sent this sound to the synth, so only show it here.
   if (m.type === 'show-program' && Array.isArray(m.data) && m.data.length >= PROGRAM_SIZE - 8) {
     loadProgram(Uint8Array.from(m.data), { slot: null, dirty: false });
@@ -126,6 +137,26 @@ function previewNote({ note = 60, ms = 450 } = {}) {
   }, 120); // after the program has arrived
 }
 const myChanged = () => soundChannel?.postMessage({ type: 'my-sounds-changed' });
+
+// Browse…: the sound picker over both halves of the Sounds tab. An XL sound opens here and is heard
+// on the synth; an Ostinato Synth sound opens in the Sound Lab.
+async function browseSounds(anchor) {
+  const { openSoundPicker, closeSoundPicker } = await import('../core/soundpicker.js');
+  const now = programBytes();
+  openSoundPicker({ anchor, title: 'Sounds', instruments: ['xl', 'synth'], everyInstrument: true,
+    isCurrent: e => e.instrument === 'xl' && e.sound?.data?.length && e.sound.data.every((v, i) => i >= now.length || v === now[i]),
+    onPick(item) {
+      if (item.instrument === 'xl') {
+        if (['presets', 'help', 'log'].includes(state.tab)) state.tab = 't1';
+        loadProgram(Uint8Array.from(item.sound.data), { slot: null, dirty: false, send: !!state.output });
+        if (state.output) previewNote();
+        return;
+      }
+      closeSoundPicker();
+      soundChannel?.postMessage({ type: 'open-instrument', key: item.key });
+      parent.postMessage({ type: 'switch-view', view: 'lab' }, location.origin);
+    } });
+}
 
 
 
@@ -323,10 +354,14 @@ function describe(m) {
   return '?';
 }
 
+// The connection's state, here and in Setup on every page (core/setup.js asks with get-xl-status).
+let xlStatus = { text: 'No MIDI', kind: '' };
 function setStatus(text, kind = '') {
   const el = $('#conn-status');
   el.textContent = text;
   el.className = `status-pill ${kind}`;
+  xlStatus = { text, kind };
+  soundChannel?.postMessage({ type: 'xl-status', ...xlStatus });
 }
 
 async function initMidi() {
@@ -1664,6 +1699,14 @@ function renderAi() {
   const last = ai.history[ai.history.length - 1];
   return [
     h('div', { class: 'ai-provider-bar' },
+      // One place to ask: an Ostinato Synth sound is designed in the Sound Lab's Ask AI panel.
+      h('span', { class: 'view-note', style: 'margin:0' }, 'For '),
+      h('span', { class: 'seg-btn editor-seg', style: 'margin:0 12px 0 0' },
+        h('button', { title: 'A sound built from modules, played by this computer: opens the Sound Lab\'s Ask AI with this request', onclick: () => {
+          soundChannel?.postMessage({ type: 'lab-ask-ai', message: (document.getElementById('ai-input')?.value || '').trim() });
+          parent.postMessage({ type: 'switch-view', view: 'lab' }, location.origin);
+        } }, 'Ostinato Synth'),
+        h('button', { class: 'on', 'aria-pressed': 'true' }, 'microKORG XL')),
       h('span', { class: 'view-note', style: 'margin:0' }, 'AI: ', h('strong', {}, ai.provider || '…')),
       h('button', { class: 'small ghost', onclick: () => { aiSet.open = !aiSet.open; if (aiSet.open) loadAiSettings(); render(); } }, '⚙ AI settings')),
     aiSet.open ? aiSettingsPanel() : null,
@@ -1943,6 +1986,7 @@ function init() {
   $('#midi-in').addEventListener('change', applyPorts);
   $('#midi-out').addEventListener('change', applyPorts);
   $('#btn-connect').addEventListener('click', () => findSynth());
+  $('#btn-browse').addEventListener('click', e => browseSounds(e.currentTarget));
   $('#btn-get').addEventListener('click', getFromSynth);
   $('#btn-send').addEventListener('click', () => { sendProgram(); });
   $('#btn-write').addEventListener('click', writeToSlot);

@@ -8,8 +8,11 @@
 import { storage } from './storage.js';
 import { STATIC } from './mode.js';
 
-export async function exportBundle() {
-  const [songs, instruments, patterns, clips] = await Promise.all(['sequences', 'instruments', 'patterns', 'clips'].map(k => storage.list(k).catch(() => [])));
+// only: export just these files ({ sequences, instruments, patterns, clips, audio }: lists of file
+// names, from the Library's selection); without it, everything.
+export async function exportBundle({ only = null } = {}) {
+  const pick = (kind, list) => (only ? list.filter(x => only[kind]?.includes(x.file)) : list);
+  const [songs, instruments, patterns, clips] = await Promise.all(['sequences', 'instruments', 'patterns', 'clips'].map(k => storage.list(k).then(l => pick(k, l)).catch(() => [])));
   const bundle = {
     format: 'mkxl-bundle', version: 1, created: new Date().toISOString(), from: STATIC ? 'travel' : 'home',
     sequences: await Promise.all(songs.map(s => storage.get('sequences', s.file))),
@@ -17,9 +20,9 @@ export async function exportBundle() {
     patterns: patterns.map(({ id, file, source, ...p }) => p),
     clips: clips.map(({ file, ...c }) => c),
   };
-  bundle.audio = await recordingsFor(bundle);
+  bundle.audio = await recordingsFor(bundle, only?.audio || []);
   const d = new Date(), p = n => String(n).padStart(2, '0');
-  const name = `Music ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}${p(d.getMinutes())}.json`;
+  const name = `${only ? 'Selection' : 'Music'} ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}${p(d.getMinutes())}.json`;
   const url = URL.createObjectURL(new Blob([JSON.stringify(bundle)], { type: 'application/json' }));
   Object.assign(document.createElement('a'), { href: url, download: name }).click();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
@@ -78,9 +81,9 @@ function strings(v, out = new Set()) {
 }
 // The recordings the bundle's songs, sounds and clips use: [{ file, size, data (base64 WAV) }].
 // Factory samples ship with the app and aren't included.
-async function recordingsFor(bundle) {
+async function recordingsFor(bundle, extra = []) {
   const all = await storage.list('audio').catch(() => []);
-  const used = strings([bundle.sequences, bundle.instruments, bundle.clips]);
+  const used = strings([bundle.sequences, bundle.instruments, bundle.clips, extra]);
   const out = [];
   for (const r of all.filter(r => used.has(r.file))) {
     try { out.push({ file: r.file, size: r.size, data: toBase64(await (await storage.get('audio', r.file)).arrayBuffer()) }); } catch { /* unreadable: left out */ }

@@ -7,7 +7,8 @@
 //   jam    { name, bpm, click, quantize, fit: 'longest' | 'played', layers: [layer], moments: [moment] }
 //   layer  { name, sound: { kind: 'lab', name, patch }, level: 0–1, muted, loops: [loop] }
 //   loop   { offset, length, q?, notes: [{ pos, raw?, len, note, vel, mute? }] }   ticks; newest loop last (q, raw: see timing)
-//   moment { layers: [{ loops, muted }] }      a saved state of every layer's loops, to come back to
+//   moment { name?, layers: [{ loops, muted }] }  a saved state of every layer's loops, to come back to
+//                                              (name: from a song's section, or given in the page)
 //
 // A loop's note sounds at clock ticks offset + pos + k·length, so loops recorded at different times
 // keep the phase they were played in, also after Stop and Play (the clock starts again at 0).
@@ -34,19 +35,64 @@ export function fitTempo(ms) {
   return { bpm: Math.round(beats * 60000 / ms * 10) / 10, beats };
 }
 
-// The press is never exactly on the beat, and the first loop's length sets the tempo and the grid
-// everything after is measured against. So the length is nudged, by up to 6% either way, to the one
-// that puts the notes' starts closest to sixteenths: your playing says where the loop ends better
-// than one key press does. times: note starts in ms from the first; ms: first note to the press.
-// Left alone when there are few notes or no length fits clearly better (free playing).
-export function fitLength(times, ms) {
+// A first loop's length, from the playing as a whole. It sets the tempo and the grid everything
+// after is measured against. The first note is the one, exactly (the user's rule: nothing comes
+// before it, so it can't be early or late); the notes after it and the press say how long the loop
+// is. The press alone doesn't: a little late or early it sets a tempo the notes don't sit on, and
+// straight after the last hit it is an eighth early (12% out). So this looks for the grid, starting
+// at the first note, that the other notes sit on: every length from 16% shorter than
+// first-note-to-press to 16% longer, taking the one they fit best, leaning towards the press. The
+// grid is sixteenths and eighth triplets. times: note starts in ms from the first (so times[0] is
+// 0); ms: first note to the press. Returns the length in ms; free playing (nothing fits well)
+// keeps ms.
+export function fitFirst(times, ms) {
   if (times.length < 3) return ms;
-  const { beats } = fitTempo(ms);
-  const err = d => { const step = d / (beats * 4); return times.reduce((n, t) => n + Math.abs(t / step - Math.round(t / step)), 0) / times.length; };
-  let best = ms, bestErr = err(ms);
-  const was = bestErr;
-  for (let k = -30; k <= 30; k++) { const d = ms * (1 + k * 0.002), e = err(d) + Math.abs(k) * 0.0004; if (e < bestErr) { best = d; bestErr = e; } }
-  return bestErr < 0.1 && bestErr < was * 0.75 ? best : ms;
+  // How far a time is from the line it most likely belongs to, in sixteenths (signed), and what
+  // that line costs: playing falls on beats and eighths far more often than on the sixteenths
+  // between or on triplets, and without this a wrong length whose sixteenths happen to pass under
+  // the notes (four kicks as steps 0, 5, 10, 15 of a loop a fifth too short) fits as well as the right one.
+  const line = x => {
+    const n = Math.round(x), a = x - n, costA = n % 4 === 0 ? 0 : n % 2 === 0 ? 0.03 : 0.09;
+    const t = x * 0.75, m = Math.round(t), b = (t - m) / 0.75, costB = m % 3 === 0 ? 0 : 0.11;
+    return Math.abs(a) + costA <= Math.abs(b) + costB ? [a, costA] : [b, costB];
+  };
+  const off = x => line(x)[0];
+  const score = d => {
+    const step = d / (fitTempo(d).beats * 4);
+    let err = 0, cost = 0;
+    for (const t of times) { const [o, c] = line(t / step); err += Math.abs(o); cost += c; }
+    return { err: err / times.length, weak: cost / times.length };
+  };
+  // Near the press (6% either way) a fair fit is enough. Further out (to 16%: a press straight
+  // after the last hit is an eighth early) the notes must say so plainly: six or more of them, a
+  // close fit, and a much better one than anything near the press. Freely played notes sit about
+  // as well on any grid, and a phrase must not lose its end to one found by chance.
+  let near = null, far = null;
+  for (let k = -80; k <= 80; k++) {
+    const d = ms * (1 + k * 0.002);
+    if (d < 400) continue;
+    const s = score(d), c = { ...s, dur: d, cost: s.err + s.weak + Math.abs(k) * 0.001 }; // the press pulls: a tenth out costs as much as notes a tenth of a step off
+    if (Math.abs(k) <= 30) { if (!near || c.cost < near.cost) near = c; } else if (!far || c.cost < far.cost) far = c;
+  }
+  const best = far && times.length >= 6 && far.err < 0.12 && near && far.err + far.weak < 0.55 * (near.err + near.weak) ? far : near && near.err < 0.16 ? near : null;
+  if (!best) return ms;
+  // Settle the length on those lines. One note well off its line (often the first) would tilt a
+  // least-squares fit, so the step is the middle one of every pair of notes' own answers
+  // (Theil-Sen). The press is one more sighting of the grid (the loop's end), used when it's near
+  // where the notes put the end.
+  const beats = fitTempo(best.dur).beats, median = v => { v.sort((x, y) => x - y); return v.length % 2 ? v[(v.length - 1) / 2] : (v[v.length / 2 - 1] + v[v.length / 2]) / 2; };
+  let step = best.dur / (beats * 4);
+  for (let pass = 0; pass < 2; pass++) {
+    const pts = times.map(t => { const x = t / step; return [x - off(x), t]; });
+    if (Math.abs(ms / step - beats * 4) < 0.6) pts.push([beats * 4, ms]);
+    const slopes = [];
+    for (let a = 0; a < pts.length; a++) for (let b = a + 1; b < pts.length; b++) if (pts[b][0] - pts[a][0] >= 2) slopes.push((pts[b][1] - pts[a][1]) / (pts[b][0] - pts[a][0]));
+    if (!slopes.length) break;
+    const slope = median(slopes);
+    if (!(Math.abs(slope / step - 1) < 0.05)) break;
+    step = slope;
+  }
+  return step * beats * 4;
 }
 
 // With the clock running, a loop covers whole bars: from the bar line nearest its first note to the
@@ -166,7 +212,8 @@ export const loopBars = loop => { const b = loop.length / BAR; return Number.isI
 // ---- moments ----
 
 export const snapshot = jam => ({ layers: jam.layers.map(l => ({ loops: copy(l.loops), muted: !!l.muted })) });
-export const sameMoment = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+// The same loops and mutes (a moment's name doesn't count).
+export const sameMoment = (a, b) => JSON.stringify(a.layers) === JSON.stringify(b.layers);
 // Which saved moment the jam is in now (-1: none, i.e. changed since).
 export const momentIndex = jam => { const now = snapshot(jam); return jam.moments.findIndex(m => sameMoment(m, now)); };
 export function applyMoment(jam, m) {
@@ -202,7 +249,7 @@ const cleanLoop = raw => {
   const loop = { offset: ((Math.round(num(raw.offset, 0)) % length) + length) % length, length, notes };
   return raw.q ? requantize(loop, raw.q) : loop; // loops from before timing was kept stay as they are
 };
-const cleanLoops = raw => (Array.isArray(raw) ? raw : []).map(cleanLoop).filter(Boolean).slice(-MAX_LOOPS);
+export const cleanLoops = raw => (Array.isArray(raw) ? raw : []).map(cleanLoop).filter(Boolean).slice(-MAX_LOOPS);
 
 // A jam from anything saved (or nothing). cleanSound(sound) → a playable sound or null (the page
 // passes the Sound Lab's patch cleaner); layers without one are dropped.
@@ -217,7 +264,8 @@ export function cleanJam(raw, cleanSound = s => (s?.kind === 'lab' && s.patch ? 
     jam.layers.push({ name: String(l.name || sound.name || 'Layer').slice(0, 24), sound, level: clamp(num(l.level, 0.8), 0, 1), muted: !!l.muted, loops: cleanLoops(l.loops) });
   });
   for (const m of (Array.isArray(raw?.moments) ? raw.moments : []).slice(0, MAX_MOMENTS)) {
-    const mom = { layers: kept.map(i => ({ loops: cleanLoops(m?.layers?.[i]?.loops), muted: !!m?.layers?.[i]?.muted })) };
+    const name = String(m?.name || '').trim().slice(0, 24);
+    const mom = { ...(name ? { name } : {}), layers: kept.map(i => ({ loops: cleanLoops(m?.layers?.[i]?.loops), muted: !!m?.layers?.[i]?.muted })) };
     if (!jam.moments.some(x => sameMoment(x, mom))) jam.moments.push(mom);
   }
   return jam;

@@ -3,8 +3,10 @@
 // Make it (written at once by rules, seq/starter.js), Write it with AI (serve.py /api/song, about a
 // minute), I'm feeling lucky (a random genre and line-up, made at once) or an empty song.
 //
-//   openNewSong({ dirty(), songName(), save(), load(song), empty(), toast(text, kind), ai() })
+//   openNewSong({ dirty(), songName(), save(), load(song), empty(), toast(text, kind), ai(), welcome? })
 //     ai(): { available, problem }      load(song): opens it as a new, unsaved song
+//     welcome: the first-run version (someone new): only the kinds of music, and a click makes the
+//     song at once; Look around first closes it.
 import * as M from './model.js';
 import { synthSounds } from '../core/catalog.js';
 import { COLLECTIONS } from '../lab/sounds.js';
@@ -33,7 +35,7 @@ export async function openNewSong(env) {
   const el = document.createElement('div');
   el.className = 'ns-back';
   document.body.append(el);
-  st = { el, env, sounds: null, genre: null, rows: [], message: '', busy: false, error: '', example: EXAMPLES[Math.floor(Math.random() * EXAMPLES.length)] };
+  st = { el, env, welcome: !!env.welcome, sounds: null, genre: null, rows: [], message: '', busy: false, error: '', example: EXAMPLES[Math.floor(Math.random() * EXAMPLES.length)] };
   render();
   const entries = await synthSounds();
   if (!st || st.el !== el) return;
@@ -48,12 +50,29 @@ function setGenre(id) {
   render();
 }
 
+// First run: what Ostinato is in a line, then the kinds of music; one click makes a song.
+function renderWelcome() {
+  const loading = !st.sounds;
+  st.el.innerHTML = `<div class="ns ns-welcome" role="dialog" aria-label="Welcome">
+    <div class="ns-head"><b>Welcome to Ostinato</b><span class="spacer"></span><button class="ghost small" data-ns="close" title="Close (Esc)">✕</button></div>
+    <p class="ns-lead">Make music by playing: pick a kind of music and a song starts playing. Play along on your keyboard (or the computer's, A–K), press <b>Loop</b>, and what you played repeats. Build it up from there.</p>
+    <h4>What kind of music?</h4>
+    <div class="ns-genres">
+      ${GENRES.map(x => `<button class="ns-genre" data-genre="${x.id}" ${loading ? 'disabled' : ''} title="${esc(x.hint)}"><b>${esc(x.name)}</b><span>${x.mood.bpm[0]}–${x.mood.bpm[1]} bpm</span></button>`).join('')}
+      <button class="ns-genre" data-ns="lucky" ${loading ? 'disabled' : ''} title="Any kind of music, chosen for you"><b>Surprise me</b><span>any</span></button>
+    </div>
+    <div class="ns-foot"><span class="hint">${loading ? 'Loading sounds…' : 'You can change everything afterwards, or start another with New song….'}</span><span class="spacer"></span>
+      <button class="ghost" data-ns="close" title="Close this and look at the Demo song">Look around first</button></div>
+  </div>`;
+}
+
 function render() {
+  if (st.welcome) { renderWelcome(); return; }
   const { el, env } = st, g = st.genre, ai = env.ai(), loading = !st.sounds;
   const keep = el.querySelector('#ns-text'), had = keep && document.activeElement === keep ? keep.selectionStart : null;
   el.innerHTML = `<div class="ns" role="dialog" aria-label="New song">
     <div class="ns-head"><b>New song</b><span class="spacer"></span><button class="ghost small" data-ns="close" title="Close (Esc)">✕</button></div>
-    ${env.dirty() ? `<div class="ns-warn"><span><b>${esc(env.songName())}</b> has unsaved changes. A new song replaces it.</span><button class="small" data-ns="save">Save it first</button></div>` : ''}
+    ${env.dirty() ? `<div class="ns-warn"><span><b>${esc(env.songName())}</b> has unsaved changes. A new song takes its place; Undo brings it back.</span><button class="small" data-ns="save">Save it first</button></div>` : ''}
     <h4>1 · What kind of music</h4>
     <div class="ns-genres">
       <button class="ns-genre${g ? '' : ' on'}" data-genre="" title="No genre: drums, bass, chords and a lead, and a feel chosen from the sounds"><b>Any</b><span>you choose</span></button>
@@ -88,10 +107,10 @@ function render() {
 const titleFor = () => `${st.genre ? st.genre.name : 'New'} sketch`;
 function makeNow() {
   const made = starterSong({ title: titleFor(), mood: st.genre?.mood || null, sounds: st.rows.map(r => ({ name: r.sound.name, type: r.sound.type, patch: r.sound.patch, role: r.role })) });
-  const { env } = st, kind = st.genre ? `${st.genre.name}: ` : '';
+  const { env, welcome } = st, kind = st.genre ? `${st.genre.name}: ` : '';
   closeNewSong();
   env.load(made.song);
-  env.toast(`${kind}${made.song.tracks.length} tracks, ${made.song.bpm} bpm, ${made.key}, chords ${made.chords}. Play runs the sections; every part can be changed.`, 'ok');
+  if (!welcome) env.toast(`${kind}${made.song.tracks.length} tracks, ${made.song.bpm} bpm, ${made.key}, chords ${made.chords}. Play runs the sections; every part can be changed.`, 'ok');
 }
 
 async function makeWithAi() {
@@ -149,7 +168,12 @@ addEventListener('click', async e => {
   if (e.target === st.el && !st.busy) { closeNewSong(); return; } // the dimmed page round the dialog
   const b = e.target.closest('button');
   if (!b) return;
-  if (b.dataset.genre !== undefined) { if (!st.busy && st.sounds) setGenre(b.dataset.genre); return; }
+  if (b.dataset.genre !== undefined) {
+    if (st.busy || !st.sounds) return;
+    setGenre(b.dataset.genre);
+    if (st.welcome) makeNow(); // first run: the kind of music is all it asks
+    return;
+  }
   const i = +b.closest('.ns-row')?.dataset.i, taken = st.rows.map(r => r.sound.name);
   switch (b.dataset.ns) {
     case 'close': closeNewSong(); break;

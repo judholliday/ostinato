@@ -94,4 +94,6 @@ window.fakeSynth = {
   // Simulate playing the keyboard: velocity 0 releases the key. pedal(true/false) is the damper.
   key(note, vel = 100) { input.deliver(Uint8Array.from(vel ? [0x90 | ch, note, vel] : [0x80 | ch, note, 0])); },
   pedal(down) { input.deliver(Uint8Array.from([0xb0 | ch, 64, down ? 127 : 0])); },
+  // A knob: control change `cc` to `value` (0-127).
+  cc(cc, value) { input.deliver(Uint8Array.from([0xb0 | ch, cc, value])); },
 };

@@ -53,6 +53,21 @@ if (p.AI / 'preset-index.md').exists():
     assert p.get_preset('NO SUCH THING').startswith('No preset named')
     assert p.run_tool('search_presets', {'query': 'pad'}).count('\n') > 3
 
+# The Sound Lab AI's answer: the schema is built from ai/lab/enums.json (made by build_lab_prompt.mjs).
+enums, problem = serve.ensure_lab_prompt()
+if enums:
+    lab = serve.lab_schema(2, enums)
+    one = {'name': 'Test', 'type': 'Pad', 'about': '', 'summary': 'x', 'voices': 8, 'volume': 0.7, 'play': 'poly', 'glide': 0,
+           'arp': {'mode': 'off', 'rate': '1/8', 'octaves': 1, 'gate': 50, 'latch': False},
+           'modules': [{'id': 'osc1', 'type': 'osc', 'params': [{'key': 'wave', 'value': 'saw'}]}, {'id': 'amp1', 'type': 'amp', 'params': []}],
+           'audio': [{'from': 'osc1', 'to': 'amp1'}, {'from': 'amp1', 'to': 'out'}], 'mod': []}
+    assert p.check(lab, {'options': [one, one]}) == ''
+    assert 'should be one of' in p.check(lab, {'options': [one, {**one, 'modules': [{'id': 'r', 'type': 'rack', 'params': []}]}]})
+    strict = p.api_schema(lab)
+    assert strict['properties']['options']['items']['additionalProperties'] is False
+else:
+    print(f'(Sound Lab AI schema not checked: {problem})')
+
 # Settings never expose keys.
 pub = p.public_settings()
 assert 'api_key' not in json.dumps(pub)

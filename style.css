@@ -633,8 +633,42 @@ p.set-hint { grid-column: auto; }
 .xfer-msg { min-height: 1.2em; }
 .xfer-msg.ok { color: var(--ok); }
 .xfer-msg.err { color: var(--err); }
+/* Tips (js/core/tips.js): with Show tips off, each explaining sentence is a ? showing its text on hover or click */
+.tips-off .tip { display: inline-flex !important; align-items: center; justify-content: center; position: relative; flex: none !important; width: 18px !important; height: 18px; min-width: 18px !important; max-width: 18px; padding: 0 !important; margin: 0 4px !important;
+  border: 1px solid var(--line); border-radius: 50%; font-size: 0 !important; line-height: 0; color: transparent !important; vertical-align: middle; cursor: help; overflow: visible; white-space: normal; background: none; }
+.tips-off .tip * { display: none !important; }
+.tips-off .tip::before { content: '?'; font: 600 11px/1 var(--display, inherit); color: var(--muted); text-transform: none; }
+.tips-off .tip:hover, .tips-off .tip:focus { border-color: var(--muted); outline: none; }
+.tip-pop { position: fixed; z-index: 1000; max-width: min(360px, calc(100vw - 16px)); padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel); color: var(--text); box-shadow: 0 8px 24px rgba(0, 0, 0, .3); font: 400 13px/1.45 var(--display, inherit); pointer-events: none; }
+/* Setup (js/core/setup.js): the keyboard you play on every tab, the knobs */
+.setup-btn { margin-left: 6px; padding: 4px 10px; font-size: 13px; display: inline-flex; align-items: center; gap: 6px; max-width: 260px; }
+.setup-btn .setup-keys { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.setup-btn.fix { border-color: var(--warn); color: var(--warn); }
+.setup-btn .keys-led::before, .setup-dialog .keys-led::before { content: '●'; }
+.setup-btn .keys-led, .setup-dialog .keys-led { font-style: normal; color: var(--line); font-size: 13px; transition: color .3s; }
+.setup-btn .keys-led.ok, .setup-dialog .keys-led.ok { color: var(--ok); transition: none; }
+.setup-btn .keys-led.other, .setup-dialog .keys-led.other { color: var(--warn); transition: none; }
+.setup-dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; width: min(520px, 92vw); box-shadow: 0 12px 40px rgba(0, 0, 0, .4); }
+.setup-dialog::backdrop { background: rgba(0, 0, 0, .45); }
+.setup-dialog h3 { margin: 0 0 6px; }
+.setup-dialog h4 { margin: 0 0 2px; font-size: 14px; }
+.setup-dialog section { padding: 10px 0; border-top: 1px solid var(--line); }
+.setup-dialog .hint { margin: 2px 0 8px; font-size: 13px; line-height: 1.4; color: var(--muted); }
+.setup-row { display: flex; align-items: center; gap: 8px; }
+.setup-row select { flex: 1; max-width: 360px; }
+.setup-range { min-width: 6em; text-align: center; font-variant-numeric: tabular-nums; }
+.setup-other { color: var(--warn); font-size: 13px; margin: 8px 0 0; }
+.setup-knobs { display: flex; gap: 16px; flex-wrap: wrap; }
+.setup-knobs label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.setup-clock { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.setup-clock label { display: inline-flex; align-items: center; gap: 6px; }
+.setup-foot { display: flex; justify-content: flex-end; margin-top: 10px; }
 .nav-badge { display: inline-block; margin-left: 6px; min-width: 16px; padding: 0 4px; border-radius: 8px; background: var(--err); color: #fff; font-size: 11px; line-height: 16px; text-align: center; }
 .nav-badge[hidden] { display: none; }
+.recent-btn { display: inline-flex; align-items: center; gap: 5px; }
+.recent-btn svg { width: 14px; height: 14px; color: var(--err); }
+.recent-btn.on { border-color: var(--accent); background: var(--accent-soft); }
 
 /* The sound picker (core/soundpicker.js) */
 .sound-picker { position: fixed; z-index: 50; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; background: var(--panel);
@@ -669,6 +703,25 @@ p.set-hint { grid-column: auto; }
 .sp-row.on { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); font-weight: 600; }
 .sp-row.silent .nm { color: var(--muted); }
 .sp-empty { padding: 6px 0; }
+.sp-row { cursor: pointer; align-items: center; }
+.sp-star { flex: none; width: 14px; font-size: 12px; color: var(--muted); opacity: 0; text-align: center; }
+.sp-row:hover .sp-star, .sp-star.on, .sp-row.on .sp-star { opacity: 1; }
+.sp-star.on { color: var(--accent); }
+.sp-star:hover { color: var(--accent); }
+.sp-act { flex: none; font-size: 12px; color: var(--muted); padding: 0 4px; border-radius: 4px; opacity: 0; }
+.sp-row:hover .sp-act { opacity: 1; }
+.sp-act:hover { color: var(--text); background: var(--panel); }
+.sp-extra { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; }
+.sp-extra:empty { display: none; }
+.sound-picker.wide .sp-grid { grid-template-columns: 1fr; }
+.sound-picker.wide .sp-row .nm { flex: 0 0 200px; min-width: 0; }
+.sound-picker.wide .sp-row .note { flex: 1 1 auto; }
+.sound-picker.wide .sp-extra { flex: 0 0 220px; }
+.sp-extra .mini { width: 100%; }
+.sp-foot { display: flex; flex-direction: column; gap: 6px; }
+.sound-picker.fit .sp-body { flex: 0 1 auto; min-height: 120px; }
+.sound-picker.fit .sp-list { max-height: 440px; }
+.sp-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; }
 .sp-foot { font-size: 11px; margin: 0; }
 /* A narrow window: the left side becomes rows of tiles across the top. */
 .sound-picker.narrow .sp-body { flex-direction: column; }
@@ -690,3 +743,13 @@ p.set-hint { grid-column: auto; }
 .spectro-foot { margin-top: 8px; }
 .spectro-note { font-size: 12px; color: var(--ok); }
 .spectro-note.err, .spectro .err { color: var(--err); }
+
+/* Sounds: which instrument's editor (the Sound Lab or the microKORG XL's), beside the view tabs. */
+.editor-seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; margin-left: 8px; flex: none; }
+.editor-seg button { border: 0; border-radius: 0; background: transparent; padding: 3px 10px; font-size: 12px; white-space: nowrap; }
+.editor-seg button.on { background: var(--accent); color: #fff; }
+
+/* The XL editor's connection: folded away (Setup shows whether it's connected). */
+.xl-conn { padding: 6px 20px; border-bottom: 1px solid var(--line); background: var(--panel); font-size: 13px; }
+.xl-conn summary { cursor: pointer; display: flex; align-items: center; gap: 8px; color: var(--muted); }
+.xl-conn[open] .midi-setup { margin-top: 8px; }

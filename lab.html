@@ -19,10 +19,8 @@
       <nav class="app-nav" aria-label="Switch view" data-page="lab"></nav>
     </div>
     <span class="spacer"></span>
-    <label class="field" title="The keyboard or controller that plays the Lab instrument (e.g. your MPK mini)">MIDI in <select id="keys-in"></select>
-      <span id="keys-led" class="keys-led">●</span></label>
     <span id="audio-delay" class="status-pill" hidden></span>
-    <button id="learn" class="ghost" title="Map a knob on your controller to a setting: click this, click a setting's slider, then turn the knob"><span data-icon="knob"></span> Learn knob</button>
+    <button id="learn" class="ghost" title="Map a knob on your controller to a setting: click this, click a setting's slider, then turn the knob. Shortcut: point at a slider (or Tone, Mood, Shape), press Q, turn the knob"><span data-icon="knob"></span> Learn knob</button>
     <button id="panic" class="ghost" title="Silence every note">Silence</button>
     <span id="audio-status" class="status-pill warn" title="Browsers only start sound after a click">Click to enable sound</span>
   </header>
@@ -30,7 +28,6 @@
   <div class="lab-layout" id="lab-layout">
   <aside id="library" class="library" aria-label="Sound library">
     <div id="link-bar" class="link-bar" hidden></div>
-    <div id="unsaved-bar" class="link-bar unsaved-bar" hidden></div>
     <div class="lib-head">
       <b title="Ostinato Synth sounds: the factory ones and yours">Sounds</b><span id="lib-count" class="hint"></span><span class="spacer"></span>
       <button class="small" id="lib-browse" title="Browse every sound in a big panel: a tile for each type and collection, the sounds in a grid">Browse…</button>
@@ -53,6 +50,8 @@
     <label class="field" title="The kind of sound: the library groups sounds by it">Type <select id="inst-type"></select></label>
     <span id="origin" class="hint"></span>
     <span id="dirty" class="dirty" hidden>unsaved</span>
+    <button id="revert" class="ghost small" hidden title="Go back to the saved version of this sound (what you have now stays one Undo away)">Revert</button>
+    <button id="ask-ai" class="ghost" title="Describe a sound and the AI builds it, or ask it to change this one">✦ Ask AI</button>
     <button id="save" class="accent" title="Save to My Sounds (data/instruments/, ⌘S)">Save</button>
     <button id="delete" class="ghost" title="Remove it from My Sounds (moved to data/instruments/deleted/)">Delete</button>
     <span class="coll-wrap"><button id="coll-btn" class="ghost small" title="Put this sound in your collections (groups of sounds that work together), or take it out">☆ Collections</button>
@@ -77,7 +76,7 @@
     <div id="notes" class="lab-notes" hidden></div>
     <h2 class="section-head"><button class="ghost collapse" id="view-col" title="Show or hide the patch diagram">▾</button> Patch
       <button class="small add-btn" data-picker title="Add a module">+ Add module</button>
-      <span class="hint plain">Drag from a module's dot to another module to connect them. Click a cable to change or remove it, or a module to find its settings.</span></h2>
+      <span class="hint plain tip">Drag from a module's dot to another module to connect them. Click a cable to change or remove it, or a module to find its settings.</span></h2>
     <div id="patch-view" class="patch-view"></div>
     <div id="scope" class="scope">
       <div class="scope-pane"><span class="scope-h">Output wave</span><canvas id="scope-wave"></canvas>
@@ -85,25 +84,25 @@
       <div class="scope-pane"><span class="scope-h">Spectrum <span class="hint" id="spec-hint">bass to treble</span></span>
         <span class="seg-btn spec-mode"><button data-spec="now" title="How loud each frequency is right now">Now</button><button data-spec="time" title="A spectrogram: time left to right, frequency bottom to top, brighter = louder">Over time</button></span><canvas id="scope-spec"></canvas></div>
     </div>
-    <h2 class="section-head">Macros <span class="hint plain">Three controls every sound has, so the same knobs on your controller work on all of them. Each moves one or more of the settings below.</span></h2>
+    <h2 class="section-head">Macros <span class="hint plain tip">Three controls every sound has, so the same knobs on your controller work on all of them. Each moves one or more of the settings below.</span></h2>
     <div id="macros" class="macros"></div>
     <h2 class="section-head">Modules</h2>
     <div id="modules" class="modules"></div>
     <div class="add-row">
       <button class="small add-btn" data-picker title="Add a module">+ Add module</button>
       <button class="small ghost" id="save-rack" hidden title="Save this sound's effects, in order, as a rack you can add to any sound as one module">Save effects as rack…</button>
-      <span class="hint">Audio flows from each module to the ones listed under <b>Audio to</b>, and finally to the output. Envelopes, LFOs, velocity and the mod wheel move other settings through <b>Modulates</b>.</span>
+      <span class="hint tip">Audio flows from each module to the ones listed under <b>Audio to</b>, and finally to the output. Envelopes, LFOs, velocity and the mod wheel move other settings through <b>Modulates</b>.</span>
     </div>
 
     <div class="lab-keys">
       <div class="kbd-row">
         <div class="oct"><button class="small" id="oct-up">Oct +</button><button class="small" id="oct-down">Oct −</button></div>
         <div class="kbd" id="kbd"></div>
-        <span class="hint">Play with your controller, these keys, or your computer keyboard: <kbd>A</kbd>–<kbd>K</kbd> white keys,
+        <span class="hint tip">Play with your controller, these keys, or your computer keyboard: <kbd>A</kbd>–<kbd>K</kbd> white keys,
           <kbd>W</kbd> <kbd>E</kbd> <kbd>T</kbd> <kbd>Y</kbd> <kbd>U</kbd> black keys, <kbd>Z</kbd> <kbd>X</kbd> octave.</span>
       </div>
     </div>
-    <p class="help">Instruments you save here appear in the Sequencer: set a track's Out to <b>Computer</b> and pick the instrument as its Sound. Changes you make here are heard there straight away.</p>
+    <p class="help tip">Sounds you save here can play any track in Song: set the track's Out to <b>Computer</b> and pick the sound. Changes you make here are heard there straight away.</p>
   </main>
 
   </div>
