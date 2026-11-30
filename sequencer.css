@@ -513,11 +513,6 @@ button.fx-off { color: var(--muted, #888); text-decoration: line-through; }
 .inspector .editor .x { order: -1; margin-left: auto; }
 .ns-welcome .ns-lead { margin: 0 0 4px; font-size: 14px; line-height: 1.45; }
 
-/* Loop patterns: the sections aren't playing, so the timeline is dimmed under a line saying what is */
-.loop-note { margin: 4px 0 8px; padding: 8px 12px; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--pri); font-size: 13px; }
-#song.loop-mode .timeline-wrap { opacity: .45; }
-#song.loop-mode .timeline-wrap:hover { opacity: .8; }
-
 /* Takes of a repeating section (the panel beside Arrange) */
 .takes .take-row { display: flex; flex-wrap: wrap; gap: 4px; }
 .takes .take { min-width: 30px; padding: 3px 6px; font-variant-numeric: tabular-nums; }
@@ -602,3 +597,4 @@ button.fx-off { color: var(--muted, #888); text-decoration: line-through; }
 .mixer .strip.bus .bus-name { flex: 1; min-width: 0; font: inherit; font-weight: 600; background: none; border: 0; border-bottom: 1px dashed var(--line); color: inherit; padding: 0; }
 .mixer .strip.bus .bus-tracks { font-size: 11px; }
 .mixer .strip.add-bus { flex-basis: 70px; justify-content: center; align-items: center; background: none; border-style: dashed; }
+.pool .pool-empty { color: var(--warn, #c77700); font-weight: 600; }

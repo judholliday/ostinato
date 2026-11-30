@@ -115,7 +115,9 @@ const LEGACY = ['mkxl.rec.capture', 'mkxl.rec.ranges', 'mkxl.rec.sounds', 'mkxl.
   const legacy = events === null;
   if (legacy) {
     const old = localStorage.getItem('mkxl.seq.capture');
-    events = store.get('capture', null) ?? (old ? JSON.parse(old) : []);
+    let parsed = [];
+    try { parsed = old ? JSON.parse(old) : []; } catch { parsed = []; } // a damaged old copy is left behind
+    events = store.get('capture', null) ?? parsed;
     ranges = store.get('ranges', []); sounds = store.get('sounds', {}); log = store.get('soundlog', []);
   }
   ranges = ranges.map(r => ({ ...r, end: r.end ?? Infinity }));

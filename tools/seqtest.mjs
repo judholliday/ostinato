@@ -2,7 +2,7 @@
 // (also run by tools/selftest.mjs)
 import assert from 'node:assert/strict';
 import { autoValue, normalizeSong, newSong, newTrack, putStep, removeStep, stepAt, coverMap, maxLen, noteSteps, rollNotes, setRollNotes, mapNotes,
-  poolOrder, inScale, snapToScale, addTrack, removeTrack, copyPattern, cleanPattern, guessRole, MAX_STEPS, laneValue } from '../js/seq/model.js';
+  poolOrder, poolFromPattern, writePool, inScale, snapToScale, addTrack, removeTrack, copyPattern, cleanPattern, guessRole, MAX_STEPS, laneValue } from '../js/seq/model.js';
 import { Engine } from '../js/seq/engine.js';
 import { cleanStrip, autoTargetOk, autoCC, COMPUTER } from '../js/seq/model.js';
 import { squeeze, stripFilters } from '../js/seq/mixer.js';
@@ -1223,5 +1223,19 @@ function run(song, { ms, mode = 'loop', pool = () => [] } = {}) {
   assert.ok(Math.abs(by[1].dB - 6) < 0.3, `bass ${by[1].dB}`);
   // Everything 10 dB quiet but in balance: nothing moves (the median keeps the level).
   assert.ok(proposeLevels(sg, [{ ti: 0, lufs: -24 }, { ti: 1, lufs: -25 }, { ti: 2, lufs: -32 }]).rows.every(r => r.dB === 0));
+}
+// Steps ⇄ Note pool keeps the notes: a pool from a pattern's notes; written back into empty steps.
+{
+  const t = newTrack('Keys');
+  t.patterns.A.steps = [{ i: 0, notes: [67], vel: 100, gate: 100, len: 1 }, { i: 4, notes: [60, 64], vel: 100, gate: 100, len: 1 }, { i: 8, notes: [67], vel: 100, gate: 100, len: 1 }];
+  assert.deepEqual(poolFromPattern(t.patterns.A), [60, 64, 67]);
+  t.pool.notes = [60, 64, 67]; t.pool.order = 'down';
+  t.patterns.B.steps = [{ i: 0, notes: [], vel: 100, gate: 100, len: 1 }, { i: 2, notes: [], vel: 100, gate: 100, len: 1 }, { i: 4, notes: [], vel: 100, gate: 100, len: 1 }, { i: 6, notes: [], vel: 100, gate: 100, len: 1 }];
+  assert.equal(writePool(t), 4, 'only the empty steps');
+  assert.deepEqual(t.patterns.B.steps.map(s => s.notes[0]), [67, 64, 60, 67]);
+  assert.deepEqual(t.patterns.A.steps[1].notes, [60, 64], 'written notes stay');
+  assert.deepEqual(newTrack('Pad').pool.notes, [], 'a new pool starts empty');
+  const old = normalizeSong({ tracks: [{ mode: 'steps', pool: { notes: [48, 51, 55] } }, { mode: 'pool', pool: { notes: [48, 51, 55] } }] });
+  assert.deepEqual(old.tracks.map(x => x.pool.notes), [[], [48, 51, 55]], 'the old default goes from Steps tracks only');
 }
 console.log('ok — sequencer model and engine');

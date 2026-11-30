@@ -1,7 +1,7 @@
 // The Lab page: build and play instruments made of modules (see patch.js), save them to
 // data/instruments/, and share them with the sequencer. No framework.
 import { icon as uiIcon } from '../core/icons.js';
-import { MODULES, MAX_MODULES, SOURCES, RACK_EFFECTS, MAX_RACK, cleanRack, rackOf, visibleParams, zoneFor, normalizePatch, audioModOk, copyPatch, defaultParams, newId, paramOf, formatValue, toSlider, fromSlider, defaultTarget, ARP_MODES, ARP_RATES, cleanArp, MACROS, MAX_MACRO_TARGETS, macrosOf, macroValue, setMacro, turnKnob, panelValue, setPanel, PANEL_KNOBS } from './patch.js';
+import { MODULES, prunePanel, MAX_MODULES, SOURCES, RACK_EFFECTS, MAX_RACK, cleanRack, rackOf, visibleParams, zoneFor, normalizePatch, audioModOk, copyPatch, defaultParams, newId, paramOf, formatValue, toSlider, fromSlider, defaultTarget, ARP_MODES, ARP_RATES, cleanArp, MACROS, MAX_MACRO_TARGETS, macrosOf, macroValue, setMacro, turnKnob, panelValue, setPanel, PANEL_KNOBS } from './patch.js';
 import { knobMap, setKnob, macroForCC, panelForCC, knobUsed, PANEL, knobCC, unusedKnobHint } from '../core/knobs.js';
 import { resolveKeysIn, onSetting } from '../core/settings.js';
 import { pushEdit, pushSwitch, step, unsavedText } from '../core/history.js';
@@ -12,7 +12,6 @@ import { attachBreed } from './breedui.js';
 import { FROM_LABEL } from '../core/editsound.js';
 import { LabSynth } from './engine.js';
 import { patchSVG, layout, shapePath, WAVE } from './patchview.js';
-import { portLabel } from '../core/midiports.js';
 import { storage, placeOf, stemOf, FACTORY_SAMPLES } from '../core/storage.js';
 import { STATIC } from '../core/mode.js';
 import { attachQwerty, qwertyBase, setQwertyBase } from '../core/qwerty.js';
@@ -135,6 +134,7 @@ function load(raw, file, isDirty = false, factory = null) {
   const was = patch?.name, kept = !!snapshot && !untouchedKid && pushSwitch(undoStack, redoStack, { ...current(), unsaved: dirty });
   bredSnapshot = null;
   bredOpen = false;
+  lastPush = 0; // the next edit is its own undo step
   const { patch: p, notes } = normalizePatch(raw);
   patch = p;
   fileName = file;
@@ -154,6 +154,7 @@ function restore(entry) {
   const json = typeof entry === 'string' ? entry : entry.doc;
   patch = normalizePatch(JSON.parse(json)).patch;
   snapshot = json;
+  lastPush = 0;
   if (typeof entry === 'string') dirty = true;
   else { ({ fileName, factoryName, dirty } = entry.meta); endLink(); }
   synth.setPatch(patch);
@@ -814,6 +815,7 @@ importInput.onchange = async () => {
   const m = modOf(f.id);
   if (!m) return;
   if (f.act === 'pad-file') { m.pads[selPad(m)][f.key] = saved; padChanged(m); setTimeout(() => hitPad(selPad(m)), 300); }
+  else if (f.act === 'rack-file') { m.rack.modules[+f.k].params[f.key] = saved; synth.setParam(m.id, `${f.k}.${f.key}`, saved); changed(); }
   else { m.params[f.key] = saved; synth.setPatch(patch); changed(); if ('root' in m.params) setRootFrom(m, saved); }
   renderModules();
 };
@@ -1477,6 +1479,7 @@ function removeModule(id) {
   patch.mod = patch.mod.filter(c => c.from !== id && !c.to.startsWith(`${id}.`));
   for (const [k, t] of Object.entries(patch.cc)) if (t.startsWith(`${id}.`)) delete patch.cc[k];
   dropMacroTargets(id);
+  prunePanel(patch);
   if (viewSel?.id === id) viewSel = null;
   changed({ rebuild: true });
   renderModules();
@@ -1628,6 +1631,7 @@ function routeClick(el) {
       return true;
     case 'm-del':
       patch.mod.splice(+el.dataset.i, 1);
+      prunePanel(patch);
       changed({ rebuild: true });
       renderModules();
       return true;
@@ -1760,10 +1764,11 @@ $('#modules').addEventListener('click', e => {
   // Learning: clicking a setting picks it as the target for the next knob turned.
   const row = e.target.closest('.prm[data-target]');
   if (macroPick && row) {
-    const [id, key] = row.dataset.target.split('.'), m = modOf(id), spec = paramOf(m.type, key), list = ownMacro(macroPick), now = m.params[key];
-    if (spec.rebuild) { toast('That setting rebuilds the sound when it changes, so a macro can\'t move it.'); return; }
-    if (list.some(t => t.to === row.dataset.target)) toast('That setting is already in this macro.');
+    const [id, key] = row.dataset.target.split('.'), m = modOf(id), spec = paramOf(m.type, key), now = m.params[key];
+    if (spec.rebuild) { toast('That setting rebuilds the sound when it changes, so a macro can\'t move it.'); macroPick = null; renderModules(); return; }
+    if ((macrosOf(patch)[macroPick] || []).some(t => t.to === row.dataset.target)) toast('That setting is already in this macro.');
     else {
+      const list = ownMacro(macroPick); // the macro becomes the sound's own only when something is added
       // From where it is now up to its top (or, already at the top, from its bottom): adjust with ⇤ now / now ⇥.
       list.push(now < spec.max ? { to: row.dataset.target, lo: now, hi: spec.max } : { to: row.dataset.target, lo: spec.min, hi: now });
       changed();
@@ -1787,7 +1792,7 @@ $('#modules').addEventListener('click', e => {
       renderModules();
       break;
     }
-    case 'import-audio': importFor = { act: el.dataset.for, id: el.dataset.id, key: el.dataset.key }; importInput.click(); break;
+    case 'import-audio': importFor = { act: el.dataset.for, id: el.dataset.id, k: el.dataset.k, key: el.dataset.key }; importInput.click(); break;
     case 'multi-import': multiFor = el.dataset.id; multiInput.click(); break;
     case 'pad': { const m = modOf(el.dataset.id); kitSel[m.id] = +el.dataset.n; renderModules(); hitPad(+el.dataset.n); break; }
     case 'pad-play': hitPad(selPad(modOf(el.dataset.id))); break;
@@ -2197,6 +2202,7 @@ $('#share-sound').onclick = async () => {
 async function openSharedSound(text) {
   try {
     const { data } = await decodeShare(text, 'sound');
+    endLink(); // a shared sound isn't the linked track's sound
     load(data, null, true); // says when what you had is one Undo away
     parent.postMessage({ type: 'switch-view', view: 'lab' }, location.origin);
     toast(`Opened "${patch.name}" from a link. It's your copy to change: Save keeps it in My Sounds.`, 'ok');
@@ -2279,7 +2285,7 @@ function onCC(cc, v) {
   // The sound's panel knob, else a macro's knob (both set once for every sound, core/knobs.js),
   // else a setting this sound learned.
   const list = turnKnob(patch, cc, v, macroForCC, panelForCC);
-  if (list) applyChanges(list);
+  if (list) { if (list.length) applyChanges(list); } // [] = the knob's first touch: only noted where it is
   else if (cc !== 1 && !knobUsed(patch, cc)) { const hint = unusedKnobHint(cc, 'in Macros (or press Q over a setting)'); if (hint) toast(hint); }
 }
 
@@ -2343,7 +2349,7 @@ document.addEventListener('keydown', e => {
   if (e.target.closest?.('input:not([type=range]), select, textarea')) return;
   if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
   if (mod || e.altKey || e.repeat) return;
-  if ((e.key === 'Delete' || e.key === 'Backspace') && viewSel) { e.preventDefault(); deleteSelected(); return; }
+  if ((e.key === 'Delete' || e.key === 'Backspace') && viewSel && !e.target.matches?.('input[type=range]')) { e.preventDefault(); deleteSelected(); return; }
   if (e.code === 'KeyQ') { e.preventDefault(); learnUnderPointer(); return; }
   if (e.key === 'Escape' && (learn || knobLearn)) { learn = false; learnTarget = null; knobLearn = null; toast('Stopped learning a knob.'); renderModules(); return; }
   if (e.key === 'Escape' && viewSel) { viewSel = null; renderView(); return; }

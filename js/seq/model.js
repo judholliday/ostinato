@@ -161,7 +161,7 @@ export function newTrack(index = 0, fields = {}) {
     name: `Track ${index + 1}`, out: COMPUTER, ch: 2, voice: VOICES[index % VOICES.length],
     mode: 'steps', rate: '1/16', pattern: 'A', mute: false, solo: false, vol: 100, pan: 0, reverb: 0, delay: 0, duck: 0, sidechain: false,
     sound: null, program: null, inst: null, fx: null, strip: null, feel: null, follow: null,
-    pool: { notes: [48, 51, 55], order: 'up', latch: true },
+    pool: { notes: [], order: 'up', latch: true },
     patterns: Object.fromEntries(PATTERNS.map(p => [p, newPattern()])),
     ...fields,
   };
@@ -209,7 +209,7 @@ export function cleanMix(m) {
   const delay = { mode: dMode, sync: syncs.includes(m?.delay?.sync) ? m.delay.sync : '1/8.', feedback: clampF(m?.delay?.feedback, 0, 0.9, 0.35), tone: clamp(m?.delay?.tone, 500, 16000, 4000) };
   return {
     reverb: cleanSharedFx("reverb", m?.reverb, reverb),
-    delay: dMode === 'echo' ? delay : { ...cleanSharedFx("delay", m?.delay, delay), feedback: Math.min(0.9, cleanSharedFx("delay", m?.delay, delay).feedback) },
+    delay: dMode === 'echo' ? delay : (d => ({ ...d, feedback: Math.min(0.9, d.feedback) }))(cleanSharedFx('delay', m?.delay, delay)),
     release: clampF(m?.release, 0.03, 1, 0.18),
   };
 }
@@ -240,7 +240,7 @@ export function normalizeSong(raw) {
   return {
     format: FORMAT, version: VERSION,
     name: String(raw.name ?? 'Untitled').slice(0, 60) || 'Untitled',
-    bpm: Number.isFinite(+raw.bpm) ? Math.min(300, Math.max(20, Math.round(+raw.bpm * 10) / 10)) : 120, // tenths: a first loop in the Jam view sets it from your playing
+    bpm: raw.bpm != null && raw.bpm !== '' && Number.isFinite(+raw.bpm) ? Math.min(300, Math.max(20, Math.round(+raw.bpm * 10) / 10)) : 120, // tenths: a first loop in the Jam view sets it from your playing
     swing: clamp(raw.swing, 50, 75, 50),
     scale, meter: METERS.includes(raw.meter) ? raw.meter : '4/4', chords: cleanChords(raw.chords), tracks, song, auto: cleanAuto(raw.auto, tracks.length),
     masterFx: cleanFx(raw.masterFx), mix: cleanMix(raw.mix), ...busesOf(raw.buses, tracks),
@@ -323,7 +323,7 @@ export function cleanAuto(raw, n) {
     const ti = Number.isInteger(l?.ti) && l.ti >= 0 && l.ti < n ? l.ti : -1, target = AUTO_TARGETS[l?.target] ? l.target : null;
     const cc = target === 'cc' ? clamp(l.cc, 1, 119, -1) : null;
     if (ti < 0 || !target || cc === -1 || lanes.length >= MAX_AUTO) continue;
-    if (lanes.some(x => x.ti === ti && x.target === target && x.cc === cc)) continue;
+    if (lanes.some(x => x.ti === ti && x.target === target && (x.cc ?? null) === cc)) continue;
     const points = (Array.isArray(l.points) ? l.points : []).map(p => ({ at: clampF(p?.at, 0, 1024, -1), v: clampF(p?.v, 0, 1, -1) }))
       .filter(p => p.at >= 0 && p.v >= 0).sort((a, b) => a.at - b.at).slice(0, 256);
     lanes.push({ ti, target, ...(target === 'cc' ? { cc } : {}), points });
@@ -356,7 +356,8 @@ function cleanFill(raw, n, tracks = []) {
 // track has one. `len` = the section's length in ticks.
 export function clipOf(sec, ti, len) {
   const c = sec?.clip?.[ti];
-  return c ? { from: c.from, to: Math.min(c.to, len), shift: c.shift } : null;
+  // A box cropped to bars the section no longer has (it was shortened) plays the whole section.
+  return c && c.from < len ? { from: c.from, to: Math.min(c.to, len), shift: c.shift } : null;
 }
 export function cleanClip(raw, n, len) {
   const one = c => {
@@ -557,7 +558,8 @@ function normalizeTrack(t, ti) {
     follow: FOLLOWS.includes(t?.follow) ? t.follow : null,
     program: Number.isInteger(t?.program) && t.program >= 0 && t.program <= 127 ? t.program : null,
     pool: {
-      notes: notes(t?.pool?.notes).slice(0, 16),
+      // Tracks used to start with C3 Eb3 G3 in their pool; on a Steps track nobody chose them.
+      notes: t?.mode !== 'pool' && poolUnchosen(notes(t?.pool?.notes)) ? [] : notes(t?.pool?.notes).slice(0, 16),
       order: ORDERS[t?.pool?.order] ? t.pool.order : 'up',
       latch: t?.pool?.latch !== false,
     },
@@ -765,6 +767,30 @@ export function poolOrder(notes, order) {
     case 'updown': return up.length > 2 ? [...up, ...up.slice(1, -1).reverse()] : up;
     default: return [...notes]; // 'played'; 'random' picks from this list
   }
+}
+
+// Switching a track between Steps and Note pool keeps its notes. Into a pool: the pool starts as the
+// different notes of a pattern, low to high (the steps keep their notes, which a pool track ignores,
+// so switching back finds them again). Out of a pool: steps with no notes of their own get the note
+// the pool played there, walked through in the pool's order (random as up), per pattern.
+const OLD_POOL = [48, 51, 55]; // every new track's until Nov 2026 (C3 Eb3 G3): counts as not chosen yet
+export const poolUnchosen = notes => !notes.length || (notes.length === 3 && notes.every((n, k) => n === OLD_POOL[k]));
+export function poolFromPattern(pat) {
+  return [...new Set((pat?.steps || []).flatMap(s => s.notes))].sort((a, b) => a - b).slice(0, 16);
+}
+export function writePool(track) {
+  const list = poolOrder(track.pool.notes, track.pool.order === 'random' ? 'up' : track.pool.order);
+  if (!list.length) return 0;
+  let n = 0;
+  for (const pat of Object.values(track.patterns)) {
+    let k = 0;
+    for (const s of [...pat.steps].sort((a, b) => a.i - b.i)) {
+      if (s.i >= pat.length) continue;
+      const note = list[k++ % list.length];
+      if (!s.notes.length) { s.notes = [note]; n++; }
+    }
+  }
+  return n;
 }
 
 // ---- scales ----

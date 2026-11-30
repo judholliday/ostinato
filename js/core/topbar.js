@@ -171,7 +171,8 @@ if (nav && top !== self) {
         `${s.clips} new clip${s.clips === 1 ? '' : 's'}${s.clipsSkipped ? ` (${s.clipsSkipped} already here)` : ''}`,
         `${s.recordings} recording${s.recordings === 1 ? '' : 's'}${s.recordingsSkipped ? ` (${s.recordingsSkipped} already here)` : ''}`];
       const newer = s.instrumentsNewer ? `\n\n${s.instrumentsNewer} of the sounds ${s.instrumentsNewer === 1 ? 'was' : 'were'} made by a newer Ostinato: anything this one doesn't know is left out when ${s.instrumentsNewer === 1 ? 'it is' : 'they are'} opened, so ${s.instrumentsNewer === 1 ? 'it' : 'they'} may sound different until you update.` : '';
-      if (!confirm(`Import ${parts.join(', ')}?${newer}`)) return;
+      const broken = s.broken ? `\n\n${s.broken} song${s.broken === 1 ? ' or sound is' : 's or sounds are'} damaged or not Ostinato files and will be left out.` : '';
+      if (!confirm(`Import ${parts.join(', ')}?${newer}${broken}`)) return;
       await importBundle(bundle);
       msg(`Imported ${parts.join(', ')}.`, 'ok');
     } catch (err) { msg(err.message, 'err'); }

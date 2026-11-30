@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 from pathlib import Path
 
@@ -234,11 +235,16 @@ def run(job, send):
     for key in ('schema', 'api_schema'):
         if key in job and not isinstance(job[key], dict):
             raise TypeError(f'job[{key!r}] must be a JSON schema dict')
-    if s['provider'] == 'claude-code':
-        return _run_claude_code(job, send, s)
-    if s['provider'] == 'anthropic':
-        return _run_anthropic(job, send, s)
-    return _run_openai(job, send, s)
+    # Anything unexpected (the CLI gone, a network or SDK error) comes back as an error, so a
+    # design is always saved as done or failed, never left 'running'.
+    try:
+        if s['provider'] == 'claude-code':
+            return _run_claude_code(job, send, s)
+        if s['provider'] == 'anthropic':
+            return _run_anthropic(job, send, s)
+        return _run_openai(job, send, s)
+    except Exception as e:
+        return None, None, f'{type(e).__name__}: {e}'[:600]
 
 
 # ---- checking answers ---------------------------------------------------------------------------
@@ -446,8 +452,10 @@ def _run_claude_code(job, send, s):
     if isinstance(session, str) and re.fullmatch(r'[0-9a-fA-F-]{20,}', session):
         cmd += ['--resume', session]
     result = (None, None, None)
+    # stderr goes to a file: a pipe read only at the end could fill (--verbose) and stall the answer.
+    errfile = tempfile.TemporaryFile(mode='w+')
     proc = subprocess.Popen(cmd, cwd=job['cwd'], env=tool_env(), stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                            stdout=subprocess.PIPE, stderr=errfile, text=True)
     timer = threading.Timer(job['timeout'], proc.kill)
     timer.start()
     try:
@@ -459,8 +467,12 @@ def _run_claude_code(job, send, s):
                 ev = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(ev, dict):
+                continue
             if ev.get('type') == 'assistant':
-                for c in ev.get('message', {}).get('content', []):
+                for c in (ev.get('message') or {}).get('content') or []:
+                    if not isinstance(c, dict):
+                        continue
                     if c.get('type') == 'tool_use':
                         send({'type': 'step', 'text': describe_tool(c.get('name'), c.get('input') or {})})
                     elif c.get('type') == 'text' and c.get('text', '').strip():
@@ -474,13 +486,15 @@ def _run_claude_code(job, send, s):
                     result = (out, ev.get('session_id'), None)
         proc.wait()
         if not got_result:
-            stderr = proc.stderr.read().strip()
+            errfile.seek(0)
+            stderr = errfile.read().strip()
             hint = ' Try running `claude` in Terminal once to make sure you are logged in.' if 'login' in stderr.lower() or 'auth' in stderr.lower() else ''
             result = (None, None, (stderr[:500] or 'Claude Code stopped without an answer.') + hint)
     finally:
         timer.cancel()
         if proc.poll() is None:
             proc.kill()
+        errfile.close()
     return result
 
 

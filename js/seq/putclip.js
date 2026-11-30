@@ -73,12 +73,12 @@ export function putClip(song, { items, fromBar = 0, ti, newRole = null, name = n
     if (!t) return { error: 'That track isn\'t in the song any more.' };
     if (t.mode === 'pool') return { error: `${t.name} is a note-pool track; choose a Steps track.` };
   }
-  const pname = M.hasPattern(t, pattern) ? pattern : pattern === '__new' ? M.addPattern(t) || t.pattern : t.pattern;
   const pat = C.takeToPattern(items, M.RATES[t.rate], { fromBar });
   if (!pat.steps.length) {
     if (added) M.removeTrack(song, ti);
     return { error: 'No notes in those bars.' };
   }
+  const pname = M.hasPattern(t, pattern) ? pattern : pattern === '__new' ? M.addPattern(t) || t.pattern : t.pattern;
   t.patterns[pname] = keepLanes(t.patterns[pname], pat);
   if (added) t.pattern = pname;
   const gave = giveSound(t, sound, added);
@@ -151,7 +151,7 @@ export function runBacking(r, a, c) {
   }
   if (!notes.length) return null;
   const heard = new Set([...index.keys()].map(k => k.split(':')[0])); // tracks that play here
-  const ccs = ccsIn((r.ccs || []).filter(x => heard.has(String(x.tid))).map(x => ({ ...x, ti: tiOf(x.tid, Math.max(x.pos, a)) })), a, c);
+  const ccs = ccsIn((r.ccs || []).filter(x => x.pos < c && heard.has(String(x.tid))).map(x => ({ ...x, ti: tiOf(x.tid, Math.max(x.pos, a)) })), a, c);
   // Tracks in the song's order, versions in time order.
   const order = new Map((r.order || []).map((tid, i) => [tid, i]));
   const sorted = tracks.map((t, i) => ({ t, i })).sort((x, y) => (order.get(x.t._part) ?? 99) - (order.get(y.t._part) ?? 99) || x.t._from - y.t._from);

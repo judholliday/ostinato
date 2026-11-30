@@ -37,6 +37,9 @@ export function attachAskAi(env) {
     if (!st.open) return;
     const p = env.getPatch(), change = st.mode === 'change';
     const s = st.status;
+    // Redrawn when the status or recent designs arrive: keep typing where it was.
+    const typing = document.activeElement?.matches?.('.ai-text') && el.contains(document.activeElement)
+      ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
     el.innerHTML = `
       <div class="ai-head"><b>✦ Ask AI for a sound</b><span class="spacer"></span><button class="ghost small" data-ai="close" title="Close (Esc)">✕</button></div>
       <div class="ai-row"><span class="hint">For</span><span class="seg-btn"><button class="on" aria-pressed="true">Ostinato Synth</button><button data-ai="xl" title="A sound for the microKORG XL: opens its AI Designer with this request">microKORG XL</button></span>
@@ -67,6 +70,7 @@ export function attachAskAi(env) {
     box.oninput = () => { st.message = box.value; };
     box.onkeydown = e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); go(); } e.stopPropagation(); };
     box.onkeyup = e => e.stopPropagation();
+    if (typing && !box.disabled) { box.focus(); box.setSelectionRange(...typing); }
   }
 
   // Each option: repaired, then played once offline so its loudness matches the factory sounds.

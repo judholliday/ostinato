@@ -720,21 +720,25 @@ export async function renderSound(patch, note, hold, sampleRate = 44100, tail = 
 // The arpeggiators' clock: one 25 ms tick for every synth on the page that has keys held, from a
 // worker (browsers slow page timers to once a second in background tabs, not workers'), made once
 // and kept, with a page timer beside it in case the worker never starts. (Each synth made and
-// ended its own worker at first, one per run of notes.)
+// ended its own worker at first, one per run of notes.) Both rest while no keys are held.
 const arpSynths = new Set();
 let arpWorker = null, arpTimer = null;
 const arpTick = () => { for (const s of arpSynths) { try { s.arpPump(); } catch (e) { console.error('arpeggiator', e); } } };
 function arpListen(synth, on) {
-  if (!on) { arpSynths.delete(synth); return; }
+  if (!on) {
+    arpSynths.delete(synth);
+    if (!arpSynths.size) { arpWorker?.postMessage(0); clearInterval(arpTimer); arpTimer = null; }
+    return;
+  }
   arpSynths.add(synth);
   if (!arpWorker) {
     try {
-      arpWorker = new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), 25)'], { type: 'text/javascript' })));
+      arpWorker = new Worker(URL.createObjectURL(new Blob(['let t = null; onmessage = e => { clearInterval(t); t = e.data ? setInterval(() => postMessage(0), 25) : null; };'], { type: 'text/javascript' })));
       arpWorker.onmessage = arpTick;
       arpWorker.onerror = () => { arpWorker = null; };
     } catch { arpWorker = null; }
   }
-  arpTimer ??= setInterval(arpTick, 50);
+  if (arpTimer === null) { arpWorker?.postMessage(1); arpTimer = setInterval(arpTick, 50); }
 }
 
 export class LabSynth {
@@ -1066,7 +1070,9 @@ export class LabSynth {
     const node = new AudioWorkletNode(ac, 'ost-chaos', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: { start: 0, output: p.output } });
     node.parameters.get('rate').value = p.rate; node.parameters.get('wild').value = p.wild;
     if (!m.off) node.connect(depth);
-    return { out: depth, nodes: [node, depth], set: { rate: v => node.parameters.get('rate').setTargetAtTime(v, ac.currentTime, 0.05), wild: v => node.parameters.get('wild').setTargetAtTime(v, ac.currentTime, 0.05),
+    // Rebuilt or removed: the processor stops (it would otherwise run on unconnected, as Global follower).
+    const stop = { disconnect: () => node.parameters.get('stopAt').setValueAtTime(0, 0) };
+    return { out: depth, nodes: [node, depth, stop], set: { rate: v => node.parameters.get('rate').setTargetAtTime(v, ac.currentTime, 0.05), wild: v => node.parameters.get('wild').setTargetAtTime(v, ac.currentTime, 0.05),
       depth: v => depth.gain.setTargetAtTime(v, ac.currentTime, 0.05) }, targets: { rate: [node.parameters.get('rate')], depth: [depth.gain] } };
   }
 
@@ -1104,7 +1110,11 @@ export class LabSynth {
     if (!m.off) node.connect(depth);
     return { out: depth, node, nodes: [node, depth], set, targets: { input: [P('input')], rise: [P('up')], fall: [P('down')], depth: [depth.gain] }, scales: { rise: k, fall: k } };
   }
-  buildGlobalHold(m, now) { return { ...this.buildHold(m, now, 0, true), at: this.ac.currentTime }; }
+  buildGlobalHold(m, now) {
+    const g = this.buildHold(m, now, 0, true);
+    if (g.node) g.nodes.push({ disconnect: () => g.node.parameters.get('stopAt').setValueAtTime(0, 0) }); // stops when rebuilt (as above)
+    return { ...g, at: this.ac.currentTime };
+  }
   // Global follower: one Follower (fxworklet.js 'ost-follow') listening to everything sent to its
   // `input` (notes, effects), its movement at `out`. Counted from 'last note': the last key played
   // (tellKey). Until the worklet has loaded it holds still at 0.

@@ -294,6 +294,8 @@ function handleSysex(m) {
       }
       break;
     case 'currentProgram':
+      // A dump cut short on the way (a dropped USB packet) would be sent back short later.
+      if (m.data.length < PROGRAM_SIZE - 8) { toast('The synth\'s sound arrived incomplete; ask for it again.', 'err'); break; }
       if (lastEditAt > lastRequestAt) { followSynthSoon(200); break; }
       if (pendingCalibration) calibrate(m.data);
       loadProgram(m.data, { slot: state.slot });

@@ -66,6 +66,7 @@ async function tx(kind, mode, fn) {
     const t = d.transaction(kind, mode), st = t.objectStore(kind), req = fn(st);
     t.oncomplete = () => resolve(req?.result);
     t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error || new Error('The browser stopped the save (is its storage full?)'));
   });
 }
 const allOf = kind => tx(kind, 'readonly', st => st.getAll());
@@ -122,7 +123,14 @@ const browser = {
     }
     // Songs and instruments replace a file of the same name, as at home; an instrument keeps the
     // date it was first saved (`created`, as serve.py does).
-    const file = `${stemOf(value.name || 'Untitled')}.json`;
+    // A file holding something of another name (the same stem: "Song 1/2" and "Song 12") isn't
+    // replaced: "Name 2.json" and on, as serve.py's own_file.
+    const stem = stemOf(value.name || 'Untitled'), rows = new Map((await allOf(kind)).map(r => [r.file, r]));
+    let file;
+    for (let n = 1; ; n++) {
+      file = n === 1 ? `${stem}.json` : `${stem} ${n}.json`;
+      if (!rows.has(file) || rows.get(file).name === value.name) break;
+    }
     if (kind === 'instruments') {
       const old = await tx(kind, 'readonly', st => st.get(file));
       const own = v => (typeof v === 'string' && v) || '';

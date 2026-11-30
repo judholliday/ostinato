@@ -338,10 +338,21 @@ def _commit_pending():
         commit_data_now('; '.join(messages) if len(messages) <= 3 else f'{messages[0]} (and {len(messages) - 1} more changes)')
 
 
+_commit_now_lock = threading.Lock()
+
+
 def commit_data_now(message):
+    # One at a time: two at once collide on git's index.lock and one set of changes is lost.
+    with _commit_now_lock:
+        _commit_data_now(message)
+
+
+def _commit_data_now(message):
     if not shutil.which('git') or not (DATA / '.git').exists():
         return
-    data_git('add', '-A')
+    if data_git('add', '-A').returncode:
+        sys.stderr.write('Adding to the data folder\'s git failed; the changes are committed with the next save.\n')
+        return
     if data_git('diff', '--cached', '--quiet').returncode == 0:
         return  # nothing changed
     ident = [] if data_git('config', 'user.email').stdout.strip() else [
@@ -565,6 +576,24 @@ def safe_stem(name):
     return stem[:32]
 
 
+def own_file(folder, name):
+    """The file a song or sound called `name` saves to: <stem>.json, unless that file holds
+    something with a different name (names that differ only in characters a file name can't
+    keep, or past the 32 kept: "Song 1/2" and "Song 12"), then "<stem> 2.json" and so on.
+    Saving again finds the same file, since its name matches."""
+    stem = safe_stem(name)
+    for n in range(1, 1000):
+        path = folder / (f'{stem}.json' if n == 1 else f'{stem} {n}.json')
+        if not path.is_file():
+            return path
+        try:
+            if json.loads(path.read_text()).get('name') == name:
+                return path
+        except (OSError, ValueError, AttributeError):
+            pass
+    raise ValueError('too many files with that name')
+
+
 def list_my_sounds():
     out = []
     for f in sorted(MY_SOUNDS.glob('*.syx')):
@@ -661,7 +690,7 @@ def save_sequence(req):
     if not isinstance(song, dict) or song.get('format') != 'mkxl-seq' or not isinstance(song.get('tracks'), list):
         raise ValueError('not a sequencer song')
     SEQUENCES.mkdir(parents=True, exist_ok=True)
-    path = SEQUENCES / f"{safe_stem(song.get('name') or 'Untitled')}.json"
+    path = own_file(SEQUENCES, song.get('name') or 'Untitled')
     path.write_text(json.dumps(song, indent=1) + '\n')
     commit_data(f"Save song {song.get('name') or path.stem}")
     return path.name
@@ -699,7 +728,7 @@ def save_instrument(req):
     if not isinstance(patch, dict) or patch.get('format') != 'mkxl-inst' or not isinstance(patch.get('modules'), list):
         raise ValueError('not a Lab instrument')
     INSTRUMENTS.mkdir(parents=True, exist_ok=True)
-    path = INSTRUMENTS / f"{safe_stem(patch.get('name') or 'Untitled')}.json"
+    path = own_file(INSTRUMENTS, patch.get('name') or 'Untitled')
     # When it was first saved: kept from the file it replaces (or that file's date), else the one the
     # patch brings (a sound renamed in the Library), else now.
     created = patch.get('created') if isinstance(patch.get('created'), str) else None
@@ -905,6 +934,10 @@ class Handler(SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        # Every file, not only the API: a page on another site that has rebound its own name to
+        # 127.0.0.1 would otherwise read your songs and sounds (its Host header gives it away).
+        if (self.headers.get('Host') or '').split(':')[0] not in ('localhost', '127.0.0.1'):
+            return self._json(403, {'error': 'forbidden'})
         if self.path.startswith('/api/'):
             if not self._trusted():
                 return self._json(403, {'error': 'forbidden'})
@@ -979,8 +1012,12 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(403, {'error': 'forbidden'})
         try:
             length = int(self.headers.get('Content-Length') or 0)
-            req = json.loads(self.rfile.read(min(length, 10_000_000)))  # clips with a backing can be a few MB
+            if not 0 <= length <= 10_000_000:  # clips with a backing can be a few MB
+                return self._json(413, {'error': 'too big'})
+            req = json.loads(self.rfile.read(length))
         except ValueError:
+            return self._json(400, {'error': 'bad request'})
+        if not isinstance(req, dict):
             return self._json(400, {'error': 'bad request'})
         if self.path == '/api/ai-settings':
             try:

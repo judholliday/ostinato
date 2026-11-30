@@ -1,7 +1,7 @@
 // Offline support for the travel version (registered by index.html only away from this Mac's
 // server). Network first, so changes arrive whenever you're online; when offline, the copy saved
 // on the last visit. Page addresses carry ?v=<time>, so they're matched without the query.
-const CACHE = 'mkxl-travel-v19';
+const CACHE = 'mkxl-travel-v20';
 
 // Everything the travel version uses, saved when this is installed so the first visit is enough.
 // (tools/selftest.mjs checks this list against the files: add new pages, styles and scripts here.)
@@ -38,7 +38,9 @@ self.addEventListener('fetch', e => {
   e.respondWith((async () => {
     const cache = await caches.open(CACHE);
     try {
-      const res = await fetch(req);
+      // Asked of the server each time (not the browser's own cache, which GitHub Pages lets keep a
+      // file for 10 minutes): after an update, every module is the new one together.
+      const res = await (req.mode === 'navigate' ? fetch(req) : fetch(req, { cache: 'no-cache' }));
       if (res.ok) cache.put(key(req.url), res.clone());
       return res;
     } catch {

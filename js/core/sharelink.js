@@ -16,9 +16,20 @@ const fromB64url = text => {
   for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
   return bytes;
 };
-async function through(bytes, stream) {
-  const out = new Blob([bytes]).stream().pipeThrough(stream);
-  return new Uint8Array(await new Response(out).arrayBuffer());
+// `limit` bytes at most come out (a link of a few kB could otherwise unpack to gigabytes).
+async function through(bytes, stream, limit = Infinity) {
+  const reader = new Blob([bytes]).stream().pipeThrough(stream).getReader(), parts = [];
+  let n = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if ((n += value.length) > limit) { reader.cancel(); throw new Error('too big'); }
+    parts.push(value);
+  }
+  const out = new Uint8Array(n);
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
 }
 
 // kind 'song' (a song as saved) or 'sound' (a patch as saved) → the text after "#song=" / "#sound=".
@@ -34,7 +45,7 @@ export async function decodeShare(text, kind = null) {
   if (parsed) { kind ??= parsed.kind; text = parsed.text; }
   let doc;
   try {
-    const bytes = await through(fromB64url(decodeURIComponent(String(text).trim())), new DecompressionStream('deflate-raw'));
+    const bytes = await through(fromB64url(decodeURIComponent(String(text).trim())), new DecompressionStream('deflate-raw'), 20e6);
     doc = JSON.parse(new TextDecoder().decode(bytes));
   } catch { throw new Error('the link is incomplete or damaged (some apps cut long links short: ask for it as a file instead)'); }
   if (doc?.format !== SHARE_FORMAT || !SHARE_KINDS.includes(doc.kind) || !doc.data || typeof doc.data !== 'object') throw new Error('that isn\'t an Ostinato share link');

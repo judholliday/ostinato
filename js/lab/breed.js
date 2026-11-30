@@ -469,7 +469,8 @@ function layer(A, B, fallback) {
   const dests = [...new Set(A.audio.filter(c => isVoiceA(c.from) && (c.to === 'out' || !isVoiceA(c.to))).map(c => c.to))];
   const ends = B.audio.filter(c => map.has(c.from) && !map.has(c.to)).map(c => map.get(c.from));
   for (const from of new Set(ends)) for (const to of dests.length ? dests : ['out']) p.audio.push({ from, to });
-  for (const m of p.modules) if (map.has(m.id) === false && [...map.values()].includes(m.id) && 'level' in m.params && ends.includes(m.id)) m.params.level = Math.round(m.params.level * 0.7 * 100) / 100;
+  for (const m of p.modules) if (ends.includes(m.id) && 'level' in m.params) // B's voices that are heard, a little quieter beside A's
+     m.params.level = Math.round(m.params.level * 0.7 * 100) / 100;
   const n = normalizePatch(p);
   if (n.notes.length || !playable(n.patch)) return fallback;
   const out = n.patch;
@@ -601,7 +602,6 @@ export function mutantName(parent, n) {
   return rootName(parent).slice(0, 40 - tail.length).trim() + tail;
 }
 // "Glass Bell × Soft Pad", with a number when there are several ("… 2").
-export const crossRoot = name => String(name || '').replace(/ \d+$/, '');
 export function crossName(a, b, n = 0) {
   const cut = (s, k) => (s.length > k ? `${s.slice(0, k - 1).trim()}…` : s);
   const x = rootName(a), y = rootName(b), tail = n ? ` ${n}` : '', room = 40 - tail.length;

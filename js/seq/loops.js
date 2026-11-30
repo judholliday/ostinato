@@ -183,6 +183,9 @@ export function addLoop(song, si, ti, loop) {
   const t = song.tracks[ti];
   if (!t || !song.song[si]) return { error: 'No such track or section.' };
   if (t.mode === 'pool') return { error: `${t.name} plays a note pool, so it can't take loops.` };
+  // Refused before anything changes (patternHere may copy or assign a pattern).
+  const now = t.patterns[song.song[si].play[ti]];
+  if (now && (now.loops?.length || (hasNotes(now) ? 1 : 0)) >= MAX_LOOPS) return { error: `A pattern holds ${MAX_LOOPS} loops. Clear one first.` };
   const here = patternHere(song, si, ti);
   if (!here) return { error: `${t.name} has ${M.MAX_PATTERNS} patterns already.` };
   const p = t.patterns[here.name], said = [];

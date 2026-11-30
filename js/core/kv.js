@@ -16,6 +16,7 @@ function run(mode, fn) {
     const tx = d.transaction('kv', mode), req = fn(tx.objectStore('kv'));
     tx.oncomplete = () => resolve(req?.result);
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('aborted'));
   }));
 }
 export const kv = {

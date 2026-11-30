@@ -83,14 +83,14 @@ function toast(text, kind = '') {
 let song;
 let fileName = null; // the file in data/sequences/ this song was loaded from or saved to
 let dirty = false;
-const prefs = { songOpen: true, chordsOpen: false, mixOpen: false, mode: 'loop', follow: true, soundFollows: true, thru: true, clockOut: [], collapsed: [], click: 'rec', countIn: true, clickVol: 60, ...store.get('prefs', {}) };
+const prefs = { songOpen: true, chordsOpen: false, mixOpen: false, mode: 'song', follow: true, soundFollows: true, thru: true, clockOut: [], click: 'rec', countIn: true, clickVol: 60, ...store.get('prefs', {}) };
 // Arrange always plays the song (Nov 2026): the Loop patterns switch, where each track repeated a pattern of its
 // own and the sections were ignored, is gone; ⟳ Loop it (L) repeats a section, the Jam view switches live.
 prefs.mode = 'song';
 // The performance pad's state (perfStrip below).
 const xy = { mode: PAD_MODES.includes(prefs.perfMode) ? prefs.perfMode : 'filter', hold: false, down: false, on: false, x: 0.5, y: 0.5 };
 const savePrefs = () => store.set('prefs', prefs);
-let views = []; // per track: { pat (pattern shown), page, collapsed, kbdLow, lastNote }
+let views = []; // per track: { pat (pattern shown), page, kbdLow, lastNote, … }
 let sel = { t: 0, i: 0, open: false };
 let clipboard = null;
 // The armed track (or null): only it takes notes from the keyboard (steps when stopped, the note
@@ -104,7 +104,7 @@ let sysexOk = false; // SysEx is needed to send XL sounds
 function syncViews() {
   while (views.length < song.tracks.length) {
     const ti = views.length;
-    views.push({ pat: song.tracks[ti].pattern, page: 0, collapsed: false, rollTop: null, rows: null, fitRows: null, span: null, rollLen: 2, rollSel: null, kbdLow: 36, lastNote: 48, ai: newAi(), ideas: newIdeas(), snd: newSnd(), feelOpen: false });
+    views.push({ pat: song.tracks[ti].pattern, page: 0, rollTop: null, rows: null, fitRows: null, span: null, rollLen: 2, rollSel: null, kbdLow: 36, lastNote: 48, ai: newAi(), ideas: newIdeas(), snd: newSnd(), feelOpen: false });
   }
   views.length = song.tracks.length;
   views.forEach((v, ti) => { v.page = Math.min(v.page, pages(ti) - 1); });
@@ -227,9 +227,19 @@ function cutMuted() {
 function restore(entry) {
   const json = typeof entry === 'string' ? entry : entry.doc;
   if (engine.playing && typeof entry !== 'string') stop();
+  const shape = `${song.tracks.length}/${song.song.length}`;
   song = M.normalizeSong(JSON.parse(json));
   snapshot = json;
-  if (typeof entry === 'string') dirty = true;
+  if (typeof entry === 'string') {
+    dirty = true;
+    // Takes are kept by track and section number: if those moved, they no longer fit. Otherwise
+    // they stay, but Original (what was there before a pick) belongs to before the undo: Undo
+    // itself is now the way back.
+    if (shape !== `${song.tracks.length}/${song.song.length}`) forgetTakes();
+    else for (const e of takes.values()) { e.before = null; e.using = null; }
+    if (armed !== null && armed >= song.tracks.length) armed = null;
+    if (liveSound !== null && liveSound >= song.tracks.length) liveSound = null;
+  }
   else { fileName = entry.meta.fileName; dirty = entry.meta.dirty; views = []; sel = { t: 0, i: 0, open: false }; liveSound = null; armed = null; }
   syncViews();
   syncBacking();
@@ -611,6 +621,7 @@ if (soundChannel) soundChannel.onmessage = e => {
     }
     // An instrument being edited in the Lab: tracks using it (by name) follow along.
     const inst = M.cleanInst({ name: e.data.name, patch: e.data.patch });
+    if (!inst) return;
     let any = false;
     song.tracks.forEach(t => { if (t.inst?.name === inst?.name && JSON.stringify(t.inst.patch) !== JSON.stringify(inst.patch)) { t.inst = inst; any = true; } });
     if (any) changed({ coalesce: true });
@@ -701,6 +712,7 @@ function play({ countIn: force, delay = 0, from, at = null } = {}) {
   for (let k = 0; countIn && k < beats; k++) synth.click(t0 - countIn + k * bm, k === 0, prefs.clickVol / 100);
   Object.assign(live, { pos: [], pattern: [], silent: [], poolNote: [], section: 0, bar: 0, bars: 0, barAt: t0, startAt: t0, meter: first, countBeats: beats, countMs: bm });
   ticker.postMessage(25);
+  warnEmptyPools();
   $('#play').classList.add('playing');
   requestAnimationFrame(showPosition);
   postTransport();
@@ -772,7 +784,7 @@ function showStep(ti, pos, pattern, silent, notes) {
   if (notes.length && song.tracks[ti].mode === 'pool') live.poolNote[ti] = notes[0];
   let redraw = switched; // pattern buttons show which pattern is playing
   if (switched && !silent && (prefs.follow || engine.mode === 'loop') && v.pat !== pattern) { v.pat = pattern; v.page = 0; }
-  if (prefs.follow && v.pat === pattern && !v.collapsed) {
+  if (prefs.follow && v.pat === pattern) {
     const page = Math.floor(pos / pageSize(ti));
     if (page !== v.page) { v.page = page; redraw = true; }
   }
@@ -825,7 +837,7 @@ function keyDown(key, vel, at) {
       changed({ coalesce: !fresh });
     } else if (t.pool.latch && !poolHinted) {
       poolHinted = true;
-      toast(`To set ${t.name}'s note pool from your keyboard, arm the track first (✎ in its header, or double-click the header).`);
+      toast(`To set ${t.name}'s note pool from your keyboard, arm the track first (the Arm button on its row in the timeline, or Arm in the pool panel).`);
     }
     renderTrack(ti);
   } else if (rec.on && engine.playing) {
@@ -1194,7 +1206,7 @@ $('#chords').addEventListener('change', e => {
   const act = e.target.dataset.act;
   if (act === 'chords') { song.chords = M.cleanChords(e.target.value); changed(); e.target.blur(); renderChords(); renderSong(); }
   else if (act === 'chords-common' && e.target.value) { song.chords = e.target.value; changed(); renderChords(); renderSong(); }
-  else if (act === 'follow') { const ti = +e.target.dataset.t; song.tracks[ti].follow = e.target.value || null; changed(); renderChords(); renderTrack(ti); }
+  else if (act === 'follow') { const ti = +e.target.dataset.t; if (!song.tracks[ti]) { renderChords(); return; } song.tracks[ti].follow = e.target.value || null; changed(); renderChords(); renderTrack(ti); }
 });
 $('#chords').addEventListener('keydown', e => { if (e.target.id === 'chord-text' && e.key === 'Enter') e.target.blur(); });
 // While typing, the bars show what you've typed (the song changes when you press Enter or leave the box).
@@ -1850,12 +1862,12 @@ function renderSong() {
   el.hidden = !prefs.songOpen;
   $('#song-col').textContent = prefs.songOpen ? '▾' : '▸';
   songSel = Math.min(songSel, song.song.length - 1);
+  edSec = Math.min(edSec, song.song.length - 1); // also while the timeline is folded (the editor uses it)
   if (loopSec !== null && loopSec >= song.song.length) loopSec = null;
   engine.loopSection = loopSec;
   if (!prefs.songOpen) { paintSong(); return; }
   const starts = secStarts(), total = starts.at(-1) + song.song.at(-1).bars, sec = song.song[songSel];
   const bw = Math.max(26, Math.min(90, Math.floor(((el.clientWidth || 900) - TL_LABEL - 20) / total)));
-  edSec = Math.min(edSec, song.song.length - 1);
   const col = b => b + 2, prog = song.chords ? CH.progression(song.chords).bars : [];
   const barOpts = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32].concat(sec.bars).filter((n, k, a) => a.indexOf(n) === k).sort((a, b) => a - b);
   const secRow = song.song.map((x, i) => `<button class="tl-sec${i === songSel ? ' sel' : ''}${loopSec === i ? ' looping' : ''}" data-act="sec-pick" data-sec="${i}" style="grid-column:${col(starts[i])} / span ${x.bars}"
@@ -2005,6 +2017,8 @@ function edHeadHTML(ti) {
     ${fill ? `<span class="seg-btn" title="This section plays another pattern in its last bar"><button data-act="ed-fill" data-f="0" class="${edFill ? '' : 'on'}"${p ? '' : ' disabled'}>${p ? `Pattern ${p}` : 'silent'}</button><button data-act="ed-fill" data-f="1" class="${edFill ? 'on' : ''}">Fill ${fill}</button></span>` : ''}
     ${others && !edFill ? `<button class="ghost small shared" data-act="ed-own" title="Pattern ${p} also plays in ${esc(others.join(', '))}, so changes here change it there too. Click to give ${esc(secName(si))} its own copy">also in ${esc(others.length > 2 ? `${others.length} sections` : others.join(', '))} · make it this section's own</button>` : ''}
     ${lengthHTML(ti)}
+    ${isDrums(t) ? '' : `<span class="seg-btn" title="Steps: each step plays the notes written in it. Note pool: the steps are only the rhythm, and each one plays the next note of a set of notes you choose (Order: up, down, up-down, as played, random)">
+      <button data-act="mode" data-m="steps" class="${t.mode === 'steps' ? 'on' : ''}">Steps</button><button data-act="mode" data-m="pool" class="${t.mode === 'pool' ? 'on' : ''}">Note pool</button></span>`}
     <span class="ed-where" id="ed-where">${edWhere()}</span>
     <span class="spacer"></span>
     <label class="field" title="While playing, the editor moves to the section that's playing (and turns long patterns' pages)"><input type="checkbox" data-act="ed-follow"${prefs.follow ? ' checked' : ''}> Follow</label>
@@ -2189,6 +2203,7 @@ function renderTracks() {
   timelineSoon();
   $('#add-track').disabled = song.tracks.length >= M.MAX_TRACKS;
   renderMixer(); // names, mutes and tracks added or removed
+  renderChords(); // its list of tracks and what each does
   if (insp === 'track') renderInspector();
 }
 
@@ -2219,10 +2234,11 @@ function renderTrack(ti) {
 
 function refreshGrid(ti) {
   const el = document.querySelector(`#trk-${ti} .grid-wrap`);
-  if (el) { el.innerHTML = gridHTML(ti) + (views[ti].collapsed ? '' : ccHTML(ti)); paintPlayhead(ti); }
+  if (el) { el.innerHTML = gridHTML(ti) + ccHTML(ti); paintPlayhead(ti); }
 }
 
 function trackHTML(ti) {
+  edSec = Math.max(0, Math.min(edSec, song.song.length - 1)); // sections removed by an undo or the Jam view
   const t = song.tracks[ti], v = views[ti];
   const muted = !M.audible(song, ti), x = song.song[edSec];
   // In Play song mode the editor shows what the section plays (or its fill).
@@ -2297,13 +2313,14 @@ function trackMenuHTML(ti) {
       <label class="field${t.feel ? ' fit-on' : ''}" title="Humanise: move notes a little early or late and vary how hard they're played, at random or by drum (e.g. a lazy snare)">Feel <select data-act="feel">
         ${options([['Tight', 'tight'], ...Object.keys(M.FEEL_PRESETS).filter(k => k !== 'Tight').map(k => [k, k.toLowerCase()]), ...(t.feel && !t.feel.preset ? [['__custom', 'custom']] : [])], t.feel ? t.feel.preset || '__custom' : 'Tight')}</select></label>
       <button class="ghost small" data-act="feel-edit" title="Adjust the feel: timing, velocity, and how early or late each drum plays">${v.feelOpen ? 'Hide feel' : 'Adjust feel…'}</button>
-      <span class="seg-btn">
-        <button data-act="mode" data-m="steps" class="${t.mode === 'steps' ? 'on' : ''}" title="Each step plays its own notes">Steps</button>
-        <button data-act="mode" data-m="pool" class="${t.mode === 'pool' ? 'on' : ''}" title="Steps set the rhythm; notes come from the pool">Note pool</button>
-      </span>
     </div>
     <div class="menu-list"><button data-act="del-track" class="danger">Remove track…</button></div>
   </div>`;
+}
+// The track's patterns past A-D that nothing plays (+ New pattern and copies leave them behind).
+function unusedPatterns(ti) {
+  const t = song.tracks[ti];
+  return M.patternNames(t).filter(n => !M.PATTERNS.includes(n) && n !== t.pattern && (u => !u.sections.length && !u.fills.length)(M.patternUses(song, ti, n)));
 }
 function patMenuHTML(ti) {
   const t = song.tracks[ti], v = views[ti], pat = viewPattern(ti), shared = boxShared(ti, edSec);
@@ -2323,6 +2340,7 @@ function patMenuHTML(ti) {
       <button data-act="copy">Copy pattern <kbd>⌘C</kbd></button>
       <button data-act="paste" ${clipboard ? '' : 'disabled'}>Paste here <kbd>⌘V</kbd></button>
       <button data-act="clear">Clear the notes</button>
+      ${unusedPatterns(ti).length ? `<button data-act="pat-prune" title="Patterns past D that no section or fill plays: ${unusedPatterns(ti).join(', ')}">Remove unused patterns (${unusedPatterns(ti).length})</button>` : ''}
       ${M.hasOffsets(pat) ? `<button data-act="quantize" title="Put every step of this pattern back on the grid (clears the timing offsets)">Quantize timing</button>` : ''}
     </div>
   </div>`;
@@ -2565,7 +2583,7 @@ function setHit(ti, i, note, on) {
 
 
 function gridHTML(ti) {
-  if (isDrums(song.tracks[ti]) && !views[ti].collapsed) return lanesHTML(ti);
+  if (isDrums(song.tracks[ti])) return lanesHTML(ti);
   if (hasRoll(ti)) return rollHTML(ti); // melodic Steps tracks: always the piano roll (Blocks went, Nov 2026)
   const t = song.tracks[ti], v = views[ti], pat = viewPattern(ti);
   const PS = pageSize(ti), n = pages(ti), start = v.page * PS, end = start + PS;
@@ -2786,25 +2804,6 @@ function rollKeys(e, ti) {
   return true;
 }
 
-// The pattern picker: a button per pattern (A-D and up to 8 in all); with more, A-D, the one shown
-// and the one playing as buttons and the rest in a menu. + adds a pattern, ✕ removes an extra one.
-const PAT_BUTTONS = 8;
-function patsHTML(ti, queued, playingPat) {
-  const t = song.tracks[ti], v = views[ti], names = M.patternNames(t);
-  const btn = p => `<button data-act="pat" data-p="${p}" class="${v.pat === p ? 'on' : ''}${queued === p ? ' queued' : ''}${playingPat === p ? ' live' : ''}"
-      title="${p === playingPat ? 'Playing' : queued === p ? 'Starts at the next bar' : `Show pattern ${p}`}">${p}</button>`;
-  const shown = names.length <= PAT_BUTTONS ? names : names.filter(p => M.PATTERNS.includes(p) || p === v.pat || p === playingPat || p === queued);
-  const rest = names.filter(p => !shown.includes(p));
-  const more = rest.length ? `<select class="pat-more" data-act="pat-more" title="The track's other patterns (${rest.length})"><option value="">${rest.length} more…</option>${rest.map(p => {
-    const u = M.patternUses(song, ti, p).sections.length;
-    return `<option value="${p}">${p}${t.patterns[p].steps.length ? '' : ' (empty)'}${u ? ` · ${u} section${u > 1 ? 's' : ''}` : ''}</option>`;
-  }).join('')}</select>` : '';
-  const extra = !M.PATTERNS.includes(v.pat);
-  return `<span class="pats">${shown.map(btn).join('')}${more}
-    ${names.length < M.MAX_PATTERNS ? `<button class="ghost pat-add" data-act="pat-add" title="Add a pattern (${M.PATTERN_NAMES[names.length]}), empty and as long as ${v.pat}; ⇧-click for a copy of ${v.pat}. Song sections can play any of them in turn.">+</button>` : ''}
-    ${extra ? `<button class="ghost pat-del" data-act="pat-del" title="Remove pattern ${v.pat} (only while no section or fill plays it)">✕</button>` : ''}</span>`;
-}
-
 function keyboardHTML(ti, isOn, act) {
   const v = views[ti], keys = [];
   let white = 0;
@@ -2858,7 +2857,7 @@ function poolHTML(ti) {
   const shown = notes.length ? M.poolOrder(notes, t.pool.order === 'random' ? 'up' : t.pool.order) : [];
   return `<div class="pool">
     <b>Note pool</b>
-    <span class="chips">${shown.length ? [...new Set(shown)].map(n => `<span class="chip" data-n="${n}">${M.noteName(n)}</span>`).join('') : '<span class="hint">empty</span>'}</span>
+    <span class="chips">${shown.length ? [...new Set(shown)].map(n => `<span class="chip" data-n="${n}">${M.noteName(n)}</span>`).join('') : '<span class="pool-empty">No notes yet: this track plays nothing</span>'}</span>
     <label class="field">Order <select data-act="p-order">${options(Object.entries(M.ORDERS), t.pool.order)}</select></label>
     <label class="field" title="Keep playing the last notes after you let go"><input type="checkbox" data-act="p-latch" ${t.pool.latch ? 'checked' : ''}> Latch</label>
     <button class="ghost small" data-act="p-clear">Clear</button>
@@ -2868,6 +2867,16 @@ function poolHTML(ti) {
       Steps set the rhythm: click a step to turn it on; each one that fires plays the next pool note.</span>
     ${keyboardHTML(ti, n => t.pool.notes.includes(n), 'pool-key')}
   </div>`;
+}
+
+// A note-pool track with steps but no notes in its pool plays nothing: say so when playing starts.
+function warnEmptyPools() {
+  const quiet = song.tracks.map((t, ti) => ti).filter(ti => {
+    const t = song.tracks[ti];
+    return t.mode === 'pool' && !t.pool.notes.length && M.audible(song, ti)
+      && M.patternNames(t).some(n => t.patterns[n].steps.length);
+  });
+  if (quiet.length) toast(`${quiet.map(ti => song.tracks[ti].name).join(', ')} ${quiet.length > 1 ? 'have' : 'has'} no notes in ${quiet.length > 1 ? 'their' : 'its'} note pool, so ${quiet.length > 1 ? 'they play' : 'it plays'} nothing.`);
 }
 
 // Moves the playhead highlight without redrawing.
@@ -3636,6 +3645,7 @@ function onRecorderMessage(m) {
     case 'rack-edit': onRackEdit(m); return true;
     case 'get-mix': soundChannel?.postMessage({ type: 'mix', masterFx: song.masterFx || null, track: song.tracks[m.ti] ? trackCopy(m.ti) : null }); return true;
     case 'clips-changed': loadClips(); return true;
+    case 'patterns-changed': loadMine(); return true; // saved, renamed or removed in the Library
     case 'set-tempo': song.bpm = Math.max(20, Math.min(300, Math.round(m.bpm))); changed(); renderTop(); postSeqState(); return true;
     case 'record-performance': recordPerformance(m); return true;
     case 'stop-sequencer': stop(); return true;
@@ -3672,6 +3682,22 @@ $('#export').onclick = () => {
 // ---------------------------------------------------------------------------------------------
 // Editing
 
+// Steps ⇄ Note pool keeps what the track plays: a pool not chosen yet starts as the shown pattern's notes;
+// back to Steps, steps the pool filled get the notes it played there (model.js writePool). One undo step.
+function setMode(ti, mode) {
+  const t = song.tracks[ti];
+  let said = '';
+  edit(ti, () => {
+    if (mode === 'pool' && M.poolUnchosen(t.pool.notes) && M.poolFromPattern(viewPattern(ti)).length) {
+      t.pool.notes = M.poolFromPattern(viewPattern(ti));
+      if (t.pool.notes.length) said = `The pool starts with pattern ${views[ti].pat}'s notes (${t.pool.notes.map(M.noteName).join(' ')}). Each step now plays the next one.`;
+    }
+    if (mode === 'pool' && !t.pool.notes.length) said = 'The pool is empty, so this track plays nothing yet: Arm it and play notes, or click keys on the keyboard under the steps.';
+    if (mode === 'steps') { const n = M.writePool(t); if (n) said = `${n} step${n > 1 ? 's' : ''} got the note the pool played there.`; }
+    t.mode = mode;
+  });
+  if (said) toast(said);
+}
 // A note-pool track's steps are only rhythm: clicking an empty step turns it on; clicking a step
 // that's on selects it (to change its length, velocity…), and clicking it again turns it off.
 function poolStep(ti, i, on) {
@@ -3690,22 +3716,6 @@ function select(ti, i, open = true) {
   // Live switching: the XL plays the selected track's sound.
   const t = song.tracks[ti];
   if (prev !== ti && soundFollowsOn() && t.sound && isXLOut(t.out) && liveSound !== ti) sendSound(ti);
-}
-
-// A pattern button (or the picker's menu): in loop mode it becomes the track's pattern (from the
-// next bar while playing); in song mode it's only shown for editing.
-function pickPattern(ti, p) {
-  const t = song.tracks[ti], v = views[ti];
-  if (!M.hasPattern(t, p)) return;
-  if (prefs.mode === 'loop') {
-    if (t.pattern !== p) { t.pattern = p; changed(); }
-    if (engine.playing) {
-      if (p === live.pattern[ti]) engine.queued.delete(ti); else engine.queue(ti, p);
-      if (!prefs.follow) { v.pat = p; v.page = 0; }
-    } else { v.pat = p; v.page = 0; }
-  } else { v.pat = p; v.page = 0; }
-  if (sel.t === ti) sel.i = Math.min(sel.i, viewPattern(ti).length - 1);
-  renderTrack(ti);
 }
 
 function edit(ti, fn, opts) {
@@ -3730,49 +3740,21 @@ onTracks('click', e => {
   // A button in a menu does its thing and closes the menu (Steps / Note pool stay open to show the change).
   if (edMenu && el.tagName === 'BUTTON' && el.closest('.ed-menu') && el.dataset.act !== 'mode') edMenu = null;
   switch (el.dataset.act) {
-    case 'head':
-      if (e.target === el || e.target.classList.contains('dot') || e.target.classList.contains('th-row')) select(ti, sel.t === ti ? sel.i : 0, sel.open);
-      break;
-    case 'plays': {
-      // The track's sound: selects the track, then opens where its sound is chosen.
-      if (sel.t !== ti) select(ti, 0, sel.open);
-      const chip = () => document.querySelector(`#trk-${ti} [data-act="plays"]`);
-      if (t.out === M.COMPUTER) pickTrackSound(ti, chip());
-      else if (isXLOut(t.out)) { if (!v.snd.open) openSounds(ti, 'plays'); }
-      else { edMenu = 'track'; renderTrack(ti); document.querySelector(`#trk-${ti} [data-act="${outPort(t.out) ? 'prog' : 'out'}"]`)?.focus(); }
-      break;
-    }
     case 'feel-edit': v.feelOpen = !v.feelOpen; renderTrack(ti); break;
     case 'ed-fill': edFill = el.dataset.f === '1'; renderTrack(ti); break;
     case 'ed-own': ownBox(ti, edSec); break;
-    case 'col':
-      v.collapsed = !v.collapsed;
-      prefs.collapsed = views.map(x => x.collapsed); savePrefs();
-      renderTrack(ti);
-      break;
-    case 'pat': pickPattern(ti, el.dataset.p); break;
-    case 'pat-add': {
-      let name;
-      edit(ti, () => { name = M.addPattern(t, e.shiftKey ? { copy: pat } : { length: pat.length }); if (name) { v.pat = name; v.page = 0; } });
-      if (name) { renderSong(); toast(`Pattern ${name} added${e.shiftKey ? ` (a copy of the one before)` : ''}. Choose it for a section in the Song timeline.`, 'ok'); }
-      break;
-    }
-    case 'pat-del': {
-      const name = v.pat, u = M.patternUses(song, ti, name);
-      if (u.sections.length || u.fills.length) {
-        const where = [...u.sections.map(i => song.song[i].name || `section ${i + 1}`), ...u.fills.map(i => `the fill in ${song.song[i].name || `section ${i + 1}`}`)];
-        toast(`Pattern ${name} is still used by ${where.slice(0, 4).join(', ')}${where.length > 4 ? ` and ${where.length - 4} more` : ''}. Choose another pattern there first.`);
-        break;
-      }
-      edit(ti, () => { M.removePattern(song, ti, name); v.pat = 'A'; v.page = 0; });
+    case 'pat-prune': {
+      const gone = unusedPatterns(ti);
+      if (!gone.length) break;
+      edit(ti, () => { for (const name of gone) M.removePattern(song, ti, name); });
       renderSong();
-      toast(`Pattern ${name} removed. ⌘Z brings it back.`);
+      toast(`Removed pattern${gone.length > 1 ? 's' : ''} ${gone.join(', ')}. ⌘Z brings ${gone.length > 1 ? 'them' : 'it'} back.`);
       break;
     }
     case 'copy': copyBox(ti, edSec); break;
     case 'paste': pasteBox(ti, edSec); break;
     case 'clear': clearBox(ti, edSec); break;
-    case 'mode': if (t.mode !== el.dataset.m) edit(ti, () => { t.mode = el.dataset.m; }); break;
+    case 'mode': if (t.mode !== el.dataset.m) setMode(ti, el.dataset.m); break;
     case 'roll-key': preview(ti, +el.dataset.n); break;
     case 'roll-scroll': v.rollTop = Math.max(rollRows(ti) - 1, Math.min(127, rollTop(ti) + +el.dataset.d)); refreshGrid(ti); break;
     case 'zoom-x': zoomX(ti, +el.dataset.d); break;
@@ -3945,7 +3927,7 @@ onTracks('change', e => {
   if (!tEl || !el.dataset.act || !/^\d+$/.test(tEl.dataset.t)) return; // (the Mixer's menus have their own handlers)
   const ti = +tEl.dataset.t, t = song.tracks[ti], v = views[ti], pat = viewPattern(ti);
   switch (el.dataset.act) {
-    case 'name': t.name = el.value.trim().slice(0, 24) || `Track ${ti + 1}`; changed(); renderSong(); renderTrack(ti); break;
+    case 'name': t.name = el.value.trim().slice(0, 24) || `Track ${ti + 1}`; changed(); renderSong(); renderTrack(ti); renderChords(); break;
     case 'ed-follow': prefs.follow = el.checked; savePrefs(); break;
     case 'ed-plays': {
       // What the section in the editor plays: a pattern, silence, a new one or a copy.
@@ -3954,7 +3936,7 @@ onTracks('change', e => {
       if (p === '__new') {
         const unused = n => { const u = M.patternUses(song, ti, n); return !u.sections.length && !u.fills.length && !t.patterns[n].steps.length && !t.patterns[n].loops; };
         p = M.patternNames(t).find(unused) || M.addPattern(t, { length: secSteps(ti) || pat.length });
-        if (!t.patterns[p].steps.length && secSteps(ti)) t.patterns[p].length = secSteps(ti);
+        if (p && !t.patterns[p].steps.length && secSteps(ti)) t.patterns[p].length = secSteps(ti);
       } else if (p === '__copy') p = M.addPattern(t, { copy: t.patterns[x.play[ti]] });
       if (p === undefined || p === '__new' || p === '__copy') p = null;
       if (el.value && !p) { toast(`A track has at most ${M.MAX_PATTERNS} patterns.`); renderTrack(ti); break; }
@@ -3971,8 +3953,7 @@ onTracks('change', e => {
       v.page = Math.min(v.page, pages(ti) - 1);
       if (sel.t === ti) sel.i = Math.min(sel.i, pat.length - 1);
     }); break;
-    case 'role': edit(ti, () => { t.role = el.value; }); break;
-    case 'pat-more': if (el.value) pickPattern(ti, el.value); break;
+    case 'role': edit(ti, () => { t.role = el.value; }); renderChords(); break;
     case 'feel': if (el.value !== '__custom') edit(ti, () => { const p = M.FEEL_PRESETS[el.value]; t.feel = p ? M.cleanFeel({ ...p, preset: el.value }) : null; }); break;
     case 'fit': edit(ti, () => { if (el.value) pat.beats = +el.value; else delete pat.beats; }); break;
     case 'lane-len': edit(ti, () => {
@@ -4204,6 +4185,7 @@ onSong('click', e => {
     case 'sec-play': playFrom(songSel); return;
     case 'sec-loop': toggleLoop(songSel); return;
     case 'auto-add': {
+      autoPick.ti = Math.max(0, Math.min(song.tracks.length - 1, autoPick.ti));
       const t = song.tracks[autoPick.ti], target = M.autoTargetOk(t, autoPick.target) ? autoPick.target : 'filter';
       const lane = { ti: autoPick.ti, target, ...(target === 'cc' ? { cc: autoPick.cc } : {}), points: [] };
       song.auto ||= [];
@@ -4367,8 +4349,6 @@ async function refreshOpenList() {
   try { saved = await storage.list('sequences'); } catch { saved = []; }
 }
 
-// Same rule as serve.py's safe_stem, so we can warn before replacing another song's file.
-const fileFor = name => `${stemOf(name)}.json`;
 
 async function save() {
   let name = song.name.trim();
@@ -4378,14 +4358,14 @@ async function save() {
     song.name = name;
   }
   await refreshOpenList();
-  const target = fileFor(name);
-  if (target !== fileName && saved.some(f => f.file === target)
-      && !confirm(`A saved song already uses the file ${target}. Replace it?`)) return;
+  // Saving replaces a saved song of the same name (another name never: serve.py's own_file).
+  const other = saved.find(f => f.name === name && f.file !== fileName);
+  if (other && !confirm(`A saved song is already called "${name}". Replace it?`)) return;
   try {
     if (!song.id) { song.id = M.newSongId(); snapshot = JSON.stringify(song); } // its versions are kept by it
-    const file = await storage.save('sequences', song);
+    const sent = JSON.stringify(song), file = await storage.save('sequences', song);
     fileName = file;
-    dirty = false;
+    dirty = JSON.stringify(song) !== sent; // an edit made while it saved is still unsaved
     saveWorking();
     renderFileBar();
     refreshOpenList();
@@ -4606,6 +4586,16 @@ function ownBox(ti, si) {
 }
 // A new, empty section (silent on every track, as long as the one before it) after section `after`
 // (the end of the song by default); the editor goes there.
+// While playing, the engine keeps sections by number: after sections are added or moved, the
+// section playing, the one to jump to and where playing started follow (`map`: old number -> new).
+function remapEngineSections(map) {
+  engine.loopSection = loopSec;
+  if (!engine.playing) return;
+  const f = k => (k === null || k === undefined ? k : map(k));
+  engine.section = f(engine.section);
+  if (engine.jumpTo !== null) engine.jumpTo = f(engine.jumpTo);
+  if (engine.from !== undefined && engine.from !== null) engine.from = f(engine.from);
+}
 function addSection(after = song.song.length - 1) {
   if (song.song.length >= M.MAX_SECTIONS) { toast(`A song has at most ${M.MAX_SECTIONS} sections.`); return; }
   forgetTakes();
@@ -4614,6 +4604,7 @@ function addSection(after = song.song.length - 1) {
   delete x.fill; delete x.name; delete x.fit;
   song.song.splice(after + 1, 0, x);
   if (loopSec !== null && loopSec > after) loopSec++;
+  remapEngineSections(k => (k > after ? k + 1 : k));
   songSel = edSec = after + 1;
   edFill = false;
   changed(); renderSong(); renderTracks();
@@ -4625,6 +4616,7 @@ function dupSection(i) {
   forgetTakes();
   song.song.splice(i + 1, 0, JSON.parse(JSON.stringify(song.song[i])));
   if (loopSec !== null && loopSec > i) loopSec++;
+  remapEngineSections(k => (k > i ? k + 1 : k));
   songSel = edSec = i + 1;
   changed(); renderSong(); renderTracks();
   toast(`${secName(i)} duplicated: the copy (${secName(i + 1)}) plays the same patterns, so editing one edits both until you make a box its own.`, 'ok');
@@ -4644,6 +4636,7 @@ function moveSection(i, d) {
   forgetTakes();
   [song.song[i], song.song[to]] = [song.song[to], song.song[i]];
   if (loopSec === i) loopSec = to; else if (loopSec === to) loopSec = i;
+  remapEngineSections(k => (k === i ? to : k === to ? i : k));
   if (songSel === i) songSel = to;
   if (edSec === i) edSec = to; else if (edSec === to) edSec = i;
   changed(); renderSong(); renderTracks();
@@ -4653,6 +4646,12 @@ function removeTrack(ti) {
   if (song.tracks.length <= 1) { toast('A song needs at least one track.'); return; }
   if (!confirm(`Remove the track "${t.name}"? (Undo can bring it back.)`)) return;
   M.removeTrack(song, ti);
+  engine.removeTrack(ti); // while playing, the tracks after it keep their own place
+  // Sounds are kept by track number, so the tracks after it take over the next one's synth: let
+  // what they were playing go (a held pad would otherwise ring on under another track).
+  for (const [k, l] of labSynths) if (k >= ti) l.synth.allOff(true);
+  wasAudible = [];
+  autoPick.ti = Math.min(autoPick.ti, song.tracks.length - 1);
   forgetTakes(); // takes are kept by track and section number
   views.splice(ti, 1);
   liveSound = null;

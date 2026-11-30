@@ -41,6 +41,13 @@ export async function readBundle(file) {
   if (bundle?.format !== 'mkxl-bundle' && Array.isArray(bundle?.modules) && typeof bundle.name === 'string') bundle = { format: 'mkxl-bundle', instruments: [bundle] };
   else if (bundle?.format !== 'mkxl-bundle' && Array.isArray(bundle?.tracks) && typeof bundle.name === 'string') bundle = { format: 'mkxl-bundle', sequences: [bundle] };
   if (bundle?.format !== 'mkxl-bundle') throw new Error('That file isn\'t a music export, a song or a sound.');
+  // Only songs and sounds that are what they say (as serve.py checks them on saving), so an import
+  // never stops part-way or leaves a nameless sound that breaks the lists.
+  const list = x => (Array.isArray(x) ? x : []), named = x => typeof x?.name === 'string' && x.name.trim();
+  const songsIn = list(bundle.sequences), instsIn = list(bundle.instruments);
+  bundle.sequences = songsIn.filter(s => named(s) && s.format === 'mkxl-seq' && Array.isArray(s.tracks));
+  bundle.instruments = instsIn.filter(i => named(i) && i.format === 'mkxl-inst' && Array.isArray(i.modules));
+  const skipped = songsIn.length - bundle.sequences.length + instsIn.length - bundle.instruments.length;
   const [songs, instruments, patterns, clips] = await Promise.all(['sequences', 'instruments', 'patterns', 'clips'].map(k => storage.list(k).catch(() => [])));
   const names = list => new Set(list.map(x => String(x.name)));
   const songNames = names(songs), instNames = names(instruments);
@@ -60,6 +67,7 @@ export async function readBundle(file) {
       patterns: newPatterns.length, patternsSkipped: (bundle.patterns || []).length - newPatterns.length,
       clips: newClips.length, clipsSkipped: (bundle.clips || []).length - newClips.length,
       recordings: audio.filter(a => !here(a)).length, recordingsSkipped: audio.filter(here).length,
+      broken: skipped,
     },
   };
 }

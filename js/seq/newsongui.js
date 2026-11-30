@@ -213,5 +213,6 @@ addEventListener('input', e => { if (st && e.target.id === 'ns-text') st.message
 addEventListener('keydown', e => {
   if (!st) return;
   if (e.key === 'Escape' && !document.querySelector('.sound-picker')) { e.preventDefault(); e.stopPropagation(); if (!st.busy) closeNewSong(); return; }
-  if (st.el.contains(e.target)) e.stopPropagation();
+  // Also when nothing has focus: clicking a tile redraws the dialog and focus falls to the page.
+  if (st.el.contains(e.target) || e.target === document.body || e.target === document.documentElement) e.stopPropagation();
 }, true);

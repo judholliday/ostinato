@@ -11,7 +11,7 @@
 // and calls pump() every ~25 ms while playing. gridMs is when the note's step falls on the grid
 // (before swing, its timing offset and feel), e.g. to leave out notes past the end of a render.
 import { chordAt, chordPool, moveNote, fitNotes, referenceRoot } from './chords.js';
-import { autoValue, clipOf, barTicks, meterAt, CLOCK_TICKS, RATES, SWUNG_RATES, stepAt, noteSteps, poolOrder, audible, laneValue, velOf, spanOf, stepGroups, feelNote, offOf, earliest } from './model.js';
+import { autoValue, clipOf, barTicks, meterAt, CLOCK_TICKS, RATES, SWUNG_RATES, noteSteps, poolOrder, audible, laneValue, velOf, spanOf, stepGroups, feelNote, offOf, earliest } from './model.js';
 
 export const LOOKAHEAD_MS = 120;
 const START_DELAY_MS = 40; // so the first notes aren't already late when they're sent
@@ -94,6 +94,11 @@ export class Engine {
     return { pattern: track.pattern, pos: 0, next: tick, silent: false, poolIdx: -1, count: -1 };
   }
 
+  // A track removed from the song while playing: the tracks after it keep their own place.
+  removeTrack(ti) {
+    if (this.tracks && ti >= 0 && ti < this.tracks.length) this.tracks.splice(ti, 1);
+  }
+
   pump() {
     if (!this.playing) return;
     const song = this.song();
@@ -102,6 +107,9 @@ export class Engine {
       this.tracks.push({ ...this.trackState(song.tracks[this.tracks.length], this.nextBar) });
     }
     this.tracks.length = song.tracks.length;
+    // A state whose pattern this track hasn't (tracks moved by an undo) starts again on the track's
+    // own pattern rather than stopping everything.
+    this.tracks.forEach((ts, ti) => { if (!song.tracks[ti].patterns[ts.pattern]) Object.assign(ts, this.trackState(song.tracks[ti], ts.next), { silent: ts.silent }); });
 
     // A tempo change takes effect from the next unscheduled event.
     if (song.bpm !== this.anchor.bpm) {

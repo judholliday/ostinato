@@ -1143,6 +1143,12 @@ function cleanPanel(raw, byId, mod) {
   });
   return out.some(Boolean) ? out : null;
 }
+// After a module or connection is removed: panel knobs let go of what's gone (as on reloading).
+export function prunePanel(patch) {
+  if (!patch.panel) return;
+  const panel = cleanPanel(patch.panel, byIdOf(patch), patch.mod);
+  if (panel) patch.panel = panel; else delete patch.panel;
+}
 // Where panel knob k is, 0–1 (null: the sound has nothing on it).
 export function panelValue(patch, k) {
   const t = patch.panel?.[k]?.targets[0], f = t && panelTarget(byIdOf(patch), patch.mod, t.to);
