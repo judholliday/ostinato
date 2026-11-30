@@ -36,7 +36,7 @@ export function soundTraits(patch, type) {
     || of('resonator').some(m => m.params.decay >= 4) || of('fmop').some(m => m.params.sustain < 0.2 && m.params.decay >= 3) || of('delay').some(m => m.params.feedback >= 0.6);
   // The octave it sounds in against the key played: its sources' Octave settings, by level.
   let sum = 0, weight = 0;
-  for (const m of mods) if (!m.off && Number.isFinite(m.params?.octave) && ['osc', 'string', 'piano', 'organ', 'resonator'].includes(m.type)) {
+  for (const m of mods) if (!m.off && Number.isFinite(m.params?.octave) && ['osc', 'wavetable', 'string', 'piano', 'organ', 'resonator'].includes(m.type)) {
     const w = m.type === 'resonator' && m.params.tune === 'fixed' ? 0 : (m.params.level ?? 1) || 0.01;
     sum += m.params.octave * w; weight += w;
   }

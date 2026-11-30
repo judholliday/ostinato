@@ -30,8 +30,8 @@ import { storage, placeOf, stemOf } from '../core/storage.js';
 import { STATIC } from '../core/mode.js';
 import { QWERTY, attachQwerty, qwertyRange, setQwertyScale } from '../core/qwerty.js';
 import { LabSynth, FxChain } from '../lab/engine.js';
-import { rackOf, SYNC, MODULES, turnKnob } from '../lab/patch.js';
-import { macroForCC } from '../core/knobs.js';
+import { rackOf, SYNC, MODULES, turnKnob, sendChanges } from '../lab/patch.js';
+import { macroForCC, panelForCC } from '../core/knobs.js';
 import { attachJamView } from './jamview.js';
 import * as LP from './loops.js';
 import * as TK from './takes.js';
@@ -39,6 +39,11 @@ import { jamToSong } from '../jam/tosong.js';
 import { cleanJam, isJamFile } from '../jam/model.js';
 import { keysIn, resolveKeysIn, onSetting, setting, setSettings, thruOn, clockOuts, soundFollowsOn } from '../core/settings.js';
 import { pushEdit, pushSwitch, step, unsavedText } from '../core/history.js';
+import { openShareDialog, openChangesDialog, recordingsIn, takeShared, onShared, decodeShare } from '../core/share.js';
+import { songChanges } from './songdiff.js';
+import { keepVersion, loadVersions, WORKING_MS } from './versions.js';
+import { openVersions } from './versionsui.js';
+import { exportBundle } from '../core/transfer.js';
 import { FACTORY_RACKS } from '../lab/racks.js';
 import { editSound } from '../core/editsound.js';
 import { Tap, cut, encodeWav } from '../rec/audio.js';
@@ -208,9 +213,25 @@ function load(raw, file, isDirty = false) {
   forgetTakes();
   saveWorking();
   renderAll();
+  keptAt = Date.now();
   if (kept) toast(`Undo brings back "${was}" with its unsaved changes.`);
   return kept;
 }
+
+// Your own versions (seq/versions.js): each save and share, and every 10 minutes of unsaved work.
+let keptAt = Date.now();
+setInterval(() => {
+  if (!dirty || Date.now() - keptAt < WORKING_MS) return;
+  keptAt = Date.now();
+  if (!song.id) { song.id = M.newSongId(); snapshot = JSON.stringify(song); saveWorking(); }
+  keepVersion(song, 'working');
+}, 60000);
+$('#versions').onclick = async () => {
+  openVersions({ song, list: await loadVersions(song.id), open: v => {
+    load(JSON.parse(v.doc), fileName, true); // over the open song: Save makes it the current one
+    toast(`Opened the version from ${new Date(v.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}: Save keeps it as "${song.name}"${fileName ? ', Revert goes back to the saved one' : ''}.`, 'ok');
+  } });
+};
 
 // ---------------------------------------------------------------------------------------------
 // MIDI and sound output
@@ -1986,15 +2007,15 @@ function onCC(cc, value, at) {
     renderTrack(ti);
     return;
   }
-  // A computer track's sound: the knob's macro (Tone, Mood, Shape; core/knobs.js), or a setting the
+  // A computer track's sound: its panel knob, the knob's macro (Tone, Mood, Shape; core/knobs.js), or a setting the
   // sound learned in the Sound Lab. It changes this song's copy of the sound, heard at once; the
   // song itself is updated a moment after the knob stops (every message would be a lot of work).
   const kt = song.tracks[sel.t];
   if (kt?.out === M.COMPUTER && kt.inst) {
-    const list = turnKnob(kt.inst.patch, cc, value, macroForCC);
+    const list = turnKnob(kt.inst.patch, cc, value, macroForCC, panelForCC);
     if (list) {
       const l = labSynths.get(sel.t);
-      if (l) { for (const [id, key, val] of list) l.synth.setParam(id, key, val); l.json = JSON.stringify(kt.inst.patch); }
+      if (l) { sendChanges(l.synth, list); l.json = JSON.stringify(kt.inst.patch); }
       clearTimeout(knobTimer);
       knobTimer = setTimeout(() => changed({ coalesce: true }), 200);
       return;
@@ -3126,6 +3147,7 @@ function onRecorderMessage(m) {
     case 'open-song': if (m.demo) { load(demoSong(), null); parent.postMessage({ type: 'switch-view', view: 'sequencer' }, location.origin); } else openSongFor(m.file); return true;
     case 'sequences-changed': refreshOpenList(); return true;
     case 'new-song-from-sounds': songFromSounds(m); return true;
+    case 'new-song-dialog': openNewSong(newSongEnv()); return true; // the ⌘K palette's New song…
     // Capture making an audio file: the master effects, and a track's settings if it plays on one.
     case 'rack-edit': onRackEdit(m); return true;
     case 'get-mix': soundChannel?.postMessage({ type: 'mix', masterFx: song.masterFx || null, track: song.tracks[m.ti] ? trackCopy(m.ti) : null }); return true;
@@ -3800,12 +3822,15 @@ async function save() {
   if (target !== fileName && saved.some(f => f.file === target)
       && !confirm(`A saved song already uses the file ${target}. Replace it?`)) return;
   try {
+    if (!song.id) { song.id = M.newSongId(); snapshot = JSON.stringify(song); } // its versions are kept by it
     const file = await storage.save('sequences', song);
     fileName = file;
     dirty = false;
     saveWorking();
     renderFileBar();
     refreshOpenList();
+    keptAt = Date.now();
+    keepVersion(song, 'saved');
     soundChannel?.postMessage({ type: 'sequences-changed' });
     toast(`Saved to ${placeOf('sequences', file)}`, 'ok');
   } catch (err) {
@@ -3820,6 +3845,84 @@ $('#revert').onclick = async () => {
 };
 
 $('#save').onclick = save;
+
+// Share… (core/share.js): the song in a link, every track's sound with it. Recordings don't fit, so a
+// song that plays some is offered as a file too (a ⇅ Transfer bundle with them in it).
+$('#share').onclick = async () => {
+  const files = (await storage.list('audio').catch(() => [])).map(r => r.file);
+  const hw = song.tracks.filter(t => t.out && t.out !== 'computer');
+  // The link is the next shared version (docs/sharing.md); it goes into the song once shared.
+  const id = song.id || M.newSongId(), base = song.shared || [], n = M.sharedVersion(song) + 1, at = new Date().toISOString().slice(0, 19);
+  const withVersion = label => ({ ...song, id, shared: [...base, { n, at, ...(label ? { label } : {}) }].slice(-M.MAX_SHARED) });
+  let recorded = false;
+  const version = { n, make: withVersion, record(label) {
+    const v = withVersion(label);
+    song.id = v.id;
+    song.shared = v.shared;
+    changed({ coalesce: recorded });
+    recorded = true;
+    keepVersion(song, 'shared', { n, ...(label ? { label } : {}) });
+  } };
+  openShareDialog({
+    kind: 'song', name: song.name, data: song, recordings: recordingsIn(song, files), version,
+    notes: hw.length ? [`${hw.map(t => t.name).join(', ')} play${hw.length === 1 ? 's' : ''} on MIDI gear (the microKORG XL or another), heard only where that's connected.`] : [],
+    fileText: 'Download as a file',
+    onFile: async label => {
+      const { name } = await exportBundle({ only: { sequences: [], instruments: [], patterns: [], clips: [], audio: [] }, add: { sequences: [withVersion(label)] }, name: song.name });
+      return `Downloaded "${name}". They open it with Transfer → Import (or, with Ostinato installed, open the file with it), and it's in their songs.`;
+    },
+  });
+};
+// A song from a share link: opened unsaved, as any other song is (what you had stays one Undo away).
+// When it's a shared version of a song you have (the same id; docs/sharing.md): a newer one opens
+// over yours (Save replaces yours, Revert brings it back) and says what changed; an older one, or
+// the same, opens as a separate copy.
+async function openSharedSong(text) {
+  let data;
+  try { data = M.normalizeSong((await decodeShare(text, 'song')).data); } catch (err) { toast(`Couldn't open the shared song: ${err.message}.`, 'err'); return; }
+  const mine = data.id ? await songWithId(data.id, data.name) : null;
+  parent.postMessage({ type: 'switch-view', view: 'sequencer' }, location.origin);
+  const v = data.shared?.at(-1), vName = x => `version ${x.n}${x.label ? ` (“${x.label}”)` : ''}`;
+  if (!mine) {
+    load(data, null, true); // says when what you had is one Undo away
+    toast(`Opened "${song.name}"${v ? `, ${vName(v)},` : ''} from a link. It's your copy to change: Save keeps it, Share sends yours back.`, 'ok');
+    return;
+  }
+  const cmp = M.compareShared(mine.song, data), yours = M.sharedVersion(mine.song);
+  if (cmp.state === 'same' || cmp.state === 'older') {
+    load(data, null, true);
+    toast(`Opened ${v ? vName(v) : 'a copy'} of "${data.name}" as a separate copy: ${cmp.state === 'same' ? 'you have this version already' : `your "${mine.song.name}" is at version ${yours}, later than this`}.`, 'ok');
+    return;
+  }
+  const changes = songChanges(mine.song, data);
+  keepVersion(mine.song, 'before'); // yours stays in Versions too
+  load(data, mine.file, true);
+  const both = cmp.state === 'both';
+  toast(`Opened ${vName(v)} of "${data.name}" over yours${mine.file ? ': Save keeps it, Revert brings yours back' : ''}.`, 'ok');
+  openChangesDialog({
+    title: `What changed in ${vName(v)}`,
+    intro: both
+      ? `You both changed it since version ${cmp.common || 'the first'}: this is their version, compared with yours. What you changed since then is in ${mine.file ? `your saved "${mine.song.name}" (Revert brings it back)` : 'what you had (Undo brings it back)'}.`
+      : `Compared with your version ${yours}${mine.file ? '' : ' (what you had open)'}.`,
+    changes,
+  });
+}
+// Your song with this id: the open one, else a saved one (the same name first, then the newest).
+async function songWithId(id, name) {
+  if (song.id === id) return { song: M.normalizeSong(JSON.parse(snapshot)), file: fileName };
+  try {
+    const list = await storage.list('sequences');
+    const known = list.some(r => 'id' in r);
+    let rows = known ? list.filter(r => r.id === id) : list;
+    rows = [...rows.filter(r => r.name === name), ...rows.filter(r => r.name !== name)];
+    for (const r of rows) {
+      const s = M.normalizeSong(await storage.get('sequences', r.file));
+      if (s.id === id) return { song: s, file: r.file };
+    }
+  } catch { /* no saved songs to compare with */ }
+  return null;
+}
+
 // New: the New song dialog (seq/newsongui.js). What it makes opens as a new, unsaved song in Play
 // song mode, so Play runs its sections.
 const newSongEnv = () => ({
@@ -4272,12 +4375,13 @@ setInterval(() => document.body.classList.toggle('playing', engine.playing), 200
 
 {
   const w = store.get('working', null);
+  const sharedText = takeShared('song'); // opened from a share link (index.html holds it)
   let ok = false;
   if (w?.song) {
     try { load(w.song, w.fileName || null, !!w.dirty); ok = true; } catch { /* fall back to the demo */ }
   }
   if (!ok) load(demoSong(), null);
-  if (!ok && !localStorage.getItem('mkxl.welcomed')) setTimeout(welcome, 300);
+  if (!ok && !sharedText && !localStorage.getItem('mkxl.welcomed')) setTimeout(welcome, 300);
   refreshOpenList();
   refreshInstruments();
   loadMine();
@@ -4292,4 +4396,6 @@ setInterval(() => document.body.classList.toggle('playing', engine.playing), 200
     localStorage.removeItem('mkxl.jam.working');
     if (old?.dirty && old.jam) openJam(old.jam, null);
   } catch { /* nothing to bring over */ }
+  if (sharedText) openSharedSong(sharedText);
+  onShared('song', openSharedSong);
 }

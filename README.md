@@ -239,6 +239,16 @@ It needs git to be able to reach that repository without a password prompt, e.g.
 
 **Your `data/` folder is its own git repository**, separate from the app's. The editor creates it on first start and **commits automatically** a moment after every save, so there's a history of every sound, song and pattern (`git -C data log` to see it). Nothing is pushed anywhere; to back it up online, add a private remote of your own (e.g. a private GitHub repository) and push to it. Removed items go to `deleted/` folders, and API keys, which are never committed. Set `MKXL_DATA` to keep the data somewhere else.
 
+## Contributing a sound
+
+Made an Ostinato Synth sound you'd like others to have? Send it as a pull request:
+
+1. In the Sound Lab, open the sound and click **Share…** (beside Save), then **Download as a file**. You get its file, `<name>.json`.
+2. Open it in a text editor and add two lines near the top: `"author": "your name or handle",` and `"license": "CC0-1.0",` (or `CC-BY-4.0`, `CC-BY-SA-4.0`, `MIT`). Check it has a `"type"` (Bass, Lead, Pad, Keys, Pluck, Bell, Strings, Brass, Organ, Drums, FX or Other) and a name no factory sound has.
+3. Put it in `sounds/community/`, run `node tools/community.mjs` (it rebuilds `js/lab/community.js`) and `node tools/selftest.mjs` (it checks every contributed sound), and open a pull request on github.com/judholliday/ostinato.
+
+A shared sound can use the factory samples (`factory/…`) but not your own recordings, which aren't in the file. It then appears for everyone in the library's **Community** collection, with your name. The format, and how it's kept working as Ostinato changes, is in `docs/sound-format.md`.
+
 ## License
 
 MIT (see `LICENSE`). Korg's factory sounds and documents, and the original patch charts the converted libraries come from, belong to their owners. The Grand Piano is built from measurements of the University of Iowa Electronic Music Studios' Musical Instrument Samples (a Steinway model B; theremin.music.uiowa.edu/MIS.html), which are free to use without restrictions.

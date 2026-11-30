@@ -1102,4 +1102,53 @@ function run(song, { ms, mode = 'loop', pool = () => [] } = {}) {
   for (const [, note, at] of joined) assert.equal(note, 60 + Math.round((at % 2000) / 500), `in step with the section at ${at} ms`);
   assert.ok(e2.patternStart(0) === null, 'not playing');
 }
+// Shared versions and what changed between two versions (docs/sharing.md).
+{
+  const M = await import('../js/seq/model.js');
+  const { songChanges } = await import('../js/seq/songdiff.js');
+  const { demoSong } = await import('../js/seq/demo.js');
+  const v = (n, at, label) => ({ n, at, ...(label ? { label } : {}) });
+  const kept = M.normalizeSong({ ...demoSong(), id: 'abc123def456', shared: [v(1, 't1', 'first'), { n: 0, at: 'x' }, v(2, 't2')] });
+  assert.equal(kept.id, 'abc123def456');
+  assert.deepEqual(kept.shared, [v(1, 't1', 'first'), v(2, 't2')], 'bad entries dropped');
+  assert.equal(M.sharedVersion(kept), 2);
+  assert.ok(!('id' in M.normalizeSong(demoSong())), 'nothing added to songs never shared');
+  assert.ok(!('id' in M.normalizeSong({ ...demoSong(), id: 'x/y' })), 'a bad id is dropped');
+  assert.match(M.newSongId(), /^[0-9a-z]{12}$/);
+  const C = (a, b) => M.compareShared({ shared: a }, { shared: b });
+  assert.deepEqual(C([v(1, 'a')], [v(1, 'a'), v(2, 'b')]), { state: 'newer', common: 1 });
+  assert.deepEqual(C([v(1, 'a'), v(2, 'b')], [v(1, 'a')]), { state: 'older', common: 1 });
+  assert.deepEqual(C([v(1, 'a'), v(2, 'b')], [v(1, 'a'), v(2, 'b')]), { state: 'same', common: 2 });
+  assert.deepEqual(C([v(1, 'a'), v(2, 'b')], [v(1, 'a'), v(2, 'c')]), { state: 'both', common: 1 });
+  assert.deepEqual(C([], [v(1, 'a')]), { state: 'newer', common: 0 });
+  assert.deepEqual(C([v(4, 'd'), v(5, 'e')], [v(5, 'e'), v(6, 'f')]), { state: 'newer', common: 5 }, 'capped lists line up');
+  const a = M.normalizeSong(demoSong()), b = JSON.parse(JSON.stringify(a));
+  assert.equal(songChanges(a, b).count, 0, 'no changes');
+  b.bpm = 120; b.tracks[1].name = 'Sub'; b.tracks[1].vol = 90; b.tracks[0].patterns.A.steps = [];
+  b.song[2].bars = a.song[2].bars + 1; b.song[0].play[1] = 'B' in b.tracks[1].patterns ? 'B' : null;
+  b.tracks.splice(3, 1); b.song.forEach(s => s.play.splice(3, 1));
+  b.song.push({ bars: 2, play: b.tracks.map(() => 'A') });
+  const ch = songChanges(a, b), flat = JSON.stringify(ch);
+  assert.ok(ch.song.includes('tempo 116 → 120 BPM'), flat);
+  assert.ok(ch.tracks.some(t => t.name === 'Sub' && t.changes.includes('renamed from “Bass”') && t.changes.includes(`level ${a.tracks[1].vol} → 90`)), flat);
+  assert.ok(ch.tracks.some(t => t.name === a.tracks[0].name && t.changes.includes('pattern A changed')), flat);
+  assert.ok(ch.tracks.some(t => t.name === a.tracks[3].name && t.changes[0] === 'removed'), 'a removed track: ' + flat);
+  assert.ok(ch.sections.some(s => s.changes.includes(`${a.song[2].bars} → ${a.song[2].bars + 1} bars`)), flat);
+  assert.ok(ch.sections.some(s => s.changes[0] === 'added, 2 bars'), flat);
+  assert.ok(!flat.includes('gone'), 'a removed track is said once');
+  const { changeSummary } = await import('../js/seq/songdiff.js');
+  assert.match(changeSummary(ch), /^tempo 116 → 120 BPM; .+; \d+ more$/);
+  assert.equal(changeSummary(songChanges(a, a)), 'no changes');
+  // Your own versions (seq/versions.js): no repeats, a save outranks working, working goes first when full.
+  const V = await import('../js/seq/versions.js');
+  const e = (doc, why) => ({ at: doc, why, name: 'x', doc });
+  let list = V.withVersion([], e('1', 'working'));
+  list = V.withVersion(list, e('1', 'saved'));
+  assert.deepEqual(list.map(x => x.why), ['saved'], 'the same song isn\'t kept twice; the save is said');
+  list = V.withVersion(list, e('1', 'working'));
+  assert.equal(list[0].why, 'saved', 'a later working copy of it says no more');
+  for (let i = 2; i <= 6; i++) list = V.withVersion(list, e(String(i), i % 2 ? 'saved' : 'working'), 4);
+  assert.deepEqual(list.map(x => x.doc), ['1', '3', '5', '6'], 'over the limit, working copies go first');
+  assert.equal(V.versionTitle({ why: 'shared', n: 2, label: 'faster' }), 'Shared as version 2 “faster”');
+}
 console.log('ok — sequencer model and engine');

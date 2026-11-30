@@ -169,6 +169,31 @@ await import('./spectest.mjs');
   console.log('ok — undo across documents');
 }
 
+// Share links (core/sharelink.js): a song or sound in a link's fragment, and back exactly.
+{
+  const S = await import('../js/core/sharelink.js');
+  const { demoSong } = await import('../js/seq/demo.js');
+  const { normalizeSong } = await import('../js/seq/model.js');
+  const { FACTORY } = await import('../js/lab/sounds.js');
+  const song = normalizeSong(demoSong());
+  const text = await S.encodeShare('song', song);
+  assert.match(text, /^[A-Za-z0-9_-]+$/, 'base64url: safe in a link as it is');
+  assert.deepEqual((await S.decodeShare(text)).data, song, 'the song comes back exactly');
+  const link = `https://example.org/ostinato/#song=${text}`;
+  assert.deepEqual(S.parseShareHash(link), { kind: 'song', text });
+  assert.deepEqual((await S.decodeShare(link)).data, song, 'a whole link works too');
+  assert.ok(link.length < 8000, `the Demo's link is ${link.length} characters`);
+  const kit = FACTORY.find(p => p.name === '808 Kit');
+  const t2 = await S.encodeShare('sound', kit);
+  assert.deepEqual((await S.decodeShare(t2, 'sound')).data, kit);
+  await assert.rejects(S.decodeShare(t2, 'song'), /holds a sound/);
+  await assert.rejects(S.decodeShare(text.slice(0, text.length >> 1)), /incomplete or damaged/, 'a link cut short says so');
+  await assert.rejects(S.decodeShare('abc'), /incomplete or damaged/);
+  assert.equal(S.parseShareHash('#sequencer'), null);
+  assert.deepEqual(S.recordingsIn({ a: [{ s: 'Take 1.wav' }], b: 'factory/Wind.wav' }, ['Take 1.wav', 'Other.wav']), ['Take 1.wav']);
+  console.log(`ok — share links (Demo ${(link.length / 1000).toFixed(1)} kB, 808 Kit ${(t2.length / 1000).toFixed(1)} kB)`);
+}
+
 // The Library: one list of everything (js/core/library.js).
 {
   const L = await import('../js/core/library.js');
@@ -201,7 +226,25 @@ await import('./spectest.mjs');
   assert.deepEqual(lib.find(e => e.key === 'synth:m:My Pad.json').collections, ['Mine']);
   const first = lib.find(e => e.key === `synth:f:${FACTORY[0].name}`);
   assert.ok(first.collections.includes('Mine'));
-  for (const c of COLLECTIONS) for (const s of c.sounds) if (!s.mine) assert.ok(lib.find(e => e.key === `synth:f:${s.name}`)?.collections.includes(c.title), `${s.name} in ${c.title}`);
+  for (const c of COLLECTIONS.filter(x => x.group === 'style')) for (const s of c.sounds) if (!s.mine) assert.ok(lib.find(e => e.key === `synth:f:${s.name}`)?.collections.includes(c.title), `${s.name} in ${c.title}`);
+  // From and Character: where a sound comes from is its own grouping, not a collection.
+  const { fromOf, characterOf } = await import('../js/lab/sounds.js');
+  const lib2 = L.buildLibrary({ sounds, factoryCollections: COLLECTIONS, fromOf, characterOf });
+  for (const c of COLLECTIONS.filter(x => x.group === 'from')) for (const s of c.sounds) {
+    const e = lib2.find(x => x.key === `synth:f:${s.name}`);
+    assert.equal(e?.from, c.title, `${s.name} is from ${c.title}`);
+    assert.ok(!e.collections.includes(c.title), `${s.name}: ${c.title} isn't a collection`);
+  }
+  assert.equal(lib2.find(e => e.key === 'synth:m:My Pad.json').from, 'Yours');
+  assert.equal(lib2.find(e => e.key === 'xl:p:0').from, 'microKORG XL');
+  assert.ok(L.filterLibrary(lib2, { character: 'Self-playing' }).length >= 20, 'self-playing sounds');
+  assert.ok(L.searchLibrary(lib2, 'juno-60 strings').length >= 2, 'search finds by where a sound comes from');
+  assert.ok(!lib2.some(e => e.kind === 'collection' && e.name === 'Polysix'), 'a From set isn\'t listed as a collection');
+  // The XL's factory sounds are left out of the Library's lists unless asked for; a collection lists its sounds.
+  assert.deepEqual(lib.filter(L.deviceFactory).map(e => e.key), ['xl:p:0']);
+  assert.deepEqual(L.collectionSounds(lib, lib.find(e => e.key === 'collection:m:C.json')).map(e => e.key), ['synth:m:My Pad.json', `synth:f:${FACTORY[0].name}`]);
+  const style = COLLECTIONS.find(c => c.group === 'style');
+  assert.equal(L.collectionSounds(lib, lib.find(e => e.key === `collection:f:${style.title}`)).length, style.sounds.length, 'a factory collection lists its sounds');
   assert.equal(lib.find(e => e.kind === 'jam').name, 'Late');
   assert.ok(lib.find(e => e.kind === 'recording' && e.source === 'mine').tags.includes('1:15'));
   // Search and filters.
@@ -221,7 +264,59 @@ await import('./spectest.mjs');
   assert.equal(st.recent.length, L.RECENT_MAX);
   assert.deepEqual(L.recentOf(lib, st).map(e => e.key), ['song:m:Tune.json', 'clip:m:c.json'], 'recent: newest first, gone ones skipped');
   assert.deepEqual(L.cleanState({ fav: ['a', 'a', 3], recent: [{ key: 'b', at: 1 }, { key: 2 }] }), { fav: ['a'], recent: [{ key: 'b', at: 1 }] });
+  // Sort orders: as listed (unchanged), newest / oldest by added (else modified; undated last), A–Z.
+  {
+    const list = [{ name: 'b', added: '2026-10-11' }, { name: 'C', modified: '2026-11-02T10:00:00' }, { name: 'a' }, { name: 'd', added: '2026-11-02', modified: '2026-12-01' }, { name: 'e', created: '2026-10-11T09:00:00' }];
+    const n = o => L.sortEntries(list, o).map(x => x.name).join('');
+    assert.equal(n('listed'), 'bCade');
+    assert.equal(n('nonsense'), 'bCade', 'an unknown order is as listed');
+    assert.equal(n('newest'), 'Cdeba');
+    assert.equal(n('oldest'), 'bedCa');
+    assert.equal(n('az'), 'abCde');
+    assert.equal(L.addedDate({ modified: 'x' }), 'x');
+  }
   console.log('ok — the Library');
+}
+
+// The ⌘K palette's results (js/core/palette.js).
+{
+  const L = await import('../js/core/library.js');
+  const { paletteResults } = await import('../js/core/palette.js');
+  const e = (key, kind, name, source = 'factory', more = {}) => ({ key, kind, name, type: more.type || 'X', source, tags: [], collections: [], character: [], ...more });
+  const lib = [
+    e('song:m:Bass Night.json', 'song', 'Bass Night', 'mine', { modified: 2 }), e('song:m:Old.json', 'song', 'Old', 'mine', { modified: 1 }), e('song:f:Demo', 'song', 'Demo'),
+    e('synth:f:Acid Bass', 'sound', 'Acid Bass', 'factory', { instrument: 'synth', type: 'Bass' }), e('synth:f:Sub Bass', 'sound', 'Sub Bass', 'factory', { instrument: 'synth', type: 'Bass' }),
+    e('synth:m:Bassy.json', 'sound', 'My Bassy', 'mine', { instrument: 'synth', type: 'Bass' }),
+    e('xl:p:1', 'sound', 'XL Bass', 'factory', { instrument: 'xl', type: 'Bass' }), e('xl:m:1', 'sound', 'My XL Bass', 'mine', { instrument: 'xl', type: 'Bass' }),
+    e('collection:f:Disco', 'collection', 'Disco Bass'), e('collection:m:C.json', 'collection', 'Bass picks', 'mine'),
+    e('pattern:f:Walk', 'pattern', 'Walking bass'),
+  ];
+  const cmds = [{ key: 'new', name: 'New song…', words: 'start' }, { key: 'setup', name: 'Setup', words: 'keyboard' }];
+  const ids = r => r.groups.map(g => g.id), names = (r, id) => r.groups.find(g => g.id === id)?.rows.map(x => x.e?.name ?? x.c?.name ?? x.kind);
+  let st = L.withUsed(L.withUsed(L.cleanState(null), 'song:m:Old.json', 1), 'xl:p:1', 2);
+  // Empty: recent (no XL while it isn't connected), the kinds, the commands.
+  let r = paletteResults(lib, cmds, '', { state: st });
+  assert.deepEqual(ids(r), ['recent', 'kinds', 'cmds']);
+  assert.deepEqual(names(r, 'recent'), ['Old']);
+  assert.deepEqual(names(r, 'kinds'), ['song', 'sound', 'pattern', 'collection'], 'factory collections and XL sounds aren\'t counted');
+  assert.equal(r.groups[1].rows.find(x => x.kind === 'sound').n, 3);
+  assert.deepEqual(names(paletteResults(lib, cmds, '', { state: st, xl: true }), 'recent'), ['XL Bass', 'Old'], 'the XL connected: its sounds too');
+  // Typed: commands, then each kind; yours first, then names starting with it.
+  r = paletteResults(lib, cmds, 'bass', { state: st });
+  assert.deepEqual(ids(r), ['song', 'sound', 'pattern', 'collection']);
+  assert.deepEqual(names(r, 'sound'), ['My Bassy', 'Acid Bass', 'Sub Bass']);
+  assert.deepEqual(names(r, 'collection'), ['Bass picks']);
+  assert.equal(r.hiddenXL, 2, 'XL matches are counted, not shown');
+  assert.deepEqual(names(paletteResults(lib, cmds, 'bass', { xl: true }), 'sound'), ['My Bassy', 'My XL Bass', 'Acid Bass', 'Sub Bass', 'XL Bass']);
+  assert.deepEqual(ids(paletteResults(lib, cmds, 'start')), ['cmds'], 'commands by their words');
+  assert.deepEqual(names(paletteResults(lib, cmds, 'su'), 'sound'), ['Sub Bass']);
+  // Rows per heading, More, and a scope.
+  r = paletteResults(lib, cmds, 'bass', { perKind: 1 });
+  assert.equal(r.groups.find(g => g.id === 'sound').more, 2);
+  assert.equal(paletteResults(lib, cmds, 'bass', { perKind: 1, expand: 'sound' }).groups.find(g => g.id === 'sound').more, 0);
+  assert.deepEqual(names(paletteResults(lib, cmds, '', { scope: 'song' }), 'song'), ['Bass Night', 'Old', 'Demo'], 'a kind: yours newest first, then factory');
+  assert.deepEqual(ids(paletteResults(lib, cmds, 'bass', { scope: 'song' })), ['song'], 'a scope leaves out commands and other kinds');
+  console.log('ok — the ⌘K palette');
 }
 
 // The travel version's offline list (sw.js) has every page, style and script it uses.
@@ -231,7 +326,7 @@ await import('./spectest.mjs');
   const listed = [...read(new URL('sw.js', root), 'utf8').match(/const ASSETS = \[([\s\S]*?)\];/)[1].matchAll(/'([^']+)'/g)].map(m => m[1]);
   const wanted = [...ls(root).filter(f => /\.(html|css)$/.test(f) && f !== 'editor.html'),
     ...ls(new URL('js/', root)).filter(d => !d.includes('.')).flatMap(d => ls(new URL(`js/${d}/`, root)).filter(f => f.endsWith('.js')).map(f => `js/${d}/${f}`))
-  ].filter(f => f !== 'js/xl/app.js'); // the XL editor isn't in the travel version
+  ].filter(f => f !== 'js/xl/app.js' && f !== 'js/lab/minimoog.js' && f !== 'js/lab/juno106.js' && f !== 'js/lab/arp2600.js' && f !== 'js/lab/ms20.js' && f !== 'js/lab/sound-dates-private.js'); // the XL editor isn't in the travel version; those sound sets aren't public
   const missing = wanted.filter(f => !listed.includes(f)), gone = listed.filter(f => f !== './' && !existsSync(new URL(f, root)));
   if (missing.length || gone.length) throw new Error(`sw.js ASSETS: missing ${missing.join(', ') || '-'}; not found ${gone.join(', ') || '-'}`);
   console.log(`ok — travel version's offline list (${listed.length} files)`);

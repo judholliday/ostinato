@@ -34,8 +34,16 @@
       <button class="small" id="new-sound" title="Start a new sound from Init">+ New</button>
       <button class="ghost small" id="lib-hide" title="Hide the library">⟨</button>
     </div>
-    <input id="lib-search" type="search" placeholder="Search sounds" autocomplete="off" spellcheck="false" aria-label="Search sounds">
-    <select id="lib-which" aria-label="Which sounds" title="Which sounds to list: all of them, yours, the factory ones, or a collection"></select>
+    <div class="lib-searchrow">
+      <input id="lib-search" type="search" placeholder="Search sounds" autocomplete="off" spellcheck="false" aria-label="Search sounds" title="Search sounds (Esc clears the search, then the menus)">
+      <select id="lib-sort" aria-label="Sort" title="The order of the list (As listed = by type, the usual order)"></select>
+    </div>
+    <div class="lib-filters" id="lib-filters">
+      <select id="lib-from" aria-label="From" title="Where the sounds come from: yours, Ostinato's own, or a synth whose factory sounds were rebuilt here"></select>
+      <select id="lib-style" aria-label="Style" title="A kind of music, or one of your collections"></select>
+      <select id="lib-char" aria-label="Character" title="How the sound behaves: analog drift, moving, slow to start, self-playing, glitchy, strange…"></select>
+      <button class="ghost small lib-clear" id="lib-clear" title="Clear the menus and the type: show every sound" aria-label="Clear the menus" hidden>✕</button>
+    </div>
     <div class="lib-types" id="lib-types" aria-label="Type"></div>
     <div class="lib-coll-bar" id="lib-coll-bar" hidden></div>
     <div class="lib-list" id="lib-list" tabindex="0" aria-label="Sounds"></div>
@@ -52,13 +60,16 @@
     <span id="dirty" class="dirty" hidden>unsaved</span>
     <button id="revert" class="ghost small" hidden title="Go back to the saved version of this sound (what you have now stays one Undo away)">Revert</button>
     <button id="ask-ai" class="ghost" title="Describe a sound and the AI builds it, or ask it to change this one">✦ Ask AI</button>
+    <button id="breed" class="ghost" title="Breed: children of this sound, changed at random or crossed with another sound, to find sounds nobody would patch by hand">Breed</button>
     <button id="save" class="accent" title="Save to My Sounds (data/instruments/, ⌘S)">Save</button>
+    <button id="share-sound" class="ghost" title="Send this sound to someone: a link that carries it, or a file (README.md, Contributing a sound)">Share…</button>
     <button id="delete" class="ghost" title="Remove it from My Sounds (moved to data/instruments/deleted/)">Delete</button>
     <span class="coll-wrap"><button id="coll-btn" class="ghost small" title="Put this sound in your collections (groups of sounds that work together), or take it out">☆ Collections</button>
       <div id="coll-pop" class="coll-pop" hidden></div></span>
     <span class="spacer"></span>
     <span class="field" title="Poly: chords. Mono: one note at a time, each starting fresh. Legato: one note; notes played while another is held slide to it without starting again (the classic lead and bass playing)">Play
       <span class="seg-btn" id="play-mode"><button data-play="poly">Poly</button><button data-play="mono">Mono</button><button data-play="legato">Legato</button></span></span>
+    <label class="field" title="Drift: how much each note differs from the last, like an analog synth: the oscillators a few cents apart and slowly wandering, the filter and envelopes a little different every note. Off = every note exactly the same">Drift <input type="range" id="drift" min="0" max="100" step="1"> <span id="drift-val"></span></label>
     <label class="field" id="glide-field" title="How long a mono or legato note takes to slide to the next pitch (portamento)">Glide <input type="range" id="glide" min="0" max="1000" step="1"> <span id="glide-val"></span></label>
     <span class="field" id="arp-field" title="Arpeggiator: hold a chord and it plays the notes one at a time, in time with the song. Up, Down, Up-down: by pitch. Played: in the order you pressed them. Random: any. Chord: all of them, repeated. It starts when the first key goes down">Arp
       <select id="arp-mode"></select>
@@ -71,6 +82,7 @@
     <button id="undo" class="ghost small" title="Undo (⌘Z)">↶ Undo</button>
     <button id="redo" class="ghost small" title="Redo (⇧⌘Z)">↷ Redo</button>
   </section>
+  <section id="breed-bar" class="breed-bar" hidden aria-label="Breed"></section>
 
   <main class="wrap">
     <div id="notes" class="lab-notes" hidden></div>
@@ -84,6 +96,7 @@
       <div class="scope-pane"><span class="scope-h">Spectrum <span class="hint" id="spec-hint">bass to treble</span></span>
         <span class="seg-btn spec-mode"><button data-spec="now" title="How loud each frequency is right now">Now</button><button data-spec="time" title="A spectrogram: time left to right, frequency bottom to top, brighter = louder">Over time</button></span><canvas id="scope-spec"></canvas></div>
     </div>
+    <div id="panel-knobs" hidden></div>
     <h2 class="section-head">Macros <span class="hint plain tip">Three controls every sound has, so the same knobs on your controller work on all of them. Each moves one or more of the settings below.</span></h2>
     <div id="macros" class="macros"></div>
     <h2 class="section-head">Modules</h2>

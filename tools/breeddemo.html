@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Factory samples and piano data are fetched relative to the page, as from the site root. -->
+<base href="/">
+<title>Breeding demos</title>
+<style>
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 24px; max-width: 900px; }
+  input { font: inherit; width: 14em; } button { font: inherit; padding: 4px 12px; }
+  pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; }
+</style>
+</head>
+<body>
+<h1>Breeding demos</h1>
+<p>Renders factory sounds and children bred from them (<code>js/lab/breed.js</code>) to WAV recordings, without the Sound Lab. Run on a test server (<code>MKXL_DATA=test-data</code>): files go to <code>test-data/audio/</code>. Mutate: the parent, 4 subtle and 4 wild children, and 2 children of the first wild one. Cross: both parents and 4 children.</p>
+<p><input id="a" value="P5 Sync I" aria-label="Sound A"> <input id="b" value="" placeholder="Sound B (cross)" aria-label="Sound B"> <input id="seed" value="1" style="width:4em" aria-label="Seed">
+  <button id="go">Render</button> <span id="status"></span></p>
+<pre id="out"></pre>
+<script type="module">
+  import { lineage, cross } from '/tools/breeddemo.js';
+  const $ = s => document.querySelector(s);
+  $('#go').onclick = async () => {
+    $('#status').textContent = 'Rendering…';
+    try {
+      const a = $('#a').value.trim(), b = $('#b').value.trim(), seed = $('#seed').value;
+      const lines = b ? await cross(a, b, { seed }) : await lineage(a, { seed });
+      $('#out').textContent += lines.map(l => `${l.file}: ${l.what}`).join('\n') + '\n\n';
+      $('#status').textContent = 'Done.';
+    } catch (err) { $('#status').textContent = err.message; }
+  };
+</script>
+</body>
+</html>

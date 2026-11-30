@@ -2,22 +2,31 @@
 // Set once and shared by every page (localStorage), so the same three knobs work on whatever sound
 // is playing: the Sound Lab's open sound, the Jam's selected layer, the Sequencer's selected track.
 // Starts as CC 70, 71 and 72, the first three knobs of an Akai MPK mini as it comes.
+// Also the eight panel knobs (k1…k8, CC 70–77 to start): what each does is up to the sound
+// (lab/patch.js `panel`; the Prophet-5 sounds lay them out like its front panel). On a sound with
+// a panel, a knob that is both a macro's and a panel knob turns the panel's.
 const KEY = 'mkxl.knobs';
-const DEFAULT = { tone: 70, mood: 71, shape: 72 };
+export const PANEL = ['k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7', 'k8'];
+const DEFAULT = { tone: 70, mood: 71, shape: 72, ...Object.fromEntries(PANEL.map((k, i) => [k, 70 + i])) };
+const isPanel = name => PANEL.includes(name);
 
 export function knobMap() {
   try { const v = JSON.parse(localStorage.getItem(KEY)); if (v && typeof v === 'object') return { ...DEFAULT, ...v }; } catch { /* storage unavailable */ }
   return { ...DEFAULT };
 }
-// cc: a number, or null for no knob. A knob turns one macro at a time.
+// cc: a number, or null for no knob. A knob turns one macro at a time, and is one panel knob.
 export function setKnob(name, cc) {
   const map = knobMap();
-  if (cc !== null) for (const k of Object.keys(map)) if (map[k] === cc) map[k] = null;
+  if (cc !== null) for (const k of Object.keys(map)) if (map[k] === cc && isPanel(k) === isPanel(name)) map[k] = null;
   map[name] = cc;
   try { localStorage.setItem(KEY, JSON.stringify(map)); } catch { /* storage unavailable */ }
   return map;
 }
-export const macroForCC = cc => Object.entries(knobMap()).find(([, v]) => v === cc)?.[0] || null;
+export const macroForCC = cc => Object.entries(knobMap()).find(([k, v]) => v === cc && !isPanel(k))?.[0] || null;
+// Which panel knob (0–7) a CC is, or null.
+export const panelForCC = cc => { const map = knobMap(), i = PANEL.findIndex(k => map[k] === cc); return i < 0 ? null : i; };
+// A knob doing something on this sound (so CC 1 then isn't the mod wheel).
+export const knobUsed = (patch, cc) => !!macroForCC(cc) || (panelForCC(cc) != null && !!patch?.panel?.[panelForCC(cc)]);
 // Pedals, bank select and channel-mode messages are never knobs. CC 1 (the mod wheel) can be one:
 // some controllers' first knob sends it (the user's MPK mini 3). Set to a macro, it turns that
 // macro and no longer works as the wheel.
@@ -31,6 +40,7 @@ export function unusedKnobHint(cc, where) {
   const now = Date.now();
   if (now - (hinted.get(cc) || 0) < 8000) return null;
   hinted.set(cc, now);
-  const map = knobMap(), set = ['tone', 'mood', 'shape'].map(k => map[k]).filter(v => v != null);
+  const map = knobMap(), set = ['tone', 'mood', 'shape'].map(k => map[k]).filter(v => v != null), k = panelForCC(cc);
+  if (k != null) return `Knob CC ${cc} is panel knob ${k + 1}, which does nothing on this sound (the P5 sounds have panels; see the Panel above Macros in the Sound Lab).`;
   return `Knob CC ${cc} isn't set to anything${set.length ? ` (Tone, Mood and Shape are on ${set.map(v => `CC ${v}`).join(', ')})` : ''}. To use it, click a macro's CC button ${where}, then turn the knob.`;
 }

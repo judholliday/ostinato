@@ -7,6 +7,9 @@
 //   a sample      (s…): one of your recordings, tuned, trimmed and faded, on top of the rest.
 //   a sound       (l…): any Ostinato Synth sound (a copy of its patch), played at a note for a
 //                    moment and rendered to audio by the engine, so it plays like a sample.
+//   a ring         (r…): a struck object (a drum head, a bar, a plate, a bell, a glass, a tube, a
+//                    string): up to 12 ringing modes at the shape's ratios, set going by a stick,
+//                    a mallet, a brush or a scrape. Harder hits are brighter.
 //   a click, drive, a high-pass filter, pan, level, and a choke group (pads in the same group cut each other off,
 //   like open and closed hats).
 // A layer at level 0 is off. No DOM or audio here.
@@ -51,12 +54,25 @@ export const PAD_GROUPS = [
     time('lHold', 'Hold', 0.01, 4, 0.2),
     time('lDecay', 'Decay', 0.01, 8, 1),
   ] },
+  { title: 'Ring', help: 'A struck object: a drum head, a wooden or metal bar, a plate, a bell, a glass, a tube or a string, ringing at its own (often uneven) partials', params: [
+    num('rLevel', 'Level', 0, 1.5, 0),
+    choice('rShape', 'Object', ['drum', 'bar', 'plate', 'bell', 'glass', 'tube', 'string'], 'drum'),
+    choice('rHit', 'Struck with', ['stick', 'mallet', 'brush', 'scrape'], 'stick'),
+    num('rPitch', 'Pitch', 20, 8000, 200, { unit: 'Hz', curve: 'log', help: 'The lowest partial' }),
+    time('rDecay', 'Ring', 0.02, 8, 0.6),
+    num('rDamp', 'Damping', 0, 1, 0.5, { help: 'How much faster the upper partials die: 0 = all ring as long as the lowest' }),
+    num('rModes', 'Partials', 1, 12, 8, { step: 1 }),
+    num('rTone', 'Tone', 0, 1, 0.5, { help: 'How strong the upper partials are' }),
+    num('rPos', 'Where struck', 0, 1, 0.3, { help: 'Moves which partials ring out: near the edge or the middle' }),
+    num('rBend', 'Pitch drop', 0, 12, 0, { unit: 'st', step: 0.5, help: 'A hard hit starts this much sharp and settles (a tight drum head)' }),
+  ] },
   { title: 'Out', help: '', params: [
     num('click', 'Click', 0, 1, 0, { help: 'A short tick at the start, for attack' }),
     num('drive', 'Drive', 0, 1, 0),
     num('hp', 'High-pass', 20, 12000, 20, { unit: 'Hz', curve: 'log', help: 'Takes the lows out of the whole pad (808 hats and rimshot are filtered high); 20 = off' }),
     num('pan', 'Pan', -1, 1, 0),
     num('level', 'Level', 0, 1.5, 1),
+    num('vary', 'Vary', 0, 1, 0, { help: 'Each hit a little different, like a real player: pitch, length, level and tone move a little, and softer hits are darker' }),
     num('choke', 'Choke group', 0, 4, 0, { step: 1, help: 'Pads in the same group (1–4) cut each other off, like open and closed hats; 0 = none' }),
   ] },
 ];
@@ -117,7 +133,7 @@ export function cleanPads(raw, cleanSound) {
 // Where the engine keeps a pad's rendered sound: a new render whenever what it plays changes.
 export const padSoundKey = p => `sound:${JSON.stringify([p.lSound.patch, p.lNote, p.lHold])}`;
 // How long a pad sounds (seconds), at the kit's decay `dk`, ignoring any sample.
-export const padLength = (p, dk = 1) => Math.max(p.t1Level ? p.t1Decay : 0, p.t2Level ? p.t2Decay : 0, p.nLevel ? p.nDecay : 0, 0.05) * dk;
+export const padLength = (p, dk = 1) => Math.max(p.t1Level ? p.t1Decay : 0, p.t2Level ? p.t2Decay : 0, p.nLevel ? p.nDecay : 0, p.rLevel ? p.rDecay : 0, 0.05) * dk;
 export const copyPads = pads => JSON.parse(JSON.stringify(pads));
 
 // A variation of a pad: numbers nudged at random by up to `amount` (0.15 = a little, 0.5 = wild),
@@ -126,7 +142,7 @@ export const copyPads = pads => JSON.parse(JSON.stringify(pads));
 export function varyPad(p, amount, rnd = Math.random) {
   const out = { ...p };
   for (const spec of PAD_PARAMS) {
-    if (spec.kind === 'file' || spec.kind === 'sound' || spec.key === 'lNote' || spec.key === 'choke' || spec.key === 'level' || spec.key === 'nBursts') continue;
+    if (spec.kind === 'file' || spec.kind === 'sound' || spec.key === 'lNote' || spec.key === 'choke' || spec.key === 'level' || spec.key === 'nBursts' || spec.key === 'rModes') continue;
     const v = p[spec.key];
     if (spec.kind === 'choice') { if (amount >= 0.4 && rnd() < amount * 0.25) out[spec.key] = spec.choices[Math.floor(rnd() * spec.choices.length)]; continue; }
     if (/Level$/.test(spec.key) && v === 0) continue; // a layer that's off stays off

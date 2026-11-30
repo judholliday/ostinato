@@ -27,14 +27,13 @@
     </aside>
     <section class="lib-main">
       <div class="lib-tools">
-        <b id="heading">Everything</b><span id="count" class="hint"></span>
-        <span class="seg-btn" id="source"><button data-source="">All</button><button data-source="mine">Yours</button><button data-source="factory">Factory</button></span>
+        <b id="heading">Yours</b><span id="count" class="hint"></span>
         <span class="spacer"></span>
-        <span id="sel" class="hint"></span>
-        <button class="ghost small" id="export-sel" hidden title="Download the ticked songs, sounds, patterns, clips and recordings as one file (Transfer can import it)">Export ticked</button>
-        <button class="ghost small" id="clear-sel" hidden>Untick all</button>
+        <select id="sort" aria-label="Sort" title="The order of the list (As listed = the usual order)"></select>
       </div>
-      <p class="hint tip">Everything you've kept, and what comes with Ostinato. Open takes a song, jam or sound to its tab; ☆ makes a favourite (they come first in every picker); tick several to export them together. Removed files go to a deleted/ folder at home.</p>
+      <div id="tools" class="lib-tools lib-filters" hidden></div>
+      <p class="hint tip">Click a row to open it (⌘ or ⇧ to choose several instead), or Enter on a chosen one; double-click a name of yours to rename it; ⋯ or a right-click for the rest. ☆ makes a favourite: they come first in every picker. Your collections gather sounds, for a song or ones you like together. Removed files go to a deleted/ folder at home.</p>
+      <div id="selbar" class="lib-selbar" hidden></div>
       <div id="list" class="lib-rows" tabindex="0"></div>
     </section>
   </main>

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Factory samples and piano data are fetched relative to the page, as from the site root. -->
+<base href="/">
+<title>Sound fingerprints</title>
+<style>
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 24px; max-width: 900px; }
+  table { border-collapse: collapse; width: 100%; margin-top: 12px; }
+  td, th { border-bottom: 1px solid #ddd; padding: 4px 8px; text-align: left; vertical-align: top; }
+  .moved { color: #b00; } .same { color: #070; }
+  button { font: inherit; padding: 4px 12px; }
+</style>
+</head>
+<body>
+<h1>Sound fingerprints</h1>
+<p>Renders a fixed set of factory sounds offline (Drift off, each five times) and compares their level, peak and octave-band spectrum with <code>tools/fingerprints.json</code>. A sound is listed as moved when it changed by more than 1 dB beyond the spread between renders. See <code>docs/sound-format.md</code>.</p>
+<p><button id="run">Render and compare</button> <button id="save" disabled>Download as new baseline</button> <span id="status"></span></p>
+<table><thead><tr><th>Sound</th><th>Level</th><th>Peak</th><th>Compared with the baseline</th></tr></thead><tbody id="rows"></tbody></table>
+<script type="module">
+  import { SOUNDS, fingerprint, compare } from '/tools/fingerprint.js';
+  const $ = s => document.querySelector(s), esc = s => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
+  let result = null;
+  // For scripts (the built-in browser's JavaScript tool): await window.runFingerprints()
+  window.runFingerprints = async () => {
+    const base = await fetch('/tools/fingerprints.json?' + Date.now()).then(r => (r.ok ? r.json() : { sounds: {} })).catch(() => ({ sounds: {} }));
+    const sounds = {}, moved = {};
+    $('#rows').innerHTML = '';
+    for (const [i, name] of SOUNDS.entries()) {
+      $('#status').textContent = `Rendering ${name} (${i + 1} of ${SOUNDS.length})…`;
+      const fp = sounds[name] = await fingerprint(name);
+      const diff = compare(base.sounds?.[name], fp);
+      if (diff.length) moved[name] = diff;
+      $('#rows').insertAdjacentHTML('beforeend', `<tr><td>${esc(name)}</td><td>${fp.level ?? ''} dB</td><td>${fp.peak ?? ''} dB</td>
+        <td class="${diff.length ? 'moved' : 'same'}">${diff.length ? esc(diff.join(', ')) : 'the same'}</td></tr>`);
+    }
+    result = { made: new Date().toISOString().slice(0, 10), sounds };
+    $('#status').textContent = Object.keys(moved).length ? `${Object.keys(moved).length} of ${SOUNDS.length} moved.` : 'Nothing moved.';
+    $('#save').disabled = false;
+    return { moved, result };
+  };
+  $('#run').onclick = () => window.runFingerprints();
+  $('#save').onclick = () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(result, null, 1) + '\n'], { type: 'application/json' }));
+    a.download = 'fingerprints.json';
+    a.click();
+  };
+</script>
+</body>
+</html>

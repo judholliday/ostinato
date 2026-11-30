@@ -7,22 +7,25 @@
 // under a new name, with everything that uses it updated to match.
 import { storage } from './storage.js';
 import { STATIC } from './mode.js';
+import { VERSION as SOUND_VERSION } from '../lab/patch.js';
 
 // only: export just these files ({ sequences, instruments, patterns, clips, audio }: lists of file
-// names, from the Library's selection); without it, everything.
-export async function exportBundle({ only = null } = {}) {
+// names, from the Library's selection); without it, everything. add: songs and sounds to put in as
+// they are, saved or not ({ sequences: [song], instruments: [patch] }; the Share dialog's file), and
+// name: the file's name then.
+export async function exportBundle({ only = null, add = null, name: fileName = null } = {}) {
   const pick = (kind, list) => (only ? list.filter(x => only[kind]?.includes(x.file)) : list);
   const [songs, instruments, patterns, clips] = await Promise.all(['sequences', 'instruments', 'patterns', 'clips'].map(k => storage.list(k).then(l => pick(k, l)).catch(() => [])));
   const bundle = {
     format: 'mkxl-bundle', version: 1, created: new Date().toISOString(), from: STATIC ? 'travel' : 'home',
-    sequences: await Promise.all(songs.map(s => storage.get('sequences', s.file))),
-    instruments: instruments.map(i => i.patch),
+    sequences: [...await Promise.all(songs.map(s => storage.get('sequences', s.file))), ...(add?.sequences || [])],
+    instruments: [...instruments.map(i => i.patch), ...(add?.instruments || [])],
     patterns: patterns.map(({ id, file, source, ...p }) => p),
     clips: clips.map(({ file, ...c }) => c),
   };
   bundle.audio = await recordingsFor(bundle, only?.audio || []);
   const d = new Date(), p = n => String(n).padStart(2, '0');
-  const name = `${only ? 'Selection' : 'Music'} ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}${p(d.getMinutes())}.json`;
+  const name = fileName ? `${fileName.replace(/[\\/:*?"<>|]/g, '').trim() || 'Ostinato'}.json` : `${only ? 'Selection' : 'Music'} ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}${p(d.getMinutes())}.json`;
   const url = URL.createObjectURL(new Blob([JSON.stringify(bundle)], { type: 'application/json' }));
   Object.assign(document.createElement('a'), { href: url, download: name }).click();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
@@ -33,7 +36,11 @@ export async function exportBundle({ only = null } = {}) {
 export async function readBundle(file) {
   let bundle;
   try { bundle = JSON.parse(await file.text()); } catch { throw new Error('That file isn\'t a music export.'); }
-  if (bundle?.format !== 'mkxl-bundle') throw new Error('That file isn\'t a music export.');
+  // A single sound (the Sound Lab's Download, docs/sound-format.md) or song file is imported as a
+  // bundle of one.
+  if (bundle?.format !== 'mkxl-bundle' && Array.isArray(bundle?.modules) && typeof bundle.name === 'string') bundle = { format: 'mkxl-bundle', instruments: [bundle] };
+  else if (bundle?.format !== 'mkxl-bundle' && Array.isArray(bundle?.tracks) && typeof bundle.name === 'string') bundle = { format: 'mkxl-bundle', sequences: [bundle] };
+  if (bundle?.format !== 'mkxl-bundle') throw new Error('That file isn\'t a music export, a song or a sound.');
   const [songs, instruments, patterns, clips] = await Promise.all(['sequences', 'instruments', 'patterns', 'clips'].map(k => storage.list(k).catch(() => [])));
   const names = list => new Set(list.map(x => String(x.name)));
   const songNames = names(songs), instNames = names(instruments);
@@ -48,6 +55,8 @@ export async function readBundle(file) {
     summary: {
       songs: (bundle.sequences || []).length, songsReplacing: (bundle.sequences || []).filter(s => songNames.has(s.name)).length,
       instruments: (bundle.instruments || []).length, instrumentsReplacing: (bundle.instruments || []).filter(i => instNames.has(i.name)).length,
+      // sounds saved by a newer Ostinato (docs/sound-format.md): what this one doesn't know is left out when they're opened
+      instrumentsNewer: (bundle.instruments || []).filter(i => Number(i?.version) > SOUND_VERSION).length,
       patterns: newPatterns.length, patternsSkipped: (bundle.patterns || []).length - newPatterns.length,
       clips: newClips.length, clipsSkipped: (bundle.clips || []).length - newClips.length,
       recordings: audio.filter(a => !here(a)).length, recordingsSkipped: audio.filter(here).length,

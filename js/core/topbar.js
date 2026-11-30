@@ -8,7 +8,7 @@ import { icon, fillIcons } from './icons.js';
 import { STATIC } from './mode.js';
 import { exportBundle, readBundle, importBundle } from './transfer.js';
 import { attachSetup } from './setup.js';
-import { attachTips } from './tips.js';
+import { attachTips, tipsOn, setTips } from './tips.js';
 
 export const VIEWS = [['sequencer', 'Song'], ['sounds', 'Sounds'], ['library', 'Library']];
 // The Sounds tab's two editors: the page each kind of sound opens in.
@@ -42,6 +42,17 @@ if (nav && top !== self) {
     e.preventDefault();
     parent.postMessage({ type: 'switch-view', view: a.dataset.view }, location.origin);
   });
+  // ⌘K: the palette (core/palette.js), loaded the first time. Capture phase, so a page's own keys don't see it.
+  addEventListener('keydown', e => {
+    if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.code !== 'KeyK' || e.repeat) return;
+    e.preventDefault(); e.stopPropagation();
+    const open = ([p, { typeIcon }]) => p.openPalette({ STATIC, channel: ch, typeIcon, tipsOn, setTips });
+    if (palette) open(palette); else fetchPalette().then(open);
+  }, true);
+  // Fetched while idle, so ⌘K opens at once (in the same key press) and catches what you type straight after.
+  let palette = null;
+  const fetchPalette = () => Promise.all([import('./palette.js'), import('./picker.js')]).then(m => (palette = m));
+  (window.requestIdleCallback || setTimeout)(fetchPalette, { timeout: 4000 });
   addEventListener('keydown', e => {
     if (e.altKey && e.code === 'KeyR') { e.preventDefault(); parent.postMessage({ type: 'switch-view', view: 'capture', toggle: true }, location.origin); }
   });
@@ -139,10 +150,19 @@ if (nav && top !== self) {
       } catch (err) { msg(`Couldn't export: ${err.message}`, 'err'); }
     }
   });
-  dlg.querySelector('input[type=file]').onchange = async e => {
+  dlg.querySelector('input[type=file]').onchange = e => {
     const file = e.target.files[0];
     e.target.value = '';
-    if (!file) return;
+    if (file) importFile(file);
+  };
+  // A file opened with the installed app (index.html's launchQueue): the same import, in this dialog.
+  addEventListener('message', e => {
+    if (e.origin !== location.origin || e.data?.type !== 'open-files') return;
+    msg('');
+    dlg.showModal();
+    for (const f of e.data.files || []) importFile(f);
+  });
+  async function importFile(file) {
     try {
       const { bundle, summary: s } = await readBundle(file);
       const parts = [`${s.songs} song${s.songs === 1 ? '' : 's'}${s.songsReplacing ? ` (${s.songsReplacing} replacing ones with the same name)` : ''}`,
@@ -150,9 +170,10 @@ if (nav && top !== self) {
         `${s.patterns} new pattern${s.patterns === 1 ? '' : 's'}${s.patternsSkipped ? ` (${s.patternsSkipped} already here)` : ''}`,
         `${s.clips} new clip${s.clips === 1 ? '' : 's'}${s.clipsSkipped ? ` (${s.clipsSkipped} already here)` : ''}`,
         `${s.recordings} recording${s.recordings === 1 ? '' : 's'}${s.recordingsSkipped ? ` (${s.recordingsSkipped} already here)` : ''}`];
-      if (!confirm(`Import ${parts.join(', ')}?`)) return;
+      const newer = s.instrumentsNewer ? `\n\n${s.instrumentsNewer} of the sounds ${s.instrumentsNewer === 1 ? 'was' : 'were'} made by a newer Ostinato: anything this one doesn't know is left out when ${s.instrumentsNewer === 1 ? 'it is' : 'they are'} opened, so ${s.instrumentsNewer === 1 ? 'it' : 'they'} may sound different until you update.` : '';
+      if (!confirm(`Import ${parts.join(', ')}?${newer}`)) return;
       await importBundle(bundle);
       msg(`Imported ${parts.join(', ')}.`, 'ok');
     } catch (err) { msg(err.message, 'err'); }
-  };
+  }
 }

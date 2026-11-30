@@ -57,7 +57,7 @@ if (p.AI / 'preset-index.md').exists():
 enums, problem = serve.ensure_lab_prompt()
 if enums:
     lab = serve.lab_schema(2, enums)
-    one = {'name': 'Test', 'type': 'Pad', 'about': '', 'summary': 'x', 'voices': 8, 'volume': 0.7, 'play': 'poly', 'glide': 0,
+    one = {'name': 'Test', 'type': 'Pad', 'about': '', 'summary': 'x', 'voices': 8, 'volume': 0.7, 'play': 'poly', 'glide': 0, 'drift': 0,
            'arp': {'mode': 'off', 'rate': '1/8', 'octaves': 1, 'gate': 50, 'latch': False},
            'modules': [{'id': 'osc1', 'type': 'osc', 'params': [{'key': 'wave', 'value': 'saw'}]}, {'id': 'amp1', 'type': 'amp', 'params': []}],
            'audio': [{'from': 'osc1', 'to': 'amp1'}, {'from': 'amp1', 'to': 'out'}], 'mod': []}

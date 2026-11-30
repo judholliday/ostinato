@@ -1,7 +1,7 @@
 // Offline checks for Lab patches: node tools/labtest.mjs (also run by tools/selftest.mjs)
 import assert from 'node:assert/strict';
 import { normalizePatch, cleanPatch, STARTERS, MODULES, toSlider, fromSlider, paramOf, formatValue, newId, SYNC, syncBeats, VOWELS } from '../js/lab/patch.js';
-import { FACTORY, TYPES, typeOf } from '../js/lab/sounds.js';
+import { FACTORY, TYPES, typeOf, addedOf } from '../js/lab/sounds.js';
 import { heardModules } from '../js/lab/patchview.js';
 
 for (const s of FACTORY) {
@@ -11,6 +11,10 @@ for (const s of FACTORY) {
   assert.ok(TYPES.includes(s.type), `${s.name} has a library type`);
 }
 assert.equal(new Set(FACTORY.map(s => s.name)).size, FACTORY.length, 'factory sound names are unique');
+{ // Every factory sound has the day it was added (js/lab/sound-dates.js); a new one needs tools/sounddates.mjs rerun (after committing it).
+  const undated = FACTORY.filter(s => !addedOf(s.name)).map(s => s.name);
+  if (undated.length) console.log(`   warning: ${undated.length} factory sounds have no date (commit them, then run node tools/sounddates.mjs): ${undated.slice(0, 6).join(', ')}${undated.length > 6 ? '…' : ''}`);
+}
 assert.equal(typeOf({ name: 'Wobble Bass', modules: [] }), 'Bass', 'type guessed from the name');
 assert.equal(typeOf({ name: 'Thing', modules: [{ type: 'drums' }] }), 'Drums', 'type guessed from the modules');
 assert.equal(normalizePatch({ ...STARTERS[0], type: ' Pad ' }).patch.type, 'Pad', 'type kept');
@@ -32,7 +36,8 @@ assert.deepEqual(cleanPatch(STARTERS[1]), STARTERS[1], 'normalizing twice change
       { from: 'amp1', to: 'rev' }, { from: 'rev', to: 'f' }, // global -> voice
       { from: 'e', to: 'out' }, { from: 'rev', to: 'out' }],
     mod: [{ from: 'e', to: 'f.cutoff', amount: 99999 }, { from: 'vel', to: 'amp1.level', amount: 0.5 },
-      { from: 'osc1', to: 'f.cutoff' }, { from: 'e', to: 'f.type' }],
+      { from: 'osc1', to: 'f.cutoff' }, { from: 'e', to: 'f.type' }, // a sound moving a cutoff (audio rate) is fine
+      { from: 'amp1', to: 'osc1.level' }, { from: 'osc1', to: 'rev.mix' }], // ... but not in a loop, nor an effect
     cc: { 74: 'f.cutoff', 75: 'f.type', 300: 'f.cutoff' },
   });
   assert.equal(patch.name, 'Test');
@@ -42,7 +47,7 @@ assert.deepEqual(cleanPatch(STARTERS[1]), STARTERS[1], 'normalizing twice change
   assert.deepEqual([patch.modules[0].params.wave, patch.modules[0].params.octave, patch.modules[0].params.fine], ['saw', 3, 12]);
   assert.equal(patch.modules[2].params.cutoff, 20);
   assert.deepEqual(patch.audio, [{ from: 'osc1', to: 'f' }, { from: 'f', to: 'amp1' }, { from: 'amp1', to: 'rev' }, { from: 'rev', to: 'out' }]);
-  assert.deepEqual(patch.mod, [{ from: 'e', to: 'f.cutoff', amount: 9600 }, { from: 'vel', to: 'amp1.level', amount: 0.5 }]);
+  assert.deepEqual(patch.mod, [{ from: 'e', to: 'f.cutoff', amount: 9600 }, { from: 'vel', to: 'amp1.level', amount: 0.5 }, { from: 'osc1', to: 'f.cutoff', amount: 0 }]);
   assert.deepEqual(patch.cc, { 74: 'f.cutoff' });
   assert.ok(notes.some(n => n.includes('theremin')) && notes.some(n => n.includes('amp1 → f')));
   assert.throws(() => normalizePatch({ name: 'x' }));
@@ -80,7 +85,7 @@ assert.deepEqual(cleanPatch(STARTERS[1]), STARTERS[1], 'normalizing twice change
   assert.equal(arpOrder(held, { mode: 'up', octaves: 1 })[0].vel, 100, 'each note keeps its velocity');
 }
 for (const [type, spec] of Object.entries(MODULES)) {
-  for (const p of spec.params) assert.ok(p.kind === 'choice' ? p.choices.includes(p.def) : p.kind === 'file' ? p.def === '' : p.def >= p.min && p.def <= p.max, `${type}.${p.key} default in range`);
+  for (const p of spec.params) assert.ok(p.kind === 'choice' ? p.choices.includes(p.def) : p.kind === 'file' ? p.def === '' || p.def.startsWith('factory/') : p.def >= p.min && p.def <= p.max, `${type}.${p.key} default in range`);
 }
 {
   // Drum kits: every pad note filled in, values clamped, variations stay in range.
@@ -200,6 +205,55 @@ for (const [type, spec] of Object.entries(MODULES)) {
   assert.ok(heardModules(patch).has('fb'), 'a Feedback module in a loop counts as heard');
   assert.equal(normalizePatch(patch).notes.length, 0, 'a patch with a loop in it normalises again without complaint');
   assert.ok(RACK_EFFECTS.includes('spectral') && !RACK_EFFECTS.includes('feedback') && !RACK_EFFECTS.includes('lpg'));
+}
+{
+  // The Follower listens (audio in) and modulates: it can't move anything that feeds what it hears
+  // (directly, through a filter, or through a modulator it moves), its input can come from notes
+  // into the Global follower, and what feeds it is heard only when its movement reaches something heard.
+  const raw = { modules: [{ id: 'o', type: 'osc' }, { id: 'f', type: 'filter' }, { id: 'l', type: 'lfo' }, { id: 's', type: 'sampler' }, { id: 'n', type: 'noise' },
+    { id: 'fo', type: 'follow', params: { output: 'pitch', ref: 'nonsense', gain: 99 } }, { id: 'fs', type: 'follow' }, { id: 'gf', type: 'gfollow', params: { ref: 'the note' } },
+    { id: 'dl', type: 'delay' }],
+    audio: [{ from: 'o', to: 'f' }, { from: 'f', to: 'out' }, { from: 'f', to: 'fo' }, { from: 's', to: 'fs' }, { from: 'n', to: 'fs' }, { from: 'o', to: 'gf' }, { from: 'f', to: 'dl' }, { from: 'dl', to: 'out' },
+      { from: 'fo', to: 'out' }],
+    mod: [{ from: 'l', to: 'o.pitch', amount: 10 }, { from: 'fo', to: 'o.pitch', amount: 1200 }, { from: 'fo', to: 'f.cutoff', amount: 1200 }, { from: 'fo', to: 'l.depth', amount: 0.5 },
+      { from: 'fs', to: 'f.cutoff', amount: 2400 }, { from: 'gf', to: 'dl.mix', amount: 0.5 }, { from: 'gf', to: 'o.level', amount: -0.5 }, { from: 'fo', to: 'dl.mix', amount: 0.3 }] };
+  const { patch, notes } = normalizePatch(raw);
+  assert.deepEqual(patch.audio.map(c => `${c.from}>${c.to}`), ['o>f', 'f>out', 'f>fo', 's>fs', 'n>fs', 'o>gf', 'f>dl', 'dl>out'], 'a Follower has no audio out');
+  assert.deepEqual(patch.mod.map(c => `${c.from}>${c.to}`), ['l>o.pitch', 'fs>f.cutoff', 'gf>dl.mix'],
+    'no loops (fo hears f, fed by o and l; gf hears o), and a per-note Follower can\'t move an effect');
+  assert.equal(notes.length, 6);
+  const by = Object.fromEntries(patch.modules.map(m => [m.id, m.params]));
+  assert.deepEqual([by.fo.ref, by.fo.gain, by.gf.ref], ['the note', 32, 'last note']);
+  const heard = heardModules(patch);
+  assert.ok(heard.has('fs') && heard.has('s') && heard.has('n'), 'what a Follower hears is heard through it');
+  assert.ok(!heard.has('fo'), 'a Follower that moves nothing is not heard');
+  assert.ok(!(await import('../js/lab/patch.js')).RACK_EFFECTS.includes('gfollow'));
+}
+{
+  // The Driver: no audio in or out, a modulator heard through what it moves; per-note ones can't
+  // move effects, global ones can; its recording's tempo from the setting or the file's name.
+  const P = await import('../js/lab/patch.js');
+  const raw = { modules: [{ id: 'o', type: 'osc' }, { id: 'f', type: 'filter' }, { id: 'dl', type: 'delay' }, { id: 'd', type: 'driver', params: { timing: 'sometimes' } }, { id: 'gd', type: 'gdriver' }, { id: 'idle', type: 'driver' }],
+    audio: [{ from: 'o', to: 'f' }, { from: 'f', to: 'dl' }, { from: 'dl', to: 'out' }, { from: 'o', to: 'd' }, { from: 'd', to: 'out' }],
+    mod: [{ from: 'd', to: 'f.cutoff', amount: 2400 }, { from: 'd', to: 'dl.mix', amount: 0.5 }, { from: 'gd', to: 'dl.mix', amount: 0.3 }, { from: 'gd', to: 'o.level', amount: -0.2 }] };
+  const { patch } = normalizePatch(raw);
+  assert.deepEqual(patch.audio.map(c => `${c.from}>${c.to}`), ['o>f', 'f>dl', 'dl>out'], 'a Driver has no audio in or out');
+  assert.deepEqual(patch.mod.map(c => `${c.from}>${c.to}`), ['d>f.cutoff', 'gd>dl.mix', 'gd>o.level'], 'a per-note Driver can\'t move an effect');
+  const by = Object.fromEntries(patch.modules.map(m => [m.id, m.params]));
+  assert.equal(by.d.timing, 'to the tempo');
+  assert.equal(by.d.file, 'factory/Drum Loop (100 bpm).wav', 'the Drum Loop by default');
+  assert.equal(by.gd.restart, 'free');
+  const heard = heardModules(patch);
+  assert.ok(heard.has('d') && heard.has('gd') && !heard.has('idle'), 'a Driver is heard through what it moves');
+  assert.equal(P.recordingTempo({ file: 'factory/Drum Loop (100 bpm).wav', bpm: 0 }), 100);
+  assert.equal(P.recordingTempo({ file: 'x (92.5 BPM).wav', bpm: 0 }), 92.5);
+  assert.equal(P.recordingTempo({ file: 'x (100 bpm).wav', bpm: 120 }), 120, 'the setting wins');
+  assert.equal(P.recordingTempo({ file: 'x.wav', bpm: 0 }), 0);
+  assert.ok(!P.RACK_EFFECTS.includes('gdriver'));
+  for (const n of ['Talking Chord', 'Drum-Struck Keys']) {
+    const s = FACTORY.find(x => x.name === n);
+    assert.ok(s.modules.some(m => m.type === 'driver' && m.params.timing === 'to the tempo') && !s.modules.some(m => m.type === 'sampler'), `${n} uses a Driver`);
+  }
 }
 {
   // Feedback's pitch settings and what can move it: global sources only (a Global envelope and
@@ -369,11 +423,46 @@ assert.ok(VOWELS.length === 5 && VOWELS.every(f => f.length === 3 && f[0] < f[1]
   assert.deepEqual(P.macrosOf(p).mood, []);
   assert.deepEqual(P.setMacro(p, 'tone', 0.5), [[id, 'level', 0.4]]);
   assert.ok(Math.abs(P.macroValue(p, p.macros.tone) - 0.5) < 1e-9);
-  assert.deepEqual(P.turnKnob(p, 70, 127, cc => (cc === 70 ? 'tone' : null)), [[id, 'level', 0.6]]);
-  assert.equal(P.turnKnob(p, 20, 0, () => null)[0][2], 0, 'a knob the sound learned');
+  // Knobs start from the setting: the first message after a pause only notes where the knob is.
+  const tone = cc => (cc === 70 ? 'tone' : null);
+  assert.deepEqual(P.turnKnob(p, 70, 30, tone, null, 0), [], 'the first turn moves nothing');
+  assert.ok(Math.abs(P.macroValue(p, p.macros.tone) - 0.5) < 1e-9);
+  P.turnKnob(p, 70, 40, tone, null, 10);
+  assert.ok(Math.abs(P.macroValue(p, p.macros.tone) - (0.5 + 10 * 0.5 / 97)) < 1e-9, 'then it moves from where the setting was');
+  assert.deepEqual(P.turnKnob(p, 70, 127, tone, null, 20), [[id, 'level', 0.6]], 'and reaches the end with the knob');
+  P.turnKnob(p, 70, 0, tone, null, 30); assert.ok(Math.abs(P.macroValue(p, p.macros.tone)) < 1e-9, 'and the other end');
+  P.turnKnob(p, 70, 64, tone, null, 5000); assert.ok(Math.abs(P.macroValue(p, p.macros.tone)) < 1e-9, 'after a pause the knob is noted afresh');
+  assert.equal(P.knobPickup(0.8, 20, 127), 1); assert.equal(P.knobPickup(0.8, 20, 0), 0); assert.equal(P.knobPickup(0.8, 20, 20), 0.8);
+  P.turnKnob(p, 20, 64, () => null, null, 0);
+  assert.equal(P.turnKnob(p, 20, 0, () => null, null, 10)[0][2], 0, 'a knob the sound learned');
   assert.equal(P.turnKnob(p, 21, 64, () => null), null);
   console.log(`   macros: no Tone on ${none.tone.length}, no Mood on ${none.mood.length}, no Shape on ${none.shape.length} of ${FACTORY.length}`);
   if (process.env.MACROS) console.log(none);
+}
+// The panel: knobs that move settings and connection amounts; positions read from the patch.
+{
+  const P = await import('../js/lab/patch.js');
+  const raw = { name: 'Panel test', modules: [{ id: 'o', type: 'osc' }, { id: 'f', type: 'filter' }, { id: 'e', type: 'env' }, { id: 'a', type: 'amp' }],
+    audio: [{ from: 'o', to: 'f' }, { from: 'f', to: 'a' }, { from: 'a', to: 'out' }], mod: [{ from: 'e', to: 'f.cutoff', amount: 2400 }],
+    panel: [{ label: 'Env', targets: [{ to: 'e>f.cutoff', lo: 0, hi: 9600 }, { to: 'nope>f.cutoff', lo: 0, hi: 1 }] }, null, { label: 'Cut', targets: [{ to: 'f.cutoff', lo: 30, hi: 16000 }] }] };
+  const p = P.normalizePatch(raw).patch;
+  assert.equal(p.panel.length, 3);
+  assert.equal(p.panel[0].targets.length, 1, 'a connection that isn\'t there is left out');
+  assert.equal(p.panel[1], null);
+  assert.equal(P.panelValue(p, 0), 0.25);
+  P.turnKnob(p, 70, 64, () => 'tone', cc => (cc === 70 ? 0 : null), 1e6);
+  assert.equal(p.mod[0].amount, 2400, 'a panel knob starts from where it is');
+  assert.deepEqual(P.turnKnob(p, 70, 127, () => 'tone', cc => (cc === 70 ? 0 : null), 1e6 + 10), [['mod', 0, 9600]], 'a panel knob before a macro');
+  assert.equal(p.mod[0].amount, 9600);
+  assert.equal(P.turnKnob(p, 71, 127, () => null, cc => (cc === 71 ? 1 : null)), null, 'nothing on that knob here');
+  P.setPanel(p, 2, 0); assert.equal(p.modules.find(m => m.id === 'f').params.cutoff, 30);
+  const { PROPHET5 } = await import('../js/lab/prophet5.js');
+  for (const s of PROPHET5) {
+    const f = FACTORY.find(x => x.name === s.name);
+    assert.deepEqual(f.panel.map(k => k?.targets.length || 0), s.panel.map(k => k?.targets.length || 0), `${s.name}: its panel kept`);
+    assert.ok(f.panel.slice(0, 6).every(Boolean), `${s.name}: knobs 1-6 all there`);
+  }
+  console.log('   panel: knobs move settings and connections; every P5 sound has its panel');
 }
 // Ask AI: a factory sound written as the AI answers (compact, settings as {key, value}) comes back the same.
 {
@@ -385,7 +474,7 @@ assert.ok(VOWELS.length === 5 && VOWELS.every(f => f.length === 3 && f[0] < f[1]
   for (const s of FACTORY.filter(x => !x.modules.some(m => m.type === 'drums' || m.type === 'rack'))) {
     const { patch, notes } = A.fromAnswer(asAnswer(s));
     assert.deepEqual(notes, [], `${s.name}: read back cleanly`);
-    const strip = p => JSON.stringify({ ...p, cc: {}, macros: undefined, modules: p.modules.map(m => ({ ...m, params: Object.fromEntries(Object.entries(m.params).map(([k, v]) => [k, typeof v === 'number' ? Math.round(v * 1000) / 1000 : v])) })) });
+    const strip = p => JSON.stringify({ ...p, cc: {}, macros: undefined, panel: undefined, author: undefined, license: undefined, modules: p.modules.map(m => ({ ...m, params: Object.fromEntries(Object.entries(m.params).map(([k, v]) => [k, typeof v === 'number' ? Math.round(v * 1000) / 1000 : v])) })) });
     assert.equal(strip(patch), strip(s), `${s.name}: the same sound after the AI's format`);
   }
   const bad = A.fromAnswer({ name: 'X', type: 'Pad', modules: [{ id: 'osc1', type: 'osc', params: [{ key: 'colour', value: 1 }] }, { id: 'lfo1', type: 'lfo', params: [] }],
@@ -395,5 +484,98 @@ assert.ok(VOWELS.length === 5 && VOWELS.every(f => f.length === 3 && f[0] < f[1]
   assert.equal(A.levelVolume(0.8, -12).volume, 0.4);
   assert.match(A.levelVolume(0.8, -90).note, /no sound/);
   assert.match(A.levelVolume(0.5, -40).note, /Quiet/);
+}
+// Contributed sounds (sounds/community/): clean, typed, named once, credited and licensed, using
+// only factory samples, and js/lab/community.js built from exactly these files.
+{
+  const C = await import('./community.mjs');
+  const { readFileSync, readdirSync } = await import('node:fs');
+  const { COMMUNITY } = await import('../js/lab/community.js');
+  const list = C.readCommunity();
+  const others = new Set(FACTORY.map(s => s.name).filter(n => !COMMUNITY.some(c => c.name === n)));
+  const problems = C.communityProblems(list, { normalizePatch, types: TYPES, factoryNames: others, samples: readdirSync(new URL('../samples/', import.meta.url)) });
+  assert.deepEqual(problems, [], 'contributed sounds are fine');
+  assert.equal(readFileSync(new URL('../js/lab/community.js', import.meta.url), 'utf8'), C.communityModule(list), 'js/lab/community.js is up to date (run: node tools/community.mjs)');
+  for (const c of COMMUNITY) assert.ok(FACTORY.some(s => s.name === c.name && s.author === c.author), `${c.name} is in the factory library with its author`);
+  // what the check catches
+  const bad = C.communityProblems([{ file: 'x.json', sound: { ...list[0].sound, name: 'Init', license: 'free', author: '',
+    modules: [...list[0].sound.modules, { id: 'smp', type: 'sampler', params: { file: 'My Take.wav', colour: 1 } }] } }],
+    { normalizePatch, types: TYPES, factoryNames: others, samples: [] });
+  for (const re of [/already taken/, /needs an author/, /needs a license/, /My Take\.wav/, /unknown setting colour/]) assert.ok(bad.some(n => re.test(n)), `the community check reports ${re}`);
+  console.log(`   community: ${list.length} contributed sound${list.length === 1 ? '' : 's'} checked`);
+}
+// docs/sound-format.md's module reference is generated from MODULES.
+{
+  const F = await import('./soundformat.mjs');
+  assert.equal(F.docText(), F.withReference(F.docText()), 'docs/sound-format.md lists the modules as they are (run: node tools/soundformat.mjs)');
+}
+// The fingerprint baseline (tools/fingerprint.html) names factory sounds.
+{
+  const { readFileSync } = await import('node:fs');
+  const fp = JSON.parse(readFileSync(new URL('./fingerprints.json', import.meta.url), 'utf8'));
+  const src = readFileSync(new URL('./fingerprint.js', import.meta.url), 'utf8');
+  const names = JSON.parse(src.match(/export const SOUNDS = (\[[\s\S]*?\]);/)[1].replace(/'/g, '"'));
+  for (const n of names) assert.ok(FACTORY.some(s => s.name === n) && fp.sounds[n], `fingerprint sound ${n} is a factory sound in the baseline`);
+}
+// The format's version: a file from a newer Ostinato says so, and lists what it left out.
+{
+  const { VERSION } = await import('../js/lab/patch.js');
+  const newer = normalizePatch({ ...STARTERS[0], version: VERSION + 1, modules: [...STARTERS[0].modules.map(m => m.id === 'osc1' ? { ...m, params: { ...m.params, shimmer: 1 } } : m), { id: 'q', type: 'quantum' }] });
+  assert.ok(newer.notes.some(n => /newer Ostinato/.test(n)), 'a newer file is noted');
+  assert.ok(newer.notes.some(n => /shimmer/.test(n)) && newer.notes.some(n => /quantum/.test(n)), 'its unknown settings and modules are listed');
+  assert.deepEqual(normalizePatch({ ...STARTERS[0], version: VERSION, modules: STARTERS[0].modules.map(m => ({ ...m, params: { ...m.params, shimmer: 1 } })) }).notes, [], 'unknown settings in a current file are dropped quietly (old saved sounds)');
+  assert.equal(normalizePatch({ ...STARTERS[0], author: ' A ', license: 'CC0-1.0' }).patch.author, 'A', 'author kept');
+}
+{
+  // The Wavetable module's tables: 64 waves each, never past full level, no harmonic at or above
+  // half a level's cycle length (so each level is band-limited), and the worklet code parses.
+  const W = await import('../js/lab/wavetables.js');
+  for (const name of W.WT_TABLES) {
+    const t = W.wtBuild(name, name === 'vocal' ? '6-bit' : 'clean');
+    for (const l of t.levels) {
+      assert.equal(l.data.length, W.WT_WAVES * (l.N + 1));
+      assert.ok(l.N >= 4 * l.H, `${name}: ${l.N} points hold ${l.H} harmonics`);
+      let pk = 0; for (const v of l.data) pk = Math.max(pk, Math.abs(v));
+      assert.ok((l.H < 16 || pk > 0.02) && pk < 1.2, `${name} (H ${l.H}): peak ${pk.toFixed(2)}`);
+    }
+  }
+  const s = W.wtSpectrum('harmonics', 0);
+  assert.ok(Math.abs(s.b[1] - 1) < 1e-9 && s.b[2] === 0, 'position 0 of the harmonics table is a sine');
+  new Function('AudioWorkletProcessor', 'registerProcessor', 'sampleRate', 'currentTime', 'currentFrame', W.WAVETABLE_WORKLET)(class {}, () => {}, 44100, 0, 0);
+}
+{
+  // Sound breeding (js/lab/breed.js): every factory sound mutated subtly and wildly stays clean and
+  // playable, the same seed gives the same sound, tuning only moves on purpose, and crosses keep A's
+  // sources while carrying something of B.
+  const B = await import('../js/lab/breed.js');
+  const { isSource } = await import('../js/lab/patch.js');
+  const sources = B.soundMakers;
+  for (const s of FACTORY) for (const amount of [B.SUBTLE, B.WILD]) {
+    const r = B.mutateSound(s, { amount, seed: s.name });
+    assert.deepEqual(normalizePatch(r.patch).notes, [], `${s.name} mutant is clean`);
+    assert.ok(sources(r.patch).length && r.patch.audio.some(c => c.to === 'out'), `${s.name} mutant can be heard`);
+    assert.ok(r.notes.length, `${s.name} mutant says what changed`);
+    assert.notEqual(JSON.stringify([r.patch.modules, r.patch.mod]), JSON.stringify([normalizePatch(s).patch.modules, normalizePatch(s).patch.mod]), `${s.name} mutant differs`);
+    if (amount === B.SUBTLE) for (const m of s.modules) {
+      const n = r.patch.modules.find(x => x.id === m.id);
+      if (n && isSource(m.type)) for (const k of ['octave', 'semi', 'root', 'tune']) if (k in (n.params || {})) assert.equal(n.params[k], normalizePatch(s).patch.modules.find(x => x.id === m.id).params[k], `${s.name}: a subtle mutant keeps ${m.id}.${k}`);
+    }
+  }
+  const g = n => FACTORY.find(s => s.name === n);
+  assert.deepEqual(B.mutateSound(g('Glass Bell'), { amount: B.WILD, seed: 4 }), B.mutateSound(g('Glass Bell'), { amount: B.WILD, seed: 4 }), 'mutation is seeded');
+  assert.notDeepEqual(B.mutateSound(g('Glass Bell'), { seed: 4 }).patch, B.mutateSound(g('Glass Bell'), { seed: 5 }).patch, 'another seed, another mutant');
+  const pairs = [['Glass Bell', 'Beat Shredder'], ['808 Kit', 'Soft Pad'], ['Grand Piano', 'Acid Steps'], ['B3 Jazz', 'Melted Piano'], ['Soft Pad', '808 Kit'], ['Saw Lead', 'Frozen Piano']];
+  for (const [a, b] of pairs) for (const seed of [1, 2, 3]) {
+    const r = B.crossSounds(g(a), g(b), { seed });
+    assert.deepEqual(normalizePatch(r.patch).notes, [], `${a} × ${b} is clean`);
+    assert.ok(sources(r.patch).length, `${a} × ${b} can be heard`);
+    const have = sources(r.patch).map(m => m.type);
+    assert.ok(sources(normalizePatch(g(a)).patch).every(m => have.includes(m.type)), `${a} × ${b} keeps A's sources`);
+    assert.ok(r.fromB > 0 && r.notes[0].includes(b), `${a} × ${b} carries something of B (${r.notes.join(' ')})`);
+    assert.equal(r.patch.name, B.crossName(a, b));
+  }
+  assert.deepEqual(B.crossSounds(g('Glass Bell'), g('Soft Pad'), { seed: 9 }), B.crossSounds(g('Glass Bell'), g('Soft Pad'), { seed: 9 }), 'crossing is seeded');
+  assert.equal(B.mutantName('Glass Bell mutant 3', 4), 'Glass Bell mutant 4', 'a mutant of a mutant keeps the first name');
+  assert.ok(B.crossName('A very long sound name here', 'Another long sound name').length <= 40);
 }
 console.log(`ok — Lab patches (${FACTORY.length} factory sounds)`);

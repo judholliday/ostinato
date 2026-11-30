@@ -31,7 +31,7 @@ function paramLine(p) {
 }
 function moduleText(type) {
   const m = MODULES[type];
-  const role = m.modOut ? 'modulation source' : m.audioIn && m.audioOut ? 'audio in → out' : m.audioOut ? 'audio source (out only)' : 'audio in only';
+  const role = m.modOut ? (m.audioIn ? 'modulation source with a sound input (connect audio into it; it follows that sound)' : 'modulation source') : m.audioIn && m.audioOut ? 'audio in → out' : m.audioOut ? 'audio source (out only)' : 'audio in only';
   const own = !m.modOut && m.params.some(p => p.key === 'attack') && m.params.some(p => p.key === 'release') ? '; has its own envelope' : '';
   const targets = Object.entries(m.targets || {}).map(([k, t]) => `\`${k}\` (${fmt(t.min)} to ${fmt(t.max)}${t.unit ? ` ${t.unit}` : ''})`);
   return [`### \`${type}\`: ${m.label} (${m.scope === 'voice' ? 'per note' : 'one for all notes'}; ${role}${own})`,
@@ -63,12 +63,22 @@ from a keyboard or the sequencer. Answer with the patch, in the JSON form asked 
   note's volume envelope) on its way out; that's what makes notes start and stop. Modules with
   their own envelope (piano, string, drums, a one-shot sampler, a low-pass gate, a resonator) end by
   themselves.
-- **Modulation connections** \`{from, to, amount}\`: \`from\` is an \`env\`, \`lfo\`, \`seq\`, \`glfo\`,
-  \`genv\`, \`gseq\` module or a built-in source (${Object.entries(SOURCES).map(([k, s]) => `\`${k}\` = ${s.label}`).join(', ')});
+- **Modulation connections** \`{from, to, amount}\`: \`from\` is an \`env\`, \`lfo\`, \`seq\`, \`chaos\`, \`sh\`, \`slew\`, \`follow\`, \`driver\`, \`glfo\`,
+  \`genv\`, \`gseq\`, \`gchaos\`, \`gsh\`, \`gslew\`, \`gfollow\`, \`gdriver\` module or a built-in source (${Object.entries(SOURCES).map(([k, s]) => `\`${k}\` = ${s.label}`).join(', ')});
   \`to\` is \`"<module id>.<target>"\` using the targets listed per module. The amount is in the
   target's units (cents for pitch and filter cutoff: 1200 = an octave; plain numbers for levels).
-  A global effect can only be moved by something global: \`wheel\`, \`glfo\`, \`genv\` or \`gseq\`.
-  An env or a per-note lfo/seq may not move a global effect.
+  A global effect can only be moved by something global: \`wheel\`, \`glfo\`, \`genv\`, \`gseq\`, \`gchaos\`, \`gsh\`, \`gslew\`, \`gfollow\` or \`gdriver\`.
+  An env or a per-note lfo/seq/chaos/sh/slew may not move a global effect. A Sample & hold
+  (\`sh\`) or Slew (\`slew\`) works on whatever is connected to its own \`input\` target (e.g.
+  \`lfo1 → sh1.input\`, \`sh1 → slew1.input\`, then \`slew1 → osc1.pitch\`); a Sample & hold with
+  nothing connected catches white noise. No modulation loops (two modulators moving each other).
+  \`key\` is where the note is (0 at C4, ±1 four octaves away); \`random\` is a new value −1…1 for
+  every note (small amounts on pitch or cutoff make each note a little different).
+- **Audio-rate modulation:** a per-note sound module (osc, noise, fmop, …) can also be a
+  modulation \`from\`, moving another per-note module's setting at audio rate: an oscillator into a
+  filter's cutoff (a growling, metallic filter FM; amounts of 600–2400 cents), or into another
+  oscillator's level (ring modulation) or pitch. Not into effects, and never in a loop (the target
+  mustn't feed the source). It needn't also go to the output.
 - Square, saw and rise LFO waves reach about ±0.848 of the amount (sine and triangle ±1).
 - Step sequences (\`seq\`, \`gseq\`): each step −12…12 is a twelfth of the amount, so amount 1200 on
   a pitch makes the steps semitones.
@@ -85,7 +95,9 @@ from a keyboard or the sequencer. Answer with the patch, in the JSON form asked 
 # Playing settings
 - \`voices\`: 1–${MAX_VOICES} notes at once. \`play\`: ${PLAY_MODES.map(p => JSON.stringify(p)).join(', ')} (mono and legato
   play one note; legato slides without restarting the envelopes). \`glide\`: seconds (0–2) a mono or
-  legato note takes to slide to the next.
+  legato note takes to slide to the next. \`drift\`: 0–1, how much each note differs like an analog synth's
+  (oscillators a few cents apart and wandering, filter and envelopes slightly different each note):
+  0.2–0.5 for warm analog polysynth, pad, string-machine and brass sounds; 0 for digital, FM, sampled and exact sounds.
 - \`arp\`: the arpeggiator, or mode "off": mode ${ARP_MODES.map(m => JSON.stringify(m)).join(', ')}; rate ${ARP_RATES.map(r => JSON.stringify(r)).join(', ')};
   octaves 1–4; gate 5–100 (% of each step); latch true/false. Only when the request asks for an
   arpeggio or the sound is meant to play patterns by itself.

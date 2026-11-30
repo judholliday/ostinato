@@ -4,6 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Ostinato</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <meta name="theme-color" content="#161618">
   <style>
     :root { --bg: #111214; color-scheme: dark; }
     @media (prefers-color-scheme: light) { :root { --bg: #bdbcb5; color-scheme: light; } }
@@ -67,6 +70,7 @@
       if (view === 'capture') { setDrawer(true); if (current) return; view = 'sequencer'; }
       if (view === 'sounds') view = sounds;
       // The Jam is a view of the song in the Sequencer page (Arrange | Jam) since Nov 2026.
+      if (view === 'arrange') { frames.sequencer.contentWindow?.postMessage({ type: 'song-view', view: 'arrange' }, location.origin); view = 'sequencer'; }
       if (view === 'jam') { frames.sequencer.contentWindow?.postMessage({ type: 'song-view', view: 'jam' }, location.origin); view = 'sequencer'; }
       if (!frames[view]) view = view === 'instruments' ? 'lab' : 'sequencer';
       if (view === 'lab' || view === 'instruments') { sounds = view; try { localStorage.setItem('mkxl.sounds', view); } catch { /* storage unavailable */ } }
@@ -96,10 +100,35 @@
       else if (m?.type === 'toggle-drawer') setDrawer(!drawer);
       else if (m?.type === 'view-hello') { e.source?.postMessage({ type: 'view', view: current }, location.origin); e.source?.postMessage({ type: 'drawer', open: drawer }, location.origin); } // a page loaded
     });
-    addEventListener('hashchange', () => show(location.hash.slice(1)));
+    // A share link (#song=… or #sound=…, js/core/share.js): held here until its page takes it
+    // (window.takeShared, called by the page when it starts or when told { type: 'shared' }), and the
+    // address goes back to the tab's, so a reload doesn't open it again.
+    const SHARED_VIEW = { song: 'sequencer', sound: 'lab' };
+    let shared = null;
+    window.takeShared = kind => { if (shared?.kind !== kind) return null; const t = shared.text; shared = null; return t; };
+    function takeLink() {
+      const m = /^(song|sound)=(.+)$/.exec(location.hash.slice(1));
+      if (!m) return false;
+      shared = { kind: m[1], text: m[2] };
+      show(SHARED_VIEW[m[1]]);
+      frames[SHARED_VIEW[m[1]]].contentWindow?.postMessage({ type: 'shared', kind: m[1] }, location.origin);
+      return true;
+    }
+    addEventListener('hashchange', () => { if (!takeLink()) show(location.hash.slice(1)); });
     addEventListener('keydown', e => { if (e.key === 'Escape' && drawer) setDrawer(false); });
     for (const frame of Object.values(frames)) frame.addEventListener('load', syncTitle);
-    show(location.hash.slice(1));
+    if (!takeLink()) show(location.hash.slice(1));
+    // Installed (manifest.webmanifest), Ostinato is offered for opening .json files: a ⇅ Transfer
+    // export goes to the Library page, whose Transfer dialog asks before importing it.
+    if ('launchQueue' in window) launchQueue.setConsumer(async params => {
+      if (!params.files?.length) return;
+      const files = await Promise.all(params.files.map(h => h.getFile()));
+      show('library');
+      const send = () => frames.library.contentWindow.postMessage({ type: 'open-files', files }, location.origin);
+      let loaded = false;
+      try { loaded = frames.library.contentWindow.location.pathname.endsWith('library.html') && frames.library.contentDocument.readyState === 'complete'; } catch { /* not yet */ }
+      if (loaded) send(); else frames.library.addEventListener('load', send, { once: true });
+    });
   </script>
 </body>
 </html>

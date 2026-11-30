@@ -1,10 +1,11 @@
 // Every sound Ostinato knows, across instruments, in one shape for the Sound Lab's library and the
 // sound picker (core/soundpicker.js):
-//   { key, instrument, name, type, bank, mine, sound }
+//   { key, instrument, name, type, bank, mine, sound, added? }
+// added: when it was first added (factory: lab/sound-dates.js; yours: when first saved, else modified).
 // instrument: 'synth' (Ostinato Synth, the Lab's engine) or a device id ('xl'); sound: as in
 // core/sounding.js ({ kind: 'lab', name, patch } or { kind: 'xl', name, data }).
 // Types are one vocabulary for all instruments (XL types like "Pluck & Stab" become "Pluck").
-import { FACTORY, typeOf, COLLECTIONS } from '../lab/sounds.js';
+import { FACTORY, typeOf, COLLECTIONS, addedOf } from '../lab/sounds.js';
 import { storage } from './storage.js';
 import { DEVICES } from './devices.js';
 import { STATIC } from './mode.js';
@@ -24,9 +25,9 @@ export async function synthSounds() {
   try { mine = (await storage.list('instruments')).filter(x => !x.patch?.kind); } catch { /* none */ } // racks and collections aren't sounds
   return [
     ...mine.map(x => ({ key: `synth:m:${x.file}`, instrument: 'synth', name: x.name, type: typeOf(x.patch), bank: 'My Sounds', mine: true,
-      file: x.file, sound: { kind: 'lab', name: x.name, patch: x.patch } })),
+      file: x.file, modified: x.modified, added: x.created || x.patch?.created || x.modified, sound: { kind: 'lab', name: x.name, patch: x.patch } })),
     ...FACTORY.map(p => ({ key: `synth:f:${p.name}`, instrument: 'synth', name: p.name, type: typeOf(p), bank: 'Factory', mine: false,
-      sound: { kind: 'lab', name: p.name, patch: p } })),
+      added: addedOf(p.name), sound: { kind: 'lab', name: p.name, patch: p } })),
   ];
 }
 

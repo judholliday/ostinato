@@ -240,10 +240,10 @@ def lab_schema(n, enums):
     arp = {'type': 'object', 'required': ['mode', 'rate', 'octaves', 'gate', 'latch'], 'properties': {
         'mode': {'type': 'string', 'enum': enums['arpModes']}, 'rate': {'type': 'string', 'enum': enums['arpRates']},
         'octaves': {'type': 'integer', 'minimum': 1, 'maximum': 4}, 'gate': {'type': 'number', 'minimum': 5, 'maximum': 100}, 'latch': {'type': 'boolean'}}}
-    option = {'type': 'object', 'required': ['name', 'type', 'about', 'summary', 'voices', 'volume', 'play', 'glide', 'arp', 'modules', 'audio', 'mod'], 'properties': {
+    option = {'type': 'object', 'required': ['name', 'type', 'about', 'summary', 'voices', 'volume', 'play', 'glide', 'drift', 'arp', 'modules', 'audio', 'mod'], 'properties': {
         'name': {'type': 'string'}, 'type': {'type': 'string', 'enum': enums['types']}, 'about': {'type': 'string'}, 'summary': {'type': 'string'},
         'voices': {'type': 'integer', 'minimum': 1, 'maximum': enums['maxVoices']}, 'volume': {'type': 'number', 'minimum': 0, 'maximum': 1},
-        'play': {'type': 'string', 'enum': enums['playModes']}, 'glide': {'type': 'number', 'minimum': 0, 'maximum': 2}, 'arp': arp,
+        'play': {'type': 'string', 'enum': enums['playModes']}, 'glide': {'type': 'number', 'minimum': 0, 'maximum': 2}, 'drift': {'type': 'number', 'minimum': 0, 'maximum': 1}, 'arp': arp,
         'modules': {'type': 'array', 'items': module, 'minItems': 1, 'maxItems': enums['maxModules']},
         'audio': {'type': 'array', 'items': link, 'minItems': 1}, 'mod': {'type': 'array', 'items': mod}}}
     return {'type': 'object', 'required': ['options'], 'properties': {
@@ -644,8 +644,13 @@ def list_sequences():
             song = json.loads(f.read_text())
         except (OSError, ValueError):
             continue
+        shared = song.get('shared') if isinstance(song.get('shared'), list) else []
+        last = shared[-1] if shared and isinstance(shared[-1], dict) else {}
         out.append({'file': f.name, 'name': song.get('name') or f.stem,
-                    'modified': time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(f.stat().st_mtime))})
+                    'modified': time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(f.stat().st_mtime)),
+                    # shared versions (docs/sharing.md): the page finds a version that comes back by id
+                    'id': song.get('id') if isinstance(song.get('id'), str) else None,
+                    'version': last.get('n') if isinstance(last.get('n'), int) else 0})
     out.sort(key=lambda m: m['modified'], reverse=True)
     return out
 
@@ -680,8 +685,10 @@ def list_instruments():
             patch = json.loads(f.read_text())
         except (OSError, ValueError):
             continue
+        modified = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(f.stat().st_mtime))
+        created = patch.get('created') if isinstance(patch.get('created'), str) else None
         out.append({'file': f.name, 'name': patch.get('name') or f.stem, 'patch': patch,
-                    'modified': time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(f.stat().st_mtime))})
+                    'modified': modified, 'created': created or modified})
     out.sort(key=lambda m: m['name'].lower())
     return out
 
@@ -693,6 +700,17 @@ def save_instrument(req):
         raise ValueError('not a Lab instrument')
     INSTRUMENTS.mkdir(parents=True, exist_ok=True)
     path = INSTRUMENTS / f"{safe_stem(patch.get('name') or 'Untitled')}.json"
+    # When it was first saved: kept from the file it replaces (or that file's date), else the one the
+    # patch brings (a sound renamed in the Library), else now.
+    created = patch.get('created') if isinstance(patch.get('created'), str) else None
+    if path.is_file():
+        try:
+            created = json.loads(path.read_text()).get('created')
+        except (OSError, ValueError, AttributeError):
+            created = None
+        if not isinstance(created, str) or not created:
+            created = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(path.stat().st_mtime))
+    patch = dict(patch, created=created or time.strftime('%Y-%m-%dT%H:%M:%S'))
     path.write_text(json.dumps(patch, indent=1) + '\n')
     commit_data(f"Save instrument {patch.get('name') or path.stem}")
     return path.name

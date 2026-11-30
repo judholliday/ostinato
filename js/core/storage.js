@@ -82,10 +82,11 @@ const browser = {
     const rows = await allOf(kind);
     const out = rows.map(r => {
       if (kind === 'audio') return { file: r.file, name: r.name, size: r.size, seconds: r.seconds, modified: r.modified };
-      if (kind === 'instruments') return { file: r.file, name: r.name, patch: r.value, modified: r.modified };
+      if (kind === 'instruments') return { file: r.file, name: r.name, patch: r.value, modified: r.modified, created: r.value?.created || r.modified };
       if (kind === 'patterns') return { ...r.value, id: `mine:${r.file}`, file: r.file, source: 'mine' };
       if (kind === 'clips') return { ...r.value, file: r.file };
-      return { file: r.file, name: r.name, modified: r.modified };
+      // songs: their shared id and version too (docs/sharing.md), as serve.py lists them
+      return { file: r.file, name: r.name, modified: r.modified, ...(kind === 'sequences' ? { id: r.value?.id ?? null, version: r.value?.shared?.at?.(-1)?.n ?? 0 } : {}) };
     });
     return kind === 'instruments' ? out.sort((a, b) => a.name.localeCompare(b.name))
       : out.sort((a, b) => String(b.modified || b.created).localeCompare(String(a.modified || a.created)));
@@ -119,8 +120,14 @@ const browser = {
       await tx('clips', 'readwrite', st => st.put({ file, name: c.name, modified: c.modified, value: c }));
       return file;
     }
-    // Songs and instruments replace a file of the same name, as at home.
+    // Songs and instruments replace a file of the same name, as at home; an instrument keeps the
+    // date it was first saved (`created`, as serve.py does).
     const file = `${stemOf(value.name || 'Untitled')}.json`;
+    if (kind === 'instruments') {
+      const old = await tx(kind, 'readonly', st => st.get(file));
+      const own = v => (typeof v === 'string' && v) || '';
+      value = { ...value, created: old ? own(old.value?.created) || old.modified || now() : own(value.created) || now() };
+    }
     await tx(kind, 'readwrite', st => st.put({ file, name: value.name, modified: now(), value }));
     return file;
   },

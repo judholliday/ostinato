@@ -7,7 +7,7 @@ import { STATIC } from './mode.js';
 import { portLabel } from './midiports.js';
 import { QWERTY, QWERTY_LABEL, qwertyBase, setQwertyBase, qwertyRange } from './qwerty.js';
 import { keysIn, chooseKeysIn, onSetting, setSetting, thruOn, clockOuts, soundFollowsOn } from './settings.js';
-import { knobMap, setKnob, knobCC } from './knobs.js';
+import { knobMap, setKnob, knobCC, PANEL } from './knobs.js';
 import { tipsOn, setTips } from './tips.js';
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -31,7 +31,7 @@ export function attachSetup(before) {
     btn.innerHTML = `${icon('keys')}<span class="setup-keys">${esc(other ? `Play from ${nameOf(other)}?` : nameOf(k))}${k && k !== QWERTY && midi && !there ? ' (not connected)' : ''}</span><i class="keys-led"></i>`;
     btn.classList.toggle('fix', !!other);
     btn.title = other ? `Notes are coming from ${nameOf(other)}, but Ostinato is listening to ${nameOf(k)}. Click to play from ${nameOf(other)}.`
-      : `Setup: the keyboard you play (${nameOf(k)}), on every tab, the knobs for Tone, Mood and Shape, and how Song talks to your gear`;
+      : `Setup: the keyboard you play (${nameOf(k)}), on every tab, the knobs for Tone, Mood, Shape and the panels, and how Song talks to your gear`;
   }
   // The lights on the button and in the panel: green for the chosen keyboard, amber for another.
   function flash(ok) {
@@ -64,6 +64,9 @@ export function attachSetup(before) {
         <h4>Knobs</h4>
         <p class="hint">Three controls every Sound Lab sound has, turned by the same knobs on every tab. Click one, then turn the knob on your controller; click again for no knob.</p>
         <div class="setup-knobs">${MACROS.map(([name, label, what]) => `<label title="${label}: ${what}">${label}
+          <button class="small macro-cc${learning === name ? ' learning' : ''}" data-knob="${name}">${learning === name ? 'turn a knob…' : map[name] != null ? `CC ${map[name]}` : 'no knob'}</button></label>`).join('')}</div>
+        <p class="hint">Panel knobs: eight more for sounds that lay out their own front panel (the P5 sounds: cutoff, resonance, envelope amount…). Turned on such a sound, a knob does what its panel says, even if it is also a macro's knob.</p>
+        <div class="setup-knobs">${PANEL.map((name, i) => `<label>${i + 1}
           <button class="small macro-cc${learning === name ? ' learning' : ''}" data-knob="${name}">${learning === name ? 'turn a knob…' : map[name] != null ? `CC ${map[name]}` : 'no knob'}</button></label>`).join('')}</div>
       </section>
       <section>

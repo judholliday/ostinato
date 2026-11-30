@@ -37,7 +37,7 @@ export const GENRES = [
     'a broken, skittering beat, a warm bass, a plucked figure, a soft pad and a small melody'),
   g('berlin', 'Berlin school', [100, 118], 50, 'half', 'sparse', ['minor', 'dorian'], ['arp', 'bass', 'pad', 'lead'], ['Berlin School'],
     'no beat or almost none: interlocking sequencer lines that shift slowly, a drone bass, a wide pad, a slow lead'),
-  g('ambient', 'Ambient', [68, 86], 50, 'half', 'sparse', ['major', 'dorian', 'minor'], ['pad', 'pad', 'arp', 'lead'], ['Ambient & Textures', 'Grain Clouds'],
+  g('ambient', 'Ambient', [68, 86], 50, 'half', 'sparse', ['major', 'dorian', 'minor'], ['pad', 'pad', 'arp', 'lead'], ['Ambient & Textures'],
     'no drums: slow overlapping pads, a few ringing notes, a great deal of space'),
   g('cinematic', 'Cinematic', [78, 100], 50, 'halftime', 'sparse', ['minor', 'harmonic minor'], ['drums', 'bass', 'pad', 'arp', 'lead'], ['Cinematic Synths'],
     'a slow half-time pulse, a deep bass, swelling strings and pads, a repeating figure that builds'),

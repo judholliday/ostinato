@@ -210,7 +210,42 @@ export function normalizeSong(raw) {
     swing: clamp(raw.swing, 50, 75, 50),
     scale, meter: METERS.includes(raw.meter) ? raw.meter : '4/4', chords: cleanChords(raw.chords), tracks, song, auto: cleanAuto(raw.auto, tracks.length),
     masterFx: cleanFx(raw.masterFx), mix: cleanMix(raw.mix),
+    ...cleanShared(raw), // shared versions (docs/sharing.md)
   };
+}
+
+// Shared versions (docs/sharing.md): a song gets an id the first time it's shared, and one entry per
+// share, { n, at, label? }, newest last. Absent until then.
+export const MAX_SHARED = 50;
+export function cleanShared(raw) {
+  const id = typeof raw?.id === 'string' && /^[A-Za-z0-9_-]{6,32}$/.test(raw.id) ? raw.id : null;
+  if (!id) return {};
+  const shared = (Array.isArray(raw.shared) ? raw.shared : []).filter(v => Number.isInteger(v?.n) && v.n > 0 && typeof v.at === 'string')
+    .map(v => ({ n: v.n, at: v.at.slice(0, 24), ...(typeof v.label === 'string' && v.label.trim() ? { label: v.label.trim().slice(0, 60) } : {}) }))
+    .slice(-MAX_SHARED);
+  return { id, shared };
+}
+export const sharedVersion = song => song?.shared?.at(-1)?.n ?? 0;
+export const newSongId = (rand = Math.random) => Array.from({ length: 12 }, () => '0123456789abcdefghijklmnopqrstuvwxyz'[Math.floor(rand() * 36)]).join('');
+// How an incoming song stands against yours (same id): 'newer' (it continues your latest shared
+// version), 'same', 'older', or 'both' (each has versions the other lacks); with the newest version
+// you both have (`common`, 0 for none).
+export function compareShared(mine, theirs) {
+  const a = mine?.shared || [], b = theirs?.shared || [];
+  const same = (x, y) => x && y && x.n === y.n && x.at === y.at;
+  let k = 0;
+  while (k < a.length && k < b.length && same(a[k], b[k])) k++;
+  // Lists are capped, so the oldest entries may be gone: line them up by the first entry of the shorter.
+  if (k === 0 && a.length && b.length && a[0].n !== b[0].n) {
+    const off = b.findIndex(v => same(v, a[0])), off2 = a.findIndex(v => same(v, b[0]));
+    if (off > 0) { while (k < a.length && off + k < b.length && same(a[k], b[off + k])) k++; return result(a.length - k, b.length - off - k, a[k - 1]); }
+    if (off2 > 0) { while (off2 + k < a.length && k < b.length && same(a[off2 + k], b[k])) k++; return result(a.length - off2 - k, b.length - k, b[k - 1]); }
+  }
+  return result(a.length - k, b.length - k, a[k - 1]);
+  function result(onlyMine, onlyTheirs, last) {
+    const common = last?.n ?? 0;
+    return { state: onlyMine && onlyTheirs ? 'both' : onlyTheirs ? 'newer' : onlyMine ? 'older' : 'same', common };
+  }
 }
 
 export const AUTO_TARGETS = { level: 'Level', filter: 'Filter', cc: 'CC' };

@@ -420,11 +420,22 @@ function populatePorts() {
     const pick = ports.find(p => p.id === prev) || ports.find(p => p.id === preferId) || ports.find(guess);
     sel.value = pick ? pick.id : '';
   };
+  const was = { found: state.synthFound, inId: state.input?.id, outId: state.output?.id, status: xlStatus };
   fill($('#midi-in'), ins, prefs.inId, looksLikeSynthIn);
   fill($('#midi-out'), outs, prefs.outId, looksLikeSynthOut);
   applyPorts();
-  // Connect automatically once if anything that looks like the synth is plugged in.
-  if (!autoFindTried && !state.synthFound && (ins.some(isKorg) || outs.some(isKorg))) {
+  // Another device coming or going leaves a found synth found (Setup, and the ⌘K palette's XL
+  // sounds, go by it); the synth's own ports going away doesn't.
+  const live = p => p && p.state !== 'disconnected';
+  if (was.found && state.input?.id === was.inId && state.output?.id === was.outId && live(state.input) && live(state.output)) {
+    state.synthFound = true;
+    setStatus(was.status.text, was.status.kind);
+    updateButtons();
+  }
+  // Connect automatically when anything that looks like the synth is plugged in (again, after it was unplugged).
+  const korg = ins.some(p => live(p) && isKorg(p)) || outs.some(p => live(p) && isKorg(p));
+  if (!korg) autoFindTried = false;
+  if (!autoFindTried && !state.synthFound && korg) {
     autoFindTried = true;
     findSynth({ quiet: true });
   }

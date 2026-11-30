@@ -32,6 +32,14 @@ EXCLUDE=(
   presets/Juno106_Factory.syx
   tools/juno/juno106-factory.json
   tools/juno/report-106.md
+  js/lab/minimoog.js
+  js/lab/juno106.js
+  tools/ms20/charts.json
+  tools/arp2600/charts.json
+  js/lab/ms20.js
+  js/lab/arp2600.js
+  js/lab/sound-dates-private.js
+  tools/arp2600/report.md
 )
 
 [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "Commit your changes first, then publish."; exit 1; }

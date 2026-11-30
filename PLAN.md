@@ -120,25 +120,56 @@ stack.
 18. **● Rec is the one way to record in Arrange**: over the loop region it makes takes; otherwise it
     writes into the cell under the playhead as now. Arm says which track.
 
-## Sharing (discussed Nov 2026, not agreed yet)
+## Richer factory sounds (agreed Nov 2026)
 
-Assumed: collaborators use the online (travel) version only. Proposed order:
-1. **Installable app**: a web app manifest beside the existing `sw.js`, so Chrome offers Install
-   (own window, Dock icon). With it, **file handlers** (double-click a `.ostinato` file to open it)
-   and a **folder of your own** via the File System Access API (songs and sounds saved as files in a
-   folder you pick, e.g. one in Dropbox or iCloud), remembered by an installed app. ☁︎
-2. **Share links**: the song compressed into the link's fragment (after `#`, never sent to the web
-   server). Measured: the Demo is 3.5–4.3 kB in a link, the user's songs 1.1–5.2 kB, including every
-   track's sound. Recordings and samples don't fit; those songs go as a file. ☁︎
-3. **Versions that come back**: a song id and a list of versions with who made them; opening a newer
-   version of a song you have shows what changed by track and section, to take or leave. ☁︎
+The user found many factory sounds plain (two oscillators, filter, amp, reverb; the strings especially) and wants richer ones, more granular, stutter and ambient sounds, better kits, and the best ones easy to find. Order chosen: granular and ambient first.
+1. ✓ Granular and ambient: Granular modulation, Stutter sync/reverse/fade, the Grains in Motion collection (10 sounds). Next here: more factory samples to make clouds from (bowed metal, breath, choir, crowd, rain), playable ambient sounds with the macros set to Freeze, Scatter and Blur.
+2. Modules first (the user, Nov 2026: improve the modules before making new sounds). ✓ Drift, oscillator FM input (poly-mod), Sync, the analog ladder filter with drive. ✓ The rest of the review (the user: "All of the list"): the lush reverb (a modulated feedback-delay network), LFO Restart free, the Key and Random sources, oscillators starting at a random point (with Drift or unison), noise colours, Envelope Loop and Attack shape (also on the Amp), the Tape effect, Ensemble on the chorus, curves, Tone and Level on the voice Drive, and audio-rate modulation (a note's sound moving a cutoff, a pitch or a level). Demo WAVs in `recordings/modules2-2026-11-28/`; the user hasn't heard them yet.
+   ✓ Then the plain strings, pads and brass rebuilt as families (Nov 2026): the nine plain ones rebuilt under their own names (so songs, collections and the Demo keep them) plus six new variations, in the new collection Strings, Pads & Brass. A/B files in `recordings/families-2026-11-28/`; not judged by ear yet.
+3. Kits: ✓ a Ring layer on drum pads (struck modes: drum head, bar, plate, bell, glass, tube, string) and Vary (each hit a little different, softer hits darker); ✓ two modelled rock kits (Rock Kit, Garage Kit) and four found-object kits (Workshop, Toy Box, Bathroom, Scrap Metal), collection Kits: Rock and Found Objects. Demos in `recordings/kits-2026-11-28/`; not judged by ear yet. Still to do: the rock kit from freely licensed samples (needs a licence-checked source; CC0 or CC-BY, downloaded only with the user's OK), to compare with the modelled one.
+   ✓ Analog Life (Nov 2026): 13 sounds built on the new modules (sync, poly-mod, audio-rate modulation, clean PWM, looping envelopes, free LFOs, fold, tape). Demos in `recordings/analog-life-2026-11-28/`.
+   ✓ Leads & Keys with Character (Nov 2026): 12 leads and keys. Demos in `recordings/leads-keys-2026-11-28/`.
+   ✓ Further Out (Nov 2026; the user wanted strange sounds over standard ones): a Frequency shifter effect and a Chaos source (per note and global), and 16 sounds built on them and on what the other collections don't do. Demos in `recordings/further-out-2026-11-28/`. Not heard by the user yet.
+   ✓ Prophet-5, 1978 (Nov 2026): the 38 factory programs from the patch sheets as Ostinato Synth sounds (`tools/prophet/tolab.mjs`), the user wanting musical sounds over strange ones. Demos in `recordings/prophet5-2026-11-28/`. ✓ Panel knobs: eight controller knobs laid out like the Prophet's panel (cutoff, resonance, env amount, env decay, attack, release, Osc B fine, Poly-Mod), learned once in Setup. Later: a Prophet-style panel view in the Lab. ✓ Juno-60 (56), Juno-106 (128, private), Polysix (64) and Minimoog (49, private) built the same way, each with its panel. ✓ Library reorganised into From, Style and Character, each A–Z (the day-named collections became Character tags; your own tags in the Lab's ☆ Collections). Later: editing tags in the Library tab.
+4. Finding them: a Showcase collection at the top, plain sounds pruned or hidden once replaced, macros set by hand on showcase sounds.
+
+## Sharing (agreed 2026-11-29: take turns)
+
+The user confirmed on 2026-11-29: people work together by **taking turns** (send a song or sound,
+the other person changes it and sends it back), not by playing live. Collaborators use the online
+(travel) version only. Details and the step 3 proposal: `docs/sharing.md`.
+1. **Installable app** (built Nov 2026): `manifest.webmanifest` beside `sw.js` with the app icon, so
+   Chrome offers Install (own window, Dock icon); installed, it's offered for opening `.json` files
+   (Transfer exports, songs and sounds), which go to the Transfer dialog. Not done: a **folder of
+   your own** via the File System Access API (songs and sounds saved as files in a folder you pick,
+   e.g. one in Dropbox or iCloud), remembered by an installed app. ☁︎
+2. **Share links** (built Nov 2026): **Share…** in Song and the Sound Lab puts the song (every
+   track's sound included) or sound in the link's fragment (after `#`, never sent to the web
+   server), opened unsaved with what you had one Undo away. Measured: the Demo 4.9 kB, songs made
+   from collections 6–7.4 kB, single sounds 0.4–2.4 kB (median 1.2). Recordings don't fit: the
+   dialog names them and offers a file (a Transfer bundle) instead. Checked in the travel version in the browser; not tried by the user yet.
+3. **Versions that come back** (decided 2026-11-29, see `docs/sharing.md`): a shared version is the
+   "official" one, separate from your own versions as you work; no names of people, an optional name
+   for the version; opening a newer one shows what changed and you take it. **Built Nov 2026:** song
+   `id` and `shared` versions, the Share dialog's version and name, a newer version opening over your
+   song with a What changed list, "v3" on Library rows, and **your own versions** (Song's Versions
+   list: each save, share and 10 minutes of unsaved work, in this browser). **Not built:** versions
+   of sounds; merging pieces and a branching model (ideas for later). ☁︎
 4. **A shared sound library**: needs somewhere common to store sounds. Start with share links for
    single sounds and a curated library read from a public repo (sounds are 0.4–7 kB each); a hosted
    service (sign-in, upload, browse) once people use it. That same service could host songs (a link
    that always opens the latest version, history, comments, audio of hardware parts).
+   **Started Nov 2026 (the user chose pull requests to the public repo over a sharing site):**
+   `sounds/community/` loaded as the collection Community, with a check in labtest, a download
+   (now in the Sound Lab's Share dialog) and README's Contributing a sound; the format is written down in
+   `docs/sound-format.md`, newer files say so, and `tools/fingerprint.html` catches engine changes
+   that change saved sounds. Share links for single sounds came with step 2. Not done: a way to see a contributed
+   sound's credit outside the Lab (Library rows don't show the author).
 
 ## More ideas, not ordered
 
+- ~~**The Library, reworked**~~ (Nov 2026, `docs/library-review.md`: opens on Yours, short left side with your collections, sound menus Type / From / Style / Character, the XL's factory sounds hidden behind a switch, one button and ⋯ per row, choose several, Remove with Undo, collections made and filled here). Possible next: hear a sound or pattern from its row; your own tags edited here.
+- **A ⌘K palette** (the user's idea, Nov 2026): a first version is built beside the picker (`js/core/palette.js`, docs/command-palette.md): search over songs, sounds, patterns, clips, recordings, your collections and commands, recent things first; the XL's sounds only while it's connected. Next, once the user has used it: replace the Song tab's Open… and the two Browse… buttons with it, and maybe the Library's search; keep the pickers that choose *for* a place (track sound, pattern library, samples, + Add module). Not yet: hearing a sound from its row, Use on the selected track, searching inside a song.
 - Chord and key detection of Capture takes ("what did I play?"), and turning them into a chord track.
 - Scenes: launch a row of patterns across tracks at once, mapped to MPK mini pads.
 - ~~A performance effects pad~~ (built Nov 2026: see CLAUDE.md, Perform pad). Possible next: record

@@ -19,3 +19,8 @@ test-data/
 
 # Built by tools/make-app.sh (it holds this folder's path)
 Ostinato.app/
+
+# Korg patch-chart PDFs: licensed for one personal copy, never shared
+docs/charts/
+tools/arp2600/readings/
+tools/ms20/readings/

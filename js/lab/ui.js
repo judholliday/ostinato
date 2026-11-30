@@ -1,11 +1,14 @@
 // The Lab page: build and play instruments made of modules (see patch.js), save them to
 // data/instruments/, and share them with the sequencer. No framework.
 import { icon as uiIcon } from '../core/icons.js';
-import { MODULES, MAX_MODULES, SOURCES, RACK_EFFECTS, MAX_RACK, cleanRack, rackOf, visibleParams, zoneFor, normalizePatch, copyPatch, defaultParams, newId, paramOf, formatValue, toSlider, fromSlider, defaultTarget, ARP_MODES, ARP_RATES, cleanArp, MACROS, MAX_MACRO_TARGETS, macrosOf, macroValue, setMacro, turnKnob } from './patch.js';
-import { knobMap, setKnob, macroForCC, knobCC, unusedKnobHint } from '../core/knobs.js';
+import { MODULES, MAX_MODULES, SOURCES, RACK_EFFECTS, MAX_RACK, cleanRack, rackOf, visibleParams, zoneFor, normalizePatch, audioModOk, copyPatch, defaultParams, newId, paramOf, formatValue, toSlider, fromSlider, defaultTarget, ARP_MODES, ARP_RATES, cleanArp, MACROS, MAX_MACRO_TARGETS, macrosOf, macroValue, setMacro, turnKnob, panelValue, setPanel, PANEL_KNOBS } from './patch.js';
+import { knobMap, setKnob, macroForCC, panelForCC, knobUsed, PANEL, knobCC, unusedKnobHint } from '../core/knobs.js';
 import { resolveKeysIn, onSetting } from '../core/settings.js';
 import { pushEdit, pushSwitch, step, unsavedText } from '../core/history.js';
+import { openShareDialog, recordingsIn, takeShared, onShared, decodeShare } from '../core/share.js';
+import { exportBundle } from '../core/transfer.js';
 import { attachAskAi } from './askai.js';
+import { attachBreed } from './breedui.js';
 import { FROM_LABEL } from '../core/editsound.js';
 import { LabSynth } from './engine.js';
 import { patchSVG, layout, shapePath, WAVE } from './patchview.js';
@@ -16,7 +19,8 @@ import { attachQwerty, qwertyBase, setQwertyBase } from '../core/qwerty.js';
 import { soundReporter } from '../core/sounding.js';
 import { showAudioDelay } from '../core/audiodelay.js';
 import { FACTORY_RACKS, rackPatch } from './racks.js';
-import { FACTORY, TYPES, typeOf, COLLECTIONS, isCollection, collectionFile } from './sounds.js';
+import { FACTORY, TYPES, typeOf, COLLECTIONS, isCollection, collectionFile, CHARACTERS, characterOf, fromOf, FROM_OSTINATO, FROM_YOURS, addedOf } from './sounds.js';
+import { SORTS, cleanSort, sortEntries } from '../core/library.js';
 import { PAD_GROUPS, padParam, KIT_NOTES, DEFAULT_PADS, cleanPad, varyPad, padLength, padSoundKey } from './drums.js';
 import { openSoundPicker, closeSoundPicker, typeIcon } from '../core/soundpicker.js';
 import { openPicker as openLibraryPicker } from '../core/picker.js';
@@ -40,7 +44,17 @@ function toast(text, kind = '') {
   $('#toasts').append(el);
   setTimeout(() => el.remove(), kind === 'err' ? 7000 : 3500);
 }
-const prefs = { keysIn: null, base: 48, viewOpen: true, libOpen: true, libBank: 'all', libType: '', libColl: '', libFolded: [], audition: true, ...store.get('prefs', {}) };
+const prefs = { keysIn: null, base: 48, viewOpen: true, libOpen: true, libFrom: '', libType: '', libColl: '', libChar: '', libFolded: [], libSort: 'listed', audition: true, ...store.get('prefs', {}) };
+// Before Nov 2026 the library had one Show menu (All / Mine / Factory, then every collection): its
+// choice becomes From (yours, or a synth's set that was a collection) or Style.
+if (prefs.libBank) { if (prefs.libBank === 'mine') prefs.libFrom = FROM_YOURS; delete prefs.libBank; }
+// A From group that no longer exists would hide every sound while the menu shows "anywhere".
+if (prefs.libFrom && ![FROM_YOURS, FROM_OSTINATO, ...COLLECTIONS.filter(c => c.group === 'from').map(c => c.title)].includes(prefs.libFrom)) prefs.libFrom = '';
+if (prefs.libColl?.startsWith('f:')) {
+  const c = COLLECTIONS.find(x => `f:${x.title}` === prefs.libColl);
+  if (c?.group === 'from') prefs.libFrom = c.title;
+  if (c?.group !== 'style') prefs.libColl = '';
+}
 const savePrefs = () => store.set('prefs', prefs);
 
 // ---------------------------------------------------------------------------------------------
@@ -113,8 +127,14 @@ function share() {
 
 // Opens a sound in place of this one. With unsaved changes, this one stays one Undo away (and a
 // toast says so; core/history.js); returns that.
+// Breed (breedui.js): the child that was opened, as opened. Left untouched it isn't kept on the undo
+// stack when another sound opens (the chips bring it back), as an untouched library sound isn't.
+let bredSnapshot = null, bredOpen = false;
 function load(raw, file, isDirty = false, factory = null) {
-  const was = patch?.name, kept = !!snapshot && pushSwitch(undoStack, redoStack, { ...current(), unsaved: dirty });
+  const untouchedKid = !!bredSnapshot && snapshot === bredSnapshot;
+  const was = patch?.name, kept = !!snapshot && !untouchedKid && pushSwitch(undoStack, redoStack, { ...current(), unsaved: dirty });
+  bredSnapshot = null;
+  bredOpen = false;
   const { patch: p, notes } = normalizePatch(raw);
   patch = p;
   fileName = file;
@@ -157,6 +177,7 @@ function showNotes(notes) {
 const modOf = id => patch.modules.find(m => m.id === id);
 const sourceLabel = id => SOURCES[id]?.label || id;
 const targetLabel = to => {
+  if (String(to).includes('>')) { const [from, dest] = String(to).split('>'); return `${from} → ${targetLabel(dest)} amount`; }
   const [id, key] = to.split('.'), m = modOf(id);
   return `${id} ${m ? (paramOf(m.type, key)?.label || key) : key}`.trim();
 };
@@ -186,6 +207,8 @@ function renderFileBar() {
   $('#voices').disabled = play !== 'poly';
   if (document.activeElement !== $('#glide')) $('#glide').value = Math.round(Math.sqrt((patch.glide || 0) / 2) * 1000);
   $('#glide-val').textContent = patch.glide ? `${Math.round(patch.glide * 1000)} ms` : 'off';
+  if (document.activeElement !== $('#drift')) $('#drift').value = Math.round((patch.drift || 0) * 100);
+  $('#drift-val').textContent = patch.drift ? `${Math.round(patch.drift * 100)}%` : 'off';
   const arp = patch.arp;
   if (!$('#arp-mode').options.length) {
     $('#arp-mode').innerHTML = ['off', ...ARP_MODES].map(m => `<option value="${m}">${m[0].toUpperCase()}${m.slice(1)}</option>`).join('');
@@ -201,8 +224,9 @@ function renderFileBar() {
     if (document.activeElement !== $('#arp-gate')) $('#arp-gate').value = Math.round(arp.gate * 100);
     $('#arp-gate-val').textContent = `${Math.round(arp.gate * 100)}%`;
   }
-  $('#about').hidden = !patch.about;
-  $('#about').textContent = patch.about || '';
+  const credit = patch.author ? `by ${patch.author}${patch.license ? ` (${patch.license})` : ''}` : '';
+  $('#about').hidden = !patch.about && !credit;
+  $('#about').textContent = [patch.about, credit].filter(Boolean).join(' · ');
   $('#save').textContent = patch.kind === 'rack' ? (fileName ? 'Save rack' : 'Save as a rack') : fileName ? 'Save' : 'Save to My Sounds';
   $('#delete').hidden = !fileName;
   const type = typeOf(patch), types = TYPES.includes(type) ? TYPES : [...TYPES, type];
@@ -218,18 +242,21 @@ function renderFileBar() {
 // (Hardware sounds live with their instrument: the XL's in its editor under Instruments. The sound
 // picker, core/soundpicker.js, is where every instrument's sounds meet.)
 
-const BANKS = [['all', 'All'], ['mine', '★ Mine'], ['factory', 'Factory']];
 const keyOf = e => e.key;
+const chars = new WeakMap(); // patch -> its character words (worked out once per patch object)
+const charOf = e => { if (!chars.has(e.patch)) chars.set(e.patch, characterOf(e.patch, e.name)); return chars.get(e.patch); };
 const currentKey = () => (fileName ? `synth:m:${fileName}` : factoryName ? `synth:f:${factoryName}` : '');
 function libraryEntries() {
-  return [...mySounds().map(x => ({ key: `synth:m:${x.file}`, file: x.file, name: x.name, type: typeOf(x.patch), mine: true, patch: x.patch })),
-    ...FACTORY.map(p => ({ key: `synth:f:${p.name}`, name: p.name, type: typeOf(p), mine: false, patch: p }))];
+  return [...mySounds().map(x => ({ key: `synth:m:${x.file}`, file: x.file, name: x.name, type: typeOf(x.patch), mine: true, patch: x.patch, from: FROM_YOURS, added: x.created || x.modified })),
+    ...FACTORY.map(p => ({ key: `synth:f:${p.name}`, name: p.name, type: typeOf(p), mine: false, patch: p, from: fromOf(p.name), added: addedOf(p.name) }))];
 }
-// What the list shows: a collection (else the bank), search, then type.
+// What the list shows: From, Style (or one of your collections) and Character together, then the
+// search (every word in the name, type, where it's from or its character), then the type tile.
 function shownEntries() {
-  const q = $('#lib-search').value.trim().toLowerCase(), coll = currentColl();
-  const inBank = libraryEntries().filter(e => (coll ? inColl(coll, e) : prefs.libBank === 'all' || e.mine === (prefs.libBank === 'mine'))
-    && (!q || `${e.name} ${e.type}`.toLowerCase().includes(q)));
+  const terms = $('#lib-search').value.trim().toLowerCase().split(/\s+/).filter(Boolean), coll = currentColl();
+  const inBank = libraryEntries().filter(e => (!prefs.libFrom || e.from === prefs.libFrom) && (!coll || inColl(coll, e))
+    && (!prefs.libChar || charOf(e).includes(prefs.libChar))
+    && (!terms.length || (h => terms.every(t => h.includes(t)))(`${e.name} ${e.type} ${e.from} ${charOf(e).join(' ')}`.toLowerCase())));
   return { inBank, shown: inBank.filter(e => !prefs.libType || e.type === prefs.libType) };
 }
 let libScrolledTo = '';
@@ -249,22 +276,33 @@ function renderLibrary() {
   if (prefs.libType && !counts.has(prefs.libType)) types.push(prefs.libType); // keep the choice visible even at 0
   // A tile per type: click one to list only that type, again for all of them.
   $('#lib-types').innerHTML = types.map(t => `<button class="lib-tile${prefs.libType === t ? ' on' : ''}" data-type="${esc(t)}" title="${prefs.libType === t ? `Showing only ${esc(t)}: click for every type` : `Only ${esc(t)} (${counts.get(t) || 0})`}">${typeIcon(t)}<span>${esc(t)}</span></button>`).join('');
-  const cur = currentKey();
-  const sorted = [...shown].sort((a, b) => typeRank(a.type) - typeRank(b.type) || a.type.localeCompare(b.type) || (b.mine - a.mine) || a.name.localeCompare(b.name));
+  const cur = currentKey(), order = cleanSort(prefs.libSort);
+  $('#lib-sort').innerHTML = SORTS.map(([v, l]) => `<option value="${v}"${v === order ? ' selected' : ''}>${esc(l)}</option>`).join('');
+  const anyFilter = !!(prefs.libFrom || prefs.libColl || prefs.libChar || prefs.libType);
+  $('#lib-clear').hidden = !anyFilter;
+  $('#lib-filters').classList.toggle('has-clear', anyFilter);
+  const listed = [...shown].sort((a, b) => typeRank(a.type) - typeRank(b.type) || a.type.localeCompare(b.type) || (b.mine - a.mine) || a.name.localeCompare(b.name));
+  // Sort (beside the search): As listed keeps the type groups; another order is one list.
+  const sorted = order === 'listed' ? listed : sortEntries(listed, order);
   const groups = new Map();
-  for (const e of sorted) { if (!groups.has(e.type)) groups.set(e.type, []); groups.get(e.type).push(e); }
+  for (const e of sorted) { const g = order === 'listed' ? e.type : ''; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(e); }
+  const mineNames = new Set(mySounds().map(x => x.name));
   // Group headings stay at the top while their sounds scroll; a click folds the group (not while
   // searching or showing one type, so a match is never hidden). The open sound's group never folds.
   const q = $('#lib-search').value.trim(), canFold = !q && !prefs.libType;
+  // ★ after your own sounds; ☆ after a factory one adds a copy to My Sounds (★ once you have one by its name).
+  const star = e => (e.mine ? '<span class="mine" title="In My Sounds">★</span>'
+    : mineNames.has(e.name) ? '<span class="mine" title="A sound of this name is in My Sounds">★</span>'
+      : '<span class="lib-add" data-star title="Add a copy to My Sounds">☆</span>');
   const row = e => `<button class="lib-row${keyOf(e) === cur ? ' on' : ''}" data-key="${esc(keyOf(e))}" title="${e.mine ? 'One of your sounds' : 'A factory sound'}: click to open it">
-      <span class="nm">${esc(e.name)}</span>${e.mine ? '<span class="mine">★</span>' : ''}</button>`;
+      <span class="nm">${esc(e.name)}</span>${star(e)}</button>`;
   $('#lib-list').innerHTML = shown.length ? [...groups].map(([type, list]) => {
-    if (prefs.libType) return list.map(row).join('');
+    if (prefs.libType || order !== 'listed') return list.map(row).join('');
     const folded = canFold && prefs.libFolded.includes(type) && !list.some(e => keyOf(e) === cur);
     return `<button class="lib-group${folded ? ' folded' : ''}" data-fold="${esc(type)}" ${canFold ? `title="${folded ? 'Show' : 'Hide'} these sounds"` : 'disabled'}>
       <span class="caret">${canFold ? (folded ? '▸' : '▾') : ''}</span>${esc(type)} <span class="n">${list.length}</span></button>${folded ? '' : list.map(row).join('')}`;
   }).join('')
-    : `<div class="hint lib-empty">${coll ? (coll.sounds.length ? 'No sounds match.' : 'This collection is empty: open a sound and use ☆ Collections (beside Save) to add it.') : prefs.libBank === 'mine' ? 'None of yours here yet. Open a sound, change it, and save it to My Sounds.' : 'No sounds match.'}</div>`;
+    : `<div class="hint lib-empty">${coll && !coll.sounds.length ? 'This collection is empty: open a sound and use ☆ Collections (beside Save) to add it.' : prefs.libFrom === FROM_YOURS && !mySounds().length ? 'None of yours yet. Open a sound, change it, and save it to My Sounds.' : 'No sounds match.'}</div>`;
   // Bring the open sound into view when it changes (not on every redraw, so scrolling isn't undone).
   if (cur && cur !== libScrolledTo) {
     libScrolledTo = cur;
@@ -287,13 +325,22 @@ function currentMember() {
   if (fileName) { const x = mySounds().find(s => s.file === fileName); return x ? { name: x.name, mine: true } : null; }
   return factoryName ? { name: factoryName, mine: false } : null;
 }
-// The Show menu: all sounds, yours or the factory ones, then the collections (factory, then yours).
+// The three menus, each A–Z with how many sounds: From (yours and Ostinato's own first), Style
+// (then your collections) and Character.
+const byTitle = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
 function renderCollections() {
-  const colls = allCollections(), coll = currentColl(), opt = (v, label, on) => `<option value="${esc(v)}" ${on ? 'selected' : ''}>${esc(label)}</option>`;
-  const fact = colls.filter(c => c.factory), mine = colls.filter(c => !c.factory);
-  $('#lib-which').innerHTML = BANKS.map(([v, l]) => opt(`bank:${v}`, `${l === 'All' ? 'All sounds' : l}`, !coll && prefs.libBank === v)).join('')
-    + `<optgroup label="Collections">${fact.map(c => opt(`coll:${c.key}`, `${c.title} (${c.sounds.length})`, coll?.key === c.key)).join('')}</optgroup>`
-    + (mine.length ? `<optgroup label="Your collections">${mine.map(c => opt(`coll:${c.key}`, `★ ${c.title} (${c.sounds.length})`, coll?.key === c.key)).join('')}</optgroup>` : '');
+  const coll = currentColl(), all = libraryEntries(), opt = (v, label, on) => `<option value="${esc(v)}" ${on ? 'selected' : ''}>${esc(label)}</option>`;
+  const count = f => all.filter(f).length;
+  const froms = [FROM_YOURS, FROM_OSTINATO, ...COLLECTIONS.filter(c => c.group === 'from').map(c => c.title).sort(byTitle)];
+  $('#lib-from').innerHTML = opt('', 'From: all', !prefs.libFrom)
+    + froms.map(f => opt(f, `${f} (${count(e => e.from === f)})`, prefs.libFrom === f)).join('');
+  const styles = COLLECTIONS.filter(c => c.group === 'style').sort((a, b) => byTitle(a.title, b.title)), mine = myCollections().sort((a, b) => byTitle(a.title, b.title));
+  $('#lib-style').innerHTML = opt('', 'Style: all', !coll)
+    + styles.map(c => opt(`f:${c.title}`, `${c.title} (${c.sounds.length})`, coll?.key === `f:${c.title}`)).join('')
+    + (mine.length ? `<optgroup label="Your collections">${mine.map(c => opt(c.key, `★ ${c.title} (${c.sounds.length})`, coll?.key === c.key)).join('')}</optgroup>` : '');
+  const words = [...new Set([...CHARACTERS, ...all.flatMap(e => charOf(e))])].sort(byTitle); // the eleven, plus tags (yours and factory ones like MS-20)
+  $('#lib-char').innerHTML = opt('', 'Character: all', !prefs.libChar)
+    + words.map(w => opt(w, `${w} (${count(e => charOf(e).includes(w))})`, prefs.libChar === w)).join('');
   const c = currentColl(), bar = $('#lib-coll-bar');
   bar.hidden = !c;
   if (!c) return;
@@ -344,10 +391,21 @@ function renderCollPop() {
     : `<p class="hint">Put <b>${esc(me.name)}</b> in:</p>${mine.length ? mine.map(c => `<label><input type="checkbox" data-coll-file="${esc(c.file)}" ${inColl(c, me) ? 'checked' : ''}> ${esc(c.title)} <span class="hint">${c.sounds.length}</span></label>`).join('')
       : '<p class="hint">You have no collections yet.</p>'}
       <button class="small" data-coll-new>+ New collection with it…</button>`;
+  // Your own words for the sound (Character menu, search), saved with it.
+  const auto = characterOf({ ...patch, tags: [] }, me?.mine ? '' : factoryName);
+  pop.innerHTML += `<hr><label class="coll-tags">Tags <input id="sound-tags" type="text" value="${esc((patch.tags || []).join(', '))}" placeholder="your own words, e.g. dreamy, wide" spellcheck="false"></label>
+    <p class="hint">${auto.length ? `Already: ${esc(auto.join(', '))} (worked out from the sound). ` : ''}Saved with the sound.</p>`;
 }
 $('#coll-btn').onclick = () => { const pop = $('#coll-pop'); pop.hidden = !pop.hidden; if (!pop.hidden) renderCollPop(); };
 document.addEventListener('pointerdown', e => { if (!e.target.closest('.coll-wrap')) $('#coll-pop').hidden = true; });
 $('#coll-pop').addEventListener('change', async e => {
+  if (e.target.id === 'sound-tags') {
+    const tags = [...new Set(e.target.value.split(',').map(t => t.trim()).filter(Boolean))].slice(0, 8);
+    if (tags.length) patch.tags = tags; else delete patch.tags;
+    changed();
+    renderLibrary();
+    return;
+  }
   const file = e.target.dataset.collFile, me = currentMember(), c = myCollections().find(x => x.file === file);
   if (!c || !me) return;
   const sounds = e.target.checked ? [...c.sounds, me] : c.sounds.filter(s => !(s.name === me.name && !!s.mine === me.mine));
@@ -428,6 +486,18 @@ if (!STATIC) attachAskAi({
   testNotes(p) { const t = typeOf(p), { note, ms } = previewOf(t); return t === 'Drums' ? [[36, 110, 0, 0.3], [38, 110, 0.5, 0.3], [42, 100, 1, 0.2]] : [[note, 100, 0.05, Math.max(0.8, ms / 1000)]]; },
 });
 else $('#ask-ai').hidden = true;
+// Breed: children of the open sound, by mutation or by crossing it with another (breedui.js).
+const testNotesOf = p => { const t = typeOf(p), { note, ms } = previewOf(t); return t === 'Drums' ? [[36, 110, 0, 0.3], [38, 110, 0.5, 0.3], [42, 100, 1, 0.2]] : [[note, 100, 0.05, Math.max(0.8, ms / 1000)], [note + 7, 80, 0.15 + Math.max(0.8, ms / 1000), 0.3]]; };
+attachBreed({
+  button: $('#breed'), bar: $('#breed-bar'), toast, getPatch: () => patch, current, isBred: () => bredOpen,
+  open(p) { endLink(); load(p, null, true); bredSnapshot = snapshot; bredOpen = true; preview(); },
+  reopen(o) { endLink(); load(JSON.parse(o.doc), o.meta.fileName, o.meta.dirty, o.meta.factoryName); bredOpen = true; preview(); },
+  pickMate(anchor, pick) {
+    openSoundPicker({ anchor, title: 'Cross with…', instruments: ['synth'], current: currentKey(),
+      onPick(item) { closeSoundPicker(); if (item.sound?.patch) pick(normalizePatch(item.sound.patch).patch); } });
+  },
+  testNotes: testNotesOf,
+});
 const previewOf = type => ({ note: type === 'Drums' ? 36 : type === 'Bass' ? 36 : 60, ms: ['Pad', 'Strings', 'FX', 'Organ'].includes(type) ? 1200 : 450 });
 function openEntry(key, { audition = true } = {}) {
   const e = libraryEntries().find(x => keyOf(x) === key);
@@ -463,6 +533,8 @@ channel?.addEventListener('message', async e => {
 });
 
 $('#library').addEventListener('click', e => {
+  const star = e.target.closest('[data-star]');
+  if (star) { e.stopPropagation(); addToMySounds(star.closest('[data-key]')?.dataset.key); return; }
   const b = e.target.closest('button');
   if (!b) return;
   if (b.dataset.collAct) { collectionAction(b.dataset.collAct); return; }
@@ -474,11 +546,33 @@ $('#library').addEventListener('click', e => {
   }
   if (b.dataset.key) openEntry(b.dataset.key);
 });
-$('#lib-which').onchange = e => {
-  const [kind, ...rest] = e.target.value.split(':'), v = rest.join(':');
-  if (kind === 'bank') { prefs.libBank = v; prefs.libColl = ''; } else prefs.libColl = v;
-  prefs.libType = ''; savePrefs(); renderLibrary();
-};
+$('#lib-from').onchange = e => { prefs.libFrom = e.target.value; prefs.libType = ''; savePrefs(); renderLibrary(); };
+$('#lib-style').onchange = e => { prefs.libColl = e.target.value; prefs.libType = ''; savePrefs(); renderLibrary(); };
+$('#lib-char').onchange = e => { prefs.libChar = e.target.value; prefs.libType = ''; savePrefs(); renderLibrary(); };
+// ✕ beside the menus (shown while any is set): every sound again. Esc in an empty search does the same.
+export function clearLibraryFilters() { prefs.libFrom = prefs.libColl = prefs.libChar = prefs.libType = ''; savePrefs(); renderLibrary(); }
+$('#lib-clear').onclick = () => { clearLibraryFilters(); $('#lib-search').focus(); };
+$('#lib-search').addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  if (e.target.value) { e.preventDefault(); e.target.value = ''; renderLibrary(); } else if (prefs.libFrom || prefs.libColl || prefs.libChar || prefs.libType) { e.preventDefault(); clearLibraryFilters(); }
+});
+// Sort: 'listed' (by type, the usual order), 'newest' / 'oldest' (when each was added), 'az'. Also for a command palette.
+export function setLibrarySort(order) { prefs.libSort = cleanSort(order); savePrefs(); renderLibrary(); $('#lib-list').scrollTop = 0; }
+$('#lib-sort').onchange = e => { setLibrarySort(e.target.value); e.target.blur(); };
+channel?.addEventListener('message', e => { if (e.data?.type === 'set-sort' && e.data.place === 'lab') setLibrarySort(e.data.order); }); // from any tab
+// ☆ on a factory sound: a copy in My Sounds under the same name, leaving the open sound as it is.
+async function addToMySounds(key) {
+  const e = libraryEntries().find(x => keyOf(x) === key);
+  if (!e || e.mine) return;
+  await refreshSaved();
+  if (saved.some(x => x.name === e.name || x.file === fileFor(e.name))) { toast(`You already have a sound called "${e.name}" in My Sounds.`); renderLibrary(); return; }
+  try {
+    await storage.save('instruments', { ...copyPatch(e.patch), type: typeOf(e.patch) });
+    await refreshSaved();
+    channel?.postMessage({ type: 'instruments-changed' });
+    toast(`Added to My Sounds: ${e.name}.`, 'ok');
+  } catch (err) { toast(`Couldn't add it: ${err.message}.${STATIC ? '' : ' Is serve.py running?'}`, 'err'); }
+}
 // Browse…: the big sound picker (the one the Sequencer, Jam and Capture use). A pick opens the sound.
 // An XL sound opens in the XL editor (the other half of the Sounds tab), heard on the synth.
 function browseSounds(anchor) {
@@ -496,16 +590,15 @@ $('#lib-search').addEventListener('input', renderLibrary);
 $('#lib-audition').onchange = e => { prefs.audition = e.target.checked; savePrefs(); };
 $('#lib-hide').onclick = () => { prefs.libOpen = false; savePrefs(); renderLibrary(); };
 $('#lib-show').onclick = () => { prefs.libOpen = true; savePrefs(); renderLibrary(); };
-// ↑ ↓ step through the list (in the list or the search box), opening each sound.
-for (const el of [$('#lib-list'), $('#lib-search')]) el.addEventListener('keydown', e => {
-  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-  e.preventDefault();
+// ↑ ↓ step through the library's list as it's shown (its filters, search and folds), opening each
+// sound, from anywhere on the page (see the page's keydown below), not only with the list focused.
+function stepSound(by) {
   const rows = [...document.querySelectorAll('#lib-list .lib-row')];
   if (!rows.length) return;
   const at = rows.findIndex(r => r.classList.contains('on'));
-  const next = rows[at < 0 ? 0 : Math.max(0, Math.min(rows.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1)))];
-  openEntry(next.dataset.key);
-});
+  const next = rows[at < 0 ? (by > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, at + by))];
+  if (next !== rows[at]) openEntry(next.dataset.key);
+}
 $('#new-sound').onclick = () => {
   endLink();
   load({ ...copyPatch(FACTORY.find(p => p.name === 'Init')), name: 'New Sound' }, null, true);
@@ -570,13 +663,19 @@ function audioDestinations(from) {
     && normalizePatch({ ...patch, audio: [...patch.audio, { from, to }] }).patch.audio.length > patch.audio.length);
 }
 function modTargets(from) {
-  const list = [];
+  const list = [], src = modOf(from), spec = MODULES[src?.type];
+  // A sound (audio module) modulating: only what audioModOk allows (no effects, no loops).
+  if (spec && !spec.modOut) return patch.modules.flatMap(m => Object.keys(MODULES[m.type].targets).map(k => `${m.id}.${k}`)).filter(to => audioModOk(patch, from, to));
+  const voiceSrc = (SOURCES[from]?.scope || spec?.scope) === 'voice';
   for (const m of patch.modules) {
+    if (voiceSrc && MODULES[m.type].scope === 'global') continue; // a note's source can't move an effect
     for (const key of Object.keys(MODULES[m.type].targets)) {
       const to = `${m.id}.${key}`;
       if (m.id !== from && !patch.mod.some(c => c.from === from && c.to === to)) list.push(to);
     }
   }
+  // A Follower can't move what feeds the sound it listens to (that would loop): normalizePatch decides.
+  if (spec?.audioIn) return list.filter(to => normalizePatch({ ...patch, mod: [...patch.mod, { from, to, amount: 0 }] }).patch.mod.length > patch.mod.length);
   return list;
 }
 
@@ -586,12 +685,16 @@ function routesHTML(from) {
   if (spec.audioOut) {
     const outs = patch.audio.filter(c => c.from === from);
     const dests = audioDestinations(from);
+    // A note's sound can also move a setting at audio rate (an oscillator into a filter's cutoff).
+    const moves = !spec.modOut && spec.scope === 'voice' ? modTargets(from) : [];
+    const used = patch.mod.some(c => c.from === from);
     html += `<div class="route"><span class="route-h">Audio to</span>${outs.map(c =>
       `<span class="chip">${c.to === 'out' ? 'Output' : esc(c.to)}<button class="x" data-act="a-del" data-from="${from}" data-to="${c.to}" title="Disconnect">✕</button></span>`).join('')}
-      ${dests.length ? `<select data-act="a-add" data-from="${from}"><option value="">+ connect to…</option>${dests.map(d => `<option value="${d}">${d === 'out' ? 'Output' : d}</option>`).join('')}</select>` : ''}
-      ${!outs.length ? '<span class="warn-text">not connected</span>' : ''}</div>`;
+      ${dests.length || moves.length ? `<select data-act="a-add" data-from="${from}"><option value="">+ connect to…</option>${dests.map(d => `<option value="${d}">${d === 'out' ? 'Output' : d}</option>`).join('')}
+        ${moves.length ? `<optgroup label="Or move a setting with it (audio rate)">${moves.map(t => `<option value="mod:${t}">${esc(targetLabel(t))}</option>`).join('')}</optgroup>` : ''}</select>` : ''}
+      ${!outs.length && !used ? '<span class="warn-text">not connected</span>' : ''}</div>`;
   }
-  if (spec.modOut || SOURCES[from]) {
+  if (spec.modOut || SOURCES[from] || patch.mod.some(c => c.from === from)) {
     const rows = patch.mod.map((c, i) => [c, i]).filter(([c]) => c.from === from).map(([c, i]) => {
       const [id, key] = c.to.split('.'), t = MODULES[modOf(id).type].targets[key];
       const x = Math.round((c.amount - t.min) / (t.max - t.min) * 1000);
@@ -600,7 +703,7 @@ function routesHTML(from) {
         <span class="val">${amountText(c.to, c.amount)}</span>
         <button class="x" data-act="m-del" data-i="${i}" title="Remove">✕</button></div>`;
     }).join('');
-    const targets = modTargets(from);
+    const targets = spec.modOut || SOURCES[from] ? modTargets(from) : []; // a sound adds targets through its connect menu
     html += `<div class="route mods"><span class="route-h">Modulates</span>${rows}
       ${targets.length ? `<select data-act="m-add" data-from="${from}"><option value="">+ add a target</option>${targets.map(t => `<option value="${t}">${esc(targetLabel(t))}</option>`).join('')}</select>` : ''}</div>`;
   }
@@ -967,8 +1070,10 @@ function renderModules() {
   };
   const cards = [`<h3 class="group-h">Sound <span class="hint">in the order it flows, to the output</span></h3>`, ...sound.map(card),
     `<h3 class="group-h">Movement <span class="hint">envelopes, LFOs, how you play</span></h3>`, ...movement.map(card)];
-  cards.push(`<section class="card sources"><header title="Modulation from how you play"><b>Velocity &amp; mod wheel</b></header>
-    <div class="src-h">Velocity</div>${routesHTML('vel')}<div class="src-h">Mod wheel <span class="hint">(CC 1; the MPK mini's joystick pushed up)</span></div>${routesHTML('wheel')}</section>`);
+  cards.push(`<section class="card sources"><header title="Modulation from how you play"><b>Velocity, wheel, key, random</b></header>
+    <div class="src-h">Velocity</div>${routesHTML('vel')}<div class="src-h">Mod wheel <span class="hint">(CC 1; the MPK mini's joystick pushed up)</span></div>${routesHTML('wheel')}
+    <div class="src-h">Key <span class="hint tip">(0 at middle C, +1 four octaves up, −1 four down: brighter or longer up the keyboard)</span></div>${routesHTML('key')}
+    <div class="src-h">Random <span class="hint tip">(a new value for every note, −1 to 1: each note a little different)</span></div>${routesHTML('random')}</section>`);
   $('#modules').innerHTML = cards.join('');
   for (const m of patch.modules) { if (m.pads) drawPad(m); if (m.type === 'sampler' || m.type === 'granular') drawSample(m); }
   renderView();
@@ -987,7 +1092,43 @@ function ownMacro(name) {
 const dropMacroTargets = id => {
   for (const name of Object.keys(patch.macros || {})) patch.macros[name] = patch.macros[name].filter(t => !t.to.startsWith(`${id}.`));
 };
+// The sound's panel (lab/patch.js `panel`): its eight knobs as sliders, each with the controller
+// knob that turns it on every sound with a panel (learned here or in Setup).
+const knobName = name => (PANEL.includes(name) ? `panel knob ${PANEL.indexOf(name) + 1}` : MACROS.find(m => m[0] === name)?.[1] || name);
+function renderPanel() {
+  const el = $('#panel-knobs'), map = knobMap();
+  el.hidden = !patch.panel;
+  if (!patch.panel) { el.innerHTML = ''; return; }
+  el.innerHTML = `<h2 class="section-head">Panel <span class="hint plain tip">This sound's own eight knobs, laid out like the instrument it comes from. The same eight controller knobs turn them on every sound that has a panel.</span></h2>
+    <div class="pknobs">${Array.from({ length: PANEL_KNOBS }, (_, k) => {
+      const p = patch.panel[k], v = p ? panelValue(patch, k) : null, name = PANEL[k];
+      const what = p ? p.targets.map(t => targetLabel(t.to)).join(', ') : 'nothing on this sound';
+      return `<div class="pknob${p ? '' : ' empty'}" data-pk="${k}" title="${esc(`${p?.label || 'Knob ' + (k + 1)}: ${what}`)}">
+        <label>${k + 1} · ${esc(p?.label || '—')}</label>
+        <input type="range" min="0" max="1000" step="1" value="${v === null ? 0 : Math.round(v * 1000)}" data-pact="value"${p ? '' : ' disabled'} aria-label="${esc(p?.label || 'Knob ' + (k + 1))}">
+        <button class="small macro-cc${knobLearn === name ? ' learning' : ''}" data-pact="knob" title="The controller knob that turns panel knob ${k + 1}, on every sound with a panel. Click, then turn a knob; click twice for no knob">${knobLearn === name ? 'turn a knob…' : map[name] != null ? `CC ${map[name]}` : 'no knob'}</button>
+      </div>`;
+    }).join('')}</div>`;
+}
+function syncPanel() {
+  for (const el of document.querySelectorAll('#panel-knobs .pknob')) {
+    const inp = el.querySelector('input'), v = panelValue(patch, +el.dataset.pk);
+    if (inp !== document.activeElement && v !== null) inp.value = Math.round(v * 1000);
+  }
+}
+$('#panel-knobs').addEventListener('input', e => {
+  const k = e.target.closest('.pknob')?.dataset.pk;
+  if (k != null && e.target.dataset.pact === 'value') applyChanges(setPanel(patch, +k, e.target.value / 1000));
+});
+$('#panel-knobs').addEventListener('click', e => {
+  const el = e.target.closest('[data-pact="knob"]'), k = e.target.closest('.pknob')?.dataset.pk;
+  if (!el || k == null) return;
+  const name = PANEL[+k];
+  if (knobLearn === name) { setKnob(name, null); knobLearn = null; toast(`No knob turns panel knob ${+k + 1} now.`); } else { knobLearn = name; macroPick = null; toast('Turn the knob on your controller.'); }
+  renderModules();
+});
 function renderMacros() {
+  renderPanel();
   const ms = macrosOf(patch), map = knobMap();
   $('#macros').innerHTML = MACROS.map(([name, label]) => {
     const list = ms[name], own = !!patch.macros?.[name], v = macroValue(patch, list);
@@ -1009,6 +1150,7 @@ function renderMacros() {
 }
 // The macro sliders, moved to where the sound's settings are now (without rebuilding the row).
 function syncMacros() {
+  syncPanel();
   const ms = macrosOf(patch);
   for (const el of document.querySelectorAll('#macros .macro')) {
     const inp = el.querySelector('input'), v = macroValue(patch, ms[el.dataset.macro]);
@@ -1018,6 +1160,16 @@ function syncMacros() {
 // Settings changed from outside their own sliders (a macro, a knob): to the synth and the page.
 function applyChanges(list) {
   for (const [id, key, val] of list) {
+    if (id === 'mod') { // a connection's amount (a panel knob)
+      synth.setMod(key, val);
+      for (const r of document.querySelectorAll(`[data-act="m-amt"][data-i="${key}"], [data-act="v-amt"][data-i="${key}"]`)) {
+        const c = patch.mod[key], [tid, tkey] = c.to.split('.'), t = MODULES[modOf(tid).type].targets[tkey];
+        r.value = Math.round((val - t.min) / (t.max - t.min) * 1000);
+        const lab = r.parentElement.querySelector('.val');
+        if (lab) lab.textContent = amountText(c.to, val);
+      }
+      continue;
+    }
     const m = modOf(id), spec = paramOf(m.type, key);
     synth.setParam(id, key, val);
     refreshShape(m);
@@ -1385,6 +1537,7 @@ $('#patch-view').addEventListener('pointerdown', e => {
   const valid = new Set(isMod ? modTargets(from) : audioDestinations(from));
   svg.classList.add(isMod ? 'dragging-mod' : 'dragging-audio');
   svg.querySelectorAll(isMod ? '.tdot' : '.in-port').forEach(d => d.classList.toggle('valid', valid.has(d.dataset.target || d.dataset.in)));
+  if (!isMod) svg.querySelectorAll('.tdot').forEach(d => d.classList.toggle('valid', audioModOk(patch, from, d.dataset.target))); // a sound can move a note's settings too
   const move = ev => { const p = toSvg(ev.clientX, ev.clientY); line.setAttribute('d', `M${start.x},${start.y} L${p.x},${p.y}`); };
   const up = ev => {
     removeEventListener('pointermove', move);
@@ -1399,7 +1552,10 @@ $('#patch-view').addEventListener('pointerdown', e => {
     if (isMod && dot) { if (valid.has(dot.dataset.target)) addMod(from, dot.dataset.target); else toast('Already connected there.'); return; }
     if (!isMod && inPort) { connect(from, inPort.dataset.in); return; }
     // Audio dropped on a setting's dot: settings are moved by modulators, not by sound.
-    if (!isMod && dot) { toast(`${from} sends sound, which can't move a setting. To move ${dot.dataset.target.replace('.', '\'s ')}, drag from an LFO or envelope's blue dot (an LFO swings it back and forth).`); return; }
+    if (!isMod && dot) {
+      if (audioModOk(patch, from, dot.dataset.target)) { addMod(from, dot.dataset.target); return; }
+      toast(`${from}'s sound can't move ${dot.dataset.target.replace('.', '\'s ')}: a sound can move a note's settings (not an effect's), and not one that feeds it back.`); return;
+    }
     const box = under?.closest('[data-box]')?.dataset.box;
     // Dropped on a box: modulation goes to its default setting (the ringed dot) if that's free.
     const def = isMod && modOf(box) && `${box}.${defaultTarget(modOf(box).type)}`;
@@ -1549,6 +1705,7 @@ function routeChange(el) {
     if (m.type === 'sampler' || m.type === 'granular') drawSample(m);
     return true;
   }
+  if (el.dataset.act === 'a-add' && el.value.startsWith('mod:')) { addMod(el.dataset.from, el.value.slice(4)); return true; }
   if (el.dataset.act === 'a-add' && el.value) {
     patch.audio.push({ from: el.dataset.from, to: el.value });
     changed({ rebuild: true });
@@ -1683,13 +1840,14 @@ $('#modules').addEventListener('change', e => routeChange(e.target));
 // ---- adding modules: a picker of module types, grouped, each with a small picture ----
 
 const PICKER_GROUPS = [
-  ['Make sound', ['osc', 'string', 'piano', 'organ', 'sampler', 'granular', 'noise', 'fmop', 'drums']],
+  ['Make sound', ['osc', 'wavetable', 'string', 'piano', 'organ', 'sampler', 'granular', 'noise', 'fmop', 'drums']],
   ['Shape it', ['filter', 'vowel', 'resonator', 'drive', 'ring', 'amp', 'lpg', 'space']],
-  ['Move things', ['env', 'lfo', 'seq', 'glfo', 'genv', 'gseq']],
-  ['Effects', ['soundboard', 'resonance', 'reverb', 'shimmer', 'delay', 'chorus', 'phaser', 'flanger', 'tremolo', 'eq', 'compressor', 'shaper', 'crusher', 'stutter', 'freeze', 'spectral', 'grains', 'feedback', 'scanner', 'rotary']],
+  ['Move things', ['env', 'lfo', 'seq', 'chaos', 'sh', 'slew', 'follow', 'driver', 'glfo', 'genv', 'gseq', 'gchaos', 'gsh', 'gslew', 'gfollow', 'gdriver']],
+  ['Effects', ['soundboard', 'resonance', 'reverb', 'shimmer', 'delay', 'chorus', 'phaser', 'flanger', 'tremolo', 'eq', 'compressor', 'shaper', 'crusher', 'stutter', 'freeze', 'spectral', 'grains', 'shift', 'feedback', 'scanner', 'rotary']],
 ];
 const ICONS = {
   osc: 'M2 17 L8 7 V17 L14 7 V17 L20 7 V17',
+  wavetable: 'M2 20 L7 15 L11 17 L16 9 L22 13 M2 14 L7 9 L11 11 L16 3 L22 7 M2 20 V14 M22 13 V7',
   sampler: 'M3 12 H5 M5 8 V16 M8 5 V19 M11 9 V15 M14 3 V21 M17 8 V16 M20 11 V13',
   granular: 'M5 6 h.01 M10 4 h.01 M15 7 h.01 M19 5 h.01 M4 12 h.01 M9 10 h.01 M13 13 h.01 M18 11 h.01 M6 18 h.01 M11 16 h.01 M16 19 h.01 M20 16 h.01',
   noise: 'M2 12 l2-5 l2 9 l2-7 l2 6 l2-8 l2 9 l2-4 l2 3 l2-6 l2 4',
@@ -1726,6 +1884,17 @@ const ICONS = {
   freeze: 'M12 2 V22 M3.5 7 L20.5 17 M3.5 17 L20.5 7 M9 3.5 L12 6 L15 3.5 M9 20.5 L12 18 L15 20.5',
   resonator: 'M3 8 H21 V12 H3 Z M7 12 V20 M12 12 V17 M17 12 V20 M9 3 L12 8 L15 3',
   seq: 'M2 16 H6 V8 H10 V12 H14 V5 H18 V14 H22',
+  chaos: 'M3 13 C5 4 11 4 11 12 C11 18 17 19 19 13 C21 7 15 6 12 11 C9 16 4 17 5 11',
+  gchaos: 'M3 13 C5 4 11 4 11 12 C11 18 17 19 19 13 C21 7 15 6 12 11 M2 21 H22',
+  sh: 'M2 14 C4 9 5 9 6 12 S9 17 10 13 S13 5 14 9 S17 16 18 12 S21 8 22 10 M2 6 H6 V15 H10 V4 H14 V17 H18 V8 H22',
+  gsh: 'M2 6 H6 V15 H10 V4 H14 V17 H18 V8 H22 M2 21 H22',
+  slew: 'M2 16 H5 C7 16 8 6 11 6 H13 C15 6 16 16 19 16 H22',
+  gslew: 'M2 16 H5 C7 16 8 6 11 6 H13 C15 6 16 16 19 16 H22 M2 21 H22',
+  follow: 'M2 14 L4 10 L6 16 L8 6 L10 18 L12 11 M12 11 C15 4 18 4 22 9',
+  gfollow: 'M2 13 L4 9 L6 15 L8 5 L10 16 L12 10 M12 10 C15 3 18 3 22 8 M2 21 H22',
+  driver: 'M2 9 L3 4 V14 L5 9 L6 11 L7 4 V14 L9 9 L10 11 M12 16 L14 11 C16 7 17 7 18 10 S21 16 22 14',
+  gdriver: 'M2 8 L3 3 V13 L5 8 L6 10 L7 3 V13 L9 8 L10 10 M12 15 L14 10 C16 6 17 6 18 9 S21 15 22 13 M2 21 H22',
+  shift: 'M3 17 V9 M7 17 V6 M11 17 V11 M15 17 V8 M19 17 V12 M2 4 H22 M18 2 L22 4 L18 6',
   gseq: 'M2 14 H6 V6 H10 V10 H14 V3 H18 V12 H22 M2 21 H22',
   genv: 'M2 17 L6 5 C9 12 13 16 20 17 M2 21 H22',
   lpg: 'M3 19 V8 L5 5 C8 9 10 15 14 17 S19 18.5 21 19 M3 19 H21',
@@ -1736,9 +1905,9 @@ const ICONS = {
 };
 const icon = type => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[type] || ''}"/></svg>`;
 const BLURBS = {
-  osc: 'A tone at the note\'s pitch', string: 'Plucked or struck strings', piano: 'A grand, from recordings', organ: 'Drawbars, percussion, click', rotary: 'Spinning speaker (Leslie)', scanner: 'Tonewheel organ\'s vibrato and chorus', glfo: 'Moves effects, one for all notes', sampler: 'Plays a recording', granular: 'Clouds from a recording', noise: 'Breath, wind, hiss', fmop: 'Bells, e-pianos, FM basses', drums: 'A synthesized kit',
+  osc: 'A tone at the note\'s pitch', wavetable: 'Sweeps through 64 waves (PPG-style)', string: 'Plucked or struck strings', piano: 'A grand, from recordings', organ: 'Drawbars, percussion, click', rotary: 'Spinning speaker (Leslie)', scanner: 'Tonewheel organ\'s vibrato and chorus', glfo: 'Moves effects, one for all notes', sampler: 'Plays a recording', granular: 'Clouds from a recording', noise: 'Breath, wind, hiss', fmop: 'Bells, e-pianos, FM basses', drums: 'A synthesized kit',
   filter: 'Darker or brighter', vowel: 'Makes it talk (A E I O U)', drive: 'Warmth to distortion', ring: 'Metallic, robotic', amp: 'Loudness over time', space: 'Around your head',
-  env: 'A shape over each note', lfo: 'Swings a setting back and forth', seq: 'A pattern of steps, per note', gseq: 'A pattern of steps, for effects', genv: 'Rises and falls on every note, for effects', resonator: 'Rings like a bar, bell, glass…', grains: 'Turns the sound into a cloud', lpg: 'A pluck that dulls as it fades', spectral: 'Smears notes into a wash; can freeze', feedback: 'Sends sound back round the chain',
+  env: 'A shape over each note', lfo: 'Swings a setting back and forth', seq: 'A pattern of steps, per note', gseq: 'A pattern of steps, for effects', genv: 'Rises and falls on every note, for effects', resonator: 'Rings like a bar, bell, glass…', grains: 'Turns the sound into a cloud', lpg: 'A pluck that dulls as it fades', spectral: 'Smears notes into a wash; can freeze', feedback: 'Sends sound back round the chain', shift: 'Moves every frequency by the same Hz: clangs, swirls', chaos: 'Wanders and never repeats, per note', gchaos: 'Wanders and never repeats, for effects', sh: 'Catches a random value and holds it: a step each tick', gsh: 'Random steps on a clock or each note, for effects', slew: 'Turns jumps into glides: portamento for anything', gslew: 'Smooths a movement, for effects', follow: 'Turns a sound\'s loudness or pitch into movement', gfollow: 'Follows the whole sound (a drum part ducking a pad)', driver: 'A recording you don\'t hear moves settings: a drum loop makes a pad talk in rhythm', gdriver: 'An unheard recording moving effects, in time with the song',
   chorus: 'Wider, thicker', delay: 'Echoes, ping-pong, tape', soundboard: 'A piano\'s body, for strings', resonance: 'The pedal\'s halo of strings', reverb: 'Room, hall, plate, or a recording',
   phaser: 'Swirling sweep', shimmer: 'Reverb that blooms upward', flanger: 'Jet-plane sweep', tremolo: 'Pulsing or panning', eq: 'Bass, middle, treble', compressor: 'Evens out the level',
   shaper: 'Saturation, clipping, folding', crusher: 'Fewer bits, lower rate', stutter: 'Repeats slices, glitchy', freeze: 'Holds a moment as a drone',
@@ -1925,6 +2094,13 @@ $('#glide').addEventListener('input', e => {
   synth.setPatch(patch);
   changed({ coalesce: true });
 });
+$('#drift').addEventListener('input', e => {
+  const d = Math.round(+e.target.value) / 100;
+  if (d > 0) patch.drift = d; else delete patch.drift;
+  synth.setPatch(patch);
+  changed({ coalesce: true });
+  $('#drift-val').textContent = d ? `${Math.round(d * 100)}%` : 'off';
+});
 // The arpeggiator: off removes it; the other settings keep their values while it's on.
 const setArp = (change, opts) => {
   const arp = cleanArp({ ...(patch.arp || { rate: '1/16', octaves: 1, gate: 0.6 }), ...change });
@@ -1995,6 +2171,37 @@ async function save() {
   }
 }
 $('#save').onclick = save;
+// Share… (core/share.js): the sound in a link, or as a file: the JSON My Sounds saves
+// (docs/sound-format.md; README's Contributing a sound), or, when it plays recordings, which don't
+// fit in a link or that file, a ⇅ Transfer bundle with them in it. Either file imports with Transfer.
+$('#share-sound').onclick = async () => {
+  const used = recordingsIn(patch, (await storage.list('audio').catch(() => [])).map(r => r.file));
+  openShareDialog({
+    kind: 'sound', name: patch.name, data: patch, recordings: used,
+    fileText: used.length ? 'Download with its recordings' : 'Download as a file (.json)',
+    async onFile() {
+      if (used.length) {
+        const { name } = await exportBundle({ only: { sequences: [], instruments: [], patterns: [], clips: [], audio: [] }, add: { instruments: [patch] }, name: patch.name });
+        return `Downloaded "${name}", with ${used.length === 1 ? 'its recording' : `its ${used.length} recordings`}. They open it with Transfer → Import.`;
+      }
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(patch, null, 2) + '\n'], { type: 'application/json' }));
+      a.download = `${patch.name.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-').toLowerCase() || 'sound'}.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      return `Downloaded "${a.download}". They open it with Transfer → Import, and it's in their sounds.`;
+    },
+  });
+};
+// A sound from a share link: opened unsaved (what you had stays one Undo away).
+async function openSharedSound(text) {
+  try {
+    const { data } = await decodeShare(text, 'sound');
+    load(data, null, true); // says when what you had is one Undo away
+    parent.postMessage({ type: 'switch-view', view: 'lab' }, location.origin);
+    toast(`Opened "${patch.name}" from a link. It's your copy to change: Save keeps it in My Sounds.`, 'ok');
+  } catch (err) { toast(`Couldn't open the shared sound: ${err.message}.`, 'err'); }
+}
 $('#delete').onclick = async () => {
   if (!fileName || !confirm(`${STATIC ? 'Delete' : 'Move'} "${patch.name}"${STATIC ? '' : ' to data/instruments/deleted/'}? It stays open here, unsaved.`)) return;
   try {
@@ -2053,7 +2260,7 @@ function onCC(cc, v) {
   }
   if (knobLearn && knobCC(cc)) {
     setKnob(knobLearn, cc);
-    toast(`Knob CC ${cc} now turns ${MACROS.find(m => m[0] === knobLearn)[1]}, on every sound${cc === 1 ? " (and no longer works as the mod wheel)" : ""}.`, 'ok');
+    toast(`Knob CC ${cc} now turns ${knobName(knobLearn)}, on every sound${PANEL.includes(knobLearn) ? ' with a panel' : ''}${cc === 1 ? " (and no longer works as the mod wheel)" : ""}.`, 'ok');
     knobLearn = null;
     renderMacros();
     return;
@@ -2068,11 +2275,12 @@ function onCC(cc, v) {
     renderModules();
     return;
   }
-  if (cc === 1 && !macroForCC(1)) synth.setWheel(v / 127);
-  // A macro's knob (set once for every sound, core/knobs.js), else a setting this sound learned.
-  const list = turnKnob(patch, cc, v, macroForCC);
+  if (cc === 1 && !knobUsed(patch, 1)) synth.setWheel(v / 127);
+  // The sound's panel knob, else a macro's knob (both set once for every sound, core/knobs.js),
+  // else a setting this sound learned.
+  const list = turnKnob(patch, cc, v, macroForCC, panelForCC);
   if (list) applyChanges(list);
-  else if (cc !== 1 && !macroForCC(cc)) { const hint = unusedKnobHint(cc, 'in Macros (or press Q over a setting)'); if (hint) toast(hint); }
+  else if (cc !== 1 && !knobUsed(patch, cc)) { const hint = unusedKnobHint(cc, 'in Macros (or press Q over a setting)'); if (hint) toast(hint); }
 }
 
 const inputs = () => (midi ? [...midi.inputs.values()].filter(p => p.state !== 'disconnected') : []);
@@ -2128,6 +2336,10 @@ $('#oct-down').onclick = () => { setQwertyBase(Math.max(12, qwertyBase() - 12));
 document.addEventListener('keydown', e => {
   const mod = e.metaKey || e.ctrlKey;
   if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); save(); return; }
+  if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !mod && !e.altKey && prefs.libOpen !== false
+    && !document.querySelector('.sound-picker, #add-picker:not([hidden])') && (e.target.id === 'lib-search' || !e.target.closest?.('input, select, textarea, [contenteditable], .sp-pop, .sound-picker, #add-picker'))) {
+    e.preventDefault(); stepSound(e.key === 'ArrowDown' ? 1 : -1); return;
+  }
   if (e.target.closest?.('input:not([type=range]), select, textarea')) return;
   if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
   if (mod || e.altKey || e.repeat) return;
@@ -2186,4 +2398,7 @@ channel?.addEventListener('message', e => { if (e.data?.type === 'qwerty' && e.d
   refreshSaved();
   refreshRecordings();
   initMidi();
+  const sharedText = takeShared('sound'); // opened from a share link (index.html holds it)
+  if (sharedText) openSharedSound(sharedText);
+  onShared('sound', openSharedSound);
 }

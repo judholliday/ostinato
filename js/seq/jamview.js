@@ -8,7 +8,7 @@ import * as J from '../jam/model.js';
 import * as L from './loops.js';
 import * as M from './model.js';
 import { MACROS, macrosOf, macroValue, setMacro } from '../lab/patch.js';
-import { knobMap, setKnob, macroForCC, knobCC } from '../core/knobs.js';
+import { knobMap, setKnob, macroForCC, panelForCC, knobCC } from '../core/knobs.js';
 
 const $ = sel => document.querySelector(sel);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -483,7 +483,7 @@ export function attachJamView(api) {
     const pad = padOf(d);
     if (!pad) return false;
     if (padLearn) {
-      if (!pad.press || (pad.key[0] === 'c' && macroForCC(d[1]))) return pad.key[0] === 'n';
+      if (!pad.press || (pad.key[0] === 'c' && (macroForCC(d[1]) || panelForCC(d[1]) != null))) return pad.key[0] === 'n';
       for (const a of Object.keys(controls)) if (controls[a] === pad.key) delete controls[a];
       controls[padLearn] = pad.key;
       store.set('controls', controls);

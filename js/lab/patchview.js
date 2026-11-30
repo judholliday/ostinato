@@ -7,20 +7,20 @@
 //                      modulation dropped on the box goes
 // and a ⏻ that bypasses it. Laid out automatically (nothing about positions is saved). Returns
 // SVG text; the page (ui.js) handles clicks and drags through the data- attributes.
-import { MODULES, SOURCES, defaultTarget, formatAmount, paramOf, stepCurve } from './patch.js';
+import { MODULES, SOURCES, defaultTarget, formatAmount, paramOf, stepCurve, syncBeats } from './patch.js';
 
 export const BOX_W = 140, BOX_H = 84;
 // The trace area inside a box: the live waveform of a module's output (drawn by the page), or the
 // shape of an envelope or LFO.
 export const WAVE = { x: 10, y: 39, w: BOX_W - 20, h: 26 };
 const COL_W = BOX_W + 72, ROW_H = BOX_H + 34, PAD = 20;
-const SHORT = { resonance: 'res', keytrack: 'key' };
+const SHORT = { resonance: 'res', keytrack: 'key', position: 'pos', density: 'dens', feedback: 'fdbk' };
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 export function layout(patch) {
   const byId = new Map(patch.modules.map(m => [m.id, m]));
-  const isAudio = m => MODULES[m.type].audioOut || MODULES[m.type].audioIn;
+  const isAudio = m => !MODULES[m.type].modOut && (MODULES[m.type].audioOut || MODULES[m.type].audioIn); // a Follower sits with the modulators
   // Columns from the right: how many audio steps a module is from the output (the longest way).
   const dist = new Map([['out', 0]]);
   const far = (id, seen = new Set()) => {
@@ -83,6 +83,49 @@ export function shapePath(m) {
       const ph = i / 60, fade = p.delay > 0 ? Math.min(1, ph / Math.min(2, p.delay * 2)) : 1;
       pts.push([x + (i / 120) * w, y + h / 2 - wave(ph + (p.phase || 0)) * fade * p.depth * (h / 2)]);
     }
+  } else if (m.type === 'chaos' || m.type === 'gchaos') {
+    // A stretch of the attractor's path (the same one each time, from a fixed start).
+    let a = 1, b = 1, c = 20;
+    const r = 24 + 22 * p.wild, dt = 0.004 * Math.max(0.3, Math.min(3, Math.sqrt(p.rate)));
+    for (let i = 0; i < 400; i++) { const da = 10 * (b - a), db = a * (r - c) - b, dc = a * b - 8 / 3 * c; a += da * 0.01; b += db * 0.01; c += dc * 0.01; }
+    for (let i = 0; i <= 160; i++) {
+      for (let k = 0; k < 8; k++) { const da = 10 * (b - a), db = a * (r - c) - b, dc = a * b - 8 / 3 * c; a += da * dt; b += db * dt; c += dc * dt; }
+      const v = Math.max(-1, Math.min(1, p.output === 'height' ? (c - 25) / 15 : a / 18));
+      pts.push([x + (i / 160) * w, y + h / 2 - v * p.depth * (h / 2)]);
+    }
+  } else if (m.type === 'sh' || m.type === 'gsh') {
+    // Held steps (a fixed set of 'random' values), each sliding in over its Glide.
+    const steps = [0.2, -0.7, 0.85, -0.15, 0.5, -0.9, 0.35, 0.7, -0.4], n = p.clock === 'each note' ? 3 : 8;
+    const g = p.clock === 'each note' ? 0 : Math.min(1, p.glide * (syncBeats(p.sync) ? 2 / syncBeats(p.sync) : p.rate)); // a step's share of Glide, at 120 bpm
+    for (let k = 0; k < n; k++) {
+      const x0 = x + (k / n) * w, x1 = x + ((k + 1) / n) * w, Y = v => y + h / 2 - v * p.depth * (h / 2);
+      const a = k ? steps[k - 1] : steps[0], b = steps[k];
+      if (k) pts.push([x0, Y(a)]);
+      pts.push([x0 + g * (x1 - x0), Y(b)], [x1, Y(b)]);
+    }
+  } else if (m.type === 'slew' || m.type === 'gslew') {
+    // What it makes of a jump up and back down (times on a squashed scale, as the envelope's).
+    const len = t => Math.log10(1 + t * 40), r = len(p.rise), f = len(p.fall), hold = Math.max(r, f) * 1.2 + 0.2, k = w / (0.15 + r + hold + f);
+    const Y = v => y + h - (v * p.depth * 0.9 + 0.05) * h, lin = p.shape === 'linear', ease = u => (lin ? u : (1 - Math.exp(-3 * u)) / (1 - Math.exp(-3)));
+    pts.push([x, Y(0)], [x + 0.15 * k, Y(0)]);
+    for (let i = 1; i <= 20; i++) pts.push([x + (0.15 + r * i / 20) * k, Y(ease(i / 20))]);
+    pts.push([x + (0.15 + r + hold) * k, Y(1)]);
+    for (let i = 1; i <= 20; i++) pts.push([x + (0.15 + r + hold + f * i / 20) * k, Y(1 - ease(i / 20))]);
+  } else if (['follow', 'gfollow', 'driver', 'gdriver'].includes(m.type)) {
+    // What it might make of four hits (loudness, gate) or a short phrase (pitch), with its times.
+    if (p.output === 'pitch') {
+      const notes = [0, 0.4, 0.25, 0.7, 0.1, 0.55], tau = Math.min(0.5, p.smooth * 2);
+      let v = notes[0];
+      for (let i = 0; i <= 120; i++) { const to = notes[Math.floor(i / 20.01)]; v = to + (v - to) * Math.exp(-1 / (tau * 40 + 0.01)); pts.push([x + (i / 120) * w, y + h / 2 - (v * 2 - 0.7) * p.depth * (h / 2)]); }
+    } else {
+      const k = 1 / 120, up = Math.exp(-2.3 * k / Math.max(0.002, p.attack)), down = Math.exp(-2.3 * k / Math.max(0.002, p.release));
+      let v = 0;
+      for (let i = 0; i <= 120; i++) {
+        const hit = i % 30 < (p.output === 'gate' ? 10 : 2) ? (p.output === 'gate' ? 1 : Math.min(1, 0.45 * p.gain)) : 0;
+        v = hit + (v - hit) * (hit > v ? up : down);
+        pts.push([x + (i / 120) * w, y + h - v * p.depth * h]);
+      }
+    }
   } else if (m.type === 'seq' || m.type === 'gseq') {
     // One cycle of the steps.
     const c = stepCurve(p, 16);
@@ -108,6 +151,8 @@ export function heardModules(patch) {
   for (let grew = true; grew;) {
     grew = false;
     for (const c of patch.mod) if (!heard.has(c.from) && heard.has(c.to.split('.')[0])) { heard.add(c.from); grew = true; }
+    // What feeds a module that is only heard through its modulation (an oscillator moving a cutoff).
+    for (const c of patch.audio) if (!heard.has(c.from) && heard.has(c.to)) { heard.add(c.from); grew = true; }
   }
   return heard;
 }
@@ -166,7 +211,7 @@ export function patchSVG(patch, { selected = null } = {}) {
     }
     // Audio in (left), audio out (right), modulation out (top).
     if (id === 'out' || spec?.audioIn) {
-      const what = id === 'out' ? 'Output' : m.type === 'fmop' ? 'FM in: audio sent here bends this operator\'s pitch' : 'Audio in';
+      const what = id === 'out' ? 'Output' : m.type === 'fmop' ? 'FM in: audio sent here bends this operator\'s pitch' : spec.modOut ? 'Audio in: the sound it follows' : 'Audio in';
       const from = patch.audio.filter(c => c.to === id).map(c => c.from);
       parts.push(`<circle class="in-port" data-in="${id}" cx="0" cy="${BOX_H / 2}" r="6"><title>${esc(what)}${from.length ? `\n← ${from.join(', ')}` : ''}</title></circle>`);
     }
@@ -179,7 +224,8 @@ export function patchSVG(patch, { selected = null } = {}) {
         const x = BOX_W * (i + 1) / (keys.length + 1), to = `${id}.${k}`;
         const ins = patch.mod.filter(c => c.to === to).map(c => `\n← ${c.from}: ${formatAmount(m.type, k, c.amount)}`).join('');
         const name = paramOf(m.type, k)?.label || k;
-        parts.push(`<text x="${x}" y="${BOX_H - 7}" class="tlabel" text-anchor="middle">${esc(SHORT[k] || k)}</text>
+        // Many settings: labels take turns between two rows, so neighbours don't run into each other.
+        parts.push(`<text x="${x}" y="${BOX_H - (keys.length > 4 && i % 2 ? 17 : 7)}" class="tlabel" text-anchor="middle">${esc(SHORT[k] || k)}</text>
           <circle class="tdot${k === def ? ' default' : ''}${ins ? ' used' : ''}" data-target="${to}" cx="${x}" cy="${BOX_H}" r="5">
           <title>${esc(name)}${k === def ? ' (where modulation dropped on this module goes)' : ''}${ins || '\nnothing connected: drag an envelope, LFO, velocity or the wheel here'}</title></circle>`);
       });

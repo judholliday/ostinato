@@ -10,7 +10,7 @@ const round = v => (typeof v === 'number' ? Math.round(v * 10000) / 10000 : v);
 export function compact(patch) {
   return {
     name: patch.name, type: patch.type, ...(patch.about ? { about: patch.about } : {}), voices: patch.voices, volume: patch.volume,
-    ...(patch.play ? { play: patch.play } : {}), ...(patch.glide ? { glide: patch.glide } : {}), ...(patch.arp ? { arp: patch.arp } : {}),
+    ...(patch.play ? { play: patch.play } : {}), ...(patch.glide ? { glide: patch.glide } : {}), ...(patch.drift ? { drift: patch.drift } : {}), ...(patch.arp ? { arp: patch.arp } : {}),
     modules: patch.modules.map(m => {
       const d = defaultParams(m.type);
       return { id: m.id, type: m.type, params: Object.fromEntries(Object.entries(m.params).filter(([k, v]) => d[k] !== v).map(([k, v]) => [k, round(v)])) };
@@ -37,7 +37,7 @@ export function fromAnswer(o) {
   const arp = o?.arp && o.arp.mode && o.arp.mode !== 'off' ? { mode: o.arp.mode, rate: o.arp.rate, octaves: o.arp.octaves, gate: o.arp.gate, ...(o.arp.latch ? { latch: true } : {}) } : null;
   const raw = {
     name: o?.name, type: o?.type, about: o?.about, voices: o?.voices, volume: o?.volume,
-    ...(o?.play && o.play !== 'poly' ? { play: o.play } : {}), ...(o?.glide > 0 ? { glide: o.glide } : {}), ...(arp ? { arp } : {}),
+    ...(o?.play && o.play !== 'poly' ? { play: o.play } : {}), ...(o?.glide > 0 ? { glide: o.glide } : {}), ...(o?.drift > 0 ? { drift: o.drift } : {}), ...(arp ? { arp } : {}),
     modules, audio: o?.audio || [], mod: o?.mod || [],
   };
   const { patch, notes: fixed } = normalizePatch(raw);

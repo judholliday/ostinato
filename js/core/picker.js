@@ -3,7 +3,8 @@
 // Recent, yours, the caller's own groups, each kind (when it offers several), each type (a tile
 // with a picture and a count) and each collection. On the right, those things in a grid. Search
 // looks through everything offered, whatever is chosen on the left. ☆ on a row makes it a
-// favourite; every pick goes into Recent. Esc, ✕ or a click outside closes it.
+// favourite; every pick goes into Recent. Esc, ✕ or a click outside closes it. Sort (in the head;
+// setPickerSort) changes the order for every picker; the default is as before.
 //
 //   openPicker({ anchor, title, kinds, where, instruments, outputs, extra, current, isCurrent,
 //                side, typeLabel, closeOnPick, wide, rowNote, rowExtra, rowActions, onRowAction,
@@ -24,7 +25,7 @@
 //     foot()       HTML under the list (buttons with data-foot="…" call onFoot(name))
 //     onPick(entry) a library entry ({ key, kind, name, type, item, ... }) or an extra item
 //     onClose()    after it closes, whichever way
-import { loadLibrary, onLibraryChange, searchLibrary, libraryState, setFavourite, markUsed, recentOf, kindLabel } from './library.js';
+import { loadLibrary, onLibraryChange, searchLibrary, libraryState, setFavourite, markUsed, recentOf, kindLabel, SORTS, cleanSort, sortEntries } from './library.js';
 import { availability, typeRank, instrumentName, INSTRUMENTS } from './catalog.js';
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -67,6 +68,14 @@ const ICONS = {
 export const typeIcon = k => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[k] || ICONS.Other}"/></svg>`;
 
 const DATED = new Set(['song', 'clip', 'recording', 'jam']);
+// The Sort menu in the head (one choice for every picker, per browser). As listed = the usual order
+// (by type, yours first); any other order is one list without the type headings.
+const SORT_KEY = 'mkxl.picker.sort';
+export const pickerSort = () => { try { return cleanSort(localStorage.getItem(SORT_KEY)); } catch { return 'listed'; } };
+export function setPickerSort(order) {
+  try { localStorage.setItem(SORT_KEY, cleanSort(order)); } catch { /* storage unavailable */ }
+  if (open) { render(); open.el.querySelector('.sp-list').scrollTop = 0; }
+}
 let open = null; // { el, opts, all, inst, side, q, current, unsub }
 
 export function closePicker() {
@@ -104,6 +113,7 @@ export async function openPicker(opts) {
   el.innerHTML = `
     <div class="sp-head"><b>${esc(opts.title || `Choose from ${noun}`)}</b>
       <input class="sp-search" type="search" placeholder="Search ${esc(noun)}" spellcheck="false" autocomplete="off">
+      <select class="sp-sort" aria-label="Sort" title="The order of the list (As listed = by type, the usual order)">${SORTS.map(([v, l]) => `<option value="${v}">Sort: ${esc(l)}</option>`).join('')}</select>
       <button class="ghost small" data-close title="Close (Esc)">✕</button></div>
     <div class="sp-insts"></div>
     <div class="sp-body"><div class="sp-side"></div><div class="sp-list" tabindex="0"></div></div>
@@ -161,9 +171,16 @@ function render() {
   // A type that is all of one kind (clips are all 'Clip') is already that kind's tile.
   const sameAsKind = t => kinds.length > 1 && kinds.some(k => base.every(e => (e.kind === k) === (e.type === t)));
   const types = [...counts.keys()].filter(t => !sameAsKind(t)).sort(rankType);
-  const colls = [...new Set(base.flatMap(e => e.collections))].map(t => ({ t, n: base.filter(e => e.collections.includes(t)).length }));
+  // From (where sounds come from), Style (collections) and Character, each A–Z (Yours first).
+  const az = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+  const tally = (get, order = az) => { const m = new Map(); for (const e of base) for (const v of get(e)) m.set(v, (m.get(v) || 0) + 1); return [...m].map(([t, n]) => ({ t, n })).sort((a, b) => order(a.t, b.t)); };
+  const colls = tally(e => e.collections);
+  const froms = tally(e => (e.from ? [e.from] : []), (a, b) => (b === 'Yours') - (a === 'Yours') || az(a, b));
+  const chars = tally(e => e.character || []);
   const favs = base.filter(e => fav.has(e.key)), recent = recentOf(base, state, 24), mineN = base.filter(e => e.source === 'mine').length;
-  const sides = ['all', 'fav', 'recent', 'mine', 'factory', ...extras.map((g, i) => `extra:${i}`), ...kinds.map(k => `kind:${k}`), ...types.map(t => `type:${t}`), ...colls.map(c => `coll:${c.t}`)];
+  const useFrom = froms.length > 1;
+  const sides = ['all', 'fav', 'recent', 'mine', 'factory', ...extras.map((g, i) => `extra:${i}`), ...kinds.map(k => `kind:${k}`), ...types.map(t => `type:${t}`),
+    ...colls.map(c => `coll:${c.t}`), ...froms.map(c => `from:${c.t}`), ...chars.map(c => `char:${c.t}`)];
   if (open.all && !sides.includes(open.side)) open.side = 'all';
   if (open.all && ((open.side === 'fav' && !favs.length) || (open.side === 'recent' && !recent.length) || (open.side === 'mine' && !mineN) || (open.side === 'factory' && mineN === base.length))) open.side = 'all';
   const side = q ? null : open.side;
@@ -180,18 +197,24 @@ function render() {
     ${tile('all', 'all', `All ${open.noun}`, base.length)}
     ${favs.length ? tile('fav', 'fav', 'Favourites', favs.length) : ''}
     ${recent.length ? tile('recent', 'recent', 'Recent', recent.length) : ''}
-    ${mineN && mineN < base.length ? tile('mine', 'mine', 'Yours', mineN) + tile('factory', 'all', 'Factory', base.length - mineN) : ''}
+    ${!useFrom && mineN && mineN < base.length ? tile('mine', 'mine', 'Yours', mineN) + tile('factory', 'all', 'Factory', base.length - mineN) : ''}
     ${extras.map((g, i) => tile(`extra:${i}`, 'extra', g.label, g.items.length)).join('')}
     ${kinds.length > 1 ? `<h4>Kinds</h4>${kinds.map(k => tile(`kind:${k}`, k, kindLabel(k), base.filter(e => e.kind === k).length)).join('')}` : ''}
     ${types.length > 1 ? `<h4>${esc(opts.typeLabel || 'Types')}</h4>${types.map(t => tile(`type:${t}`, t, opts.typeName?.(t) || t, counts.get(t))).join('')}` : ''}
-    ${colls.length ? `<h4>Collections</h4>${colls.map(c => tile(`coll:${c.t}`, 'coll', c.t, c.n)).join('')}` : ''}`;
+    ${useFrom ? `<h4>From</h4>${froms.map(c => tile(`from:${c.t}`, c.t === 'Yours' ? 'mine' : 'coll', c.t, c.n)).join('')}` : ''}
+    ${colls.length ? `<h4>${useFrom ? 'Style' : 'Collections'}</h4>${colls.map(c => tile(`coll:${c.t}`, 'coll', c.t, c.n)).join('')}` : ''}
+    ${chars.length ? `<h4>Character</h4>${chars.map(c => tile(`char:${c.t}`, 'coll', c.t, c.n)).join('')}` : ''}`;
 
   // The list: search looks through everything offered; otherwise what the left side chose.
   const list = q ? searchLibrary(base, q)
     : open.side === 'fav' ? favs : open.side === 'recent' ? recent : open.side === 'mine' ? base.filter(e => e.source === 'mine') : open.side === 'factory' ? base.filter(e => e.source !== 'mine')
       : open.side.startsWith('kind:') ? base.filter(e => e.kind === open.side.slice(5)) : open.side.startsWith('type:') ? base.filter(e => e.type === open.side.slice(5))
-        : open.side.startsWith('coll:') ? base.filter(e => e.collections.includes(open.side.slice(5))) : open.side === 'all' ? base : [];
-  const sorted = open.side === 'recent' && !q ? list : [...list].sort(order);
+        : open.side.startsWith('coll:') ? base.filter(e => e.collections.includes(open.side.slice(5)))
+          : open.side.startsWith('from:') ? base.filter(e => e.from === open.side.slice(5)) : open.side.startsWith('char:') ? base.filter(e => (e.character || []).includes(open.side.slice(5)))
+            : open.side === 'all' ? base : [];
+  const sortBy = pickerSort();
+  el.querySelector('.sp-sort').value = sortBy;
+  const sorted = sortBy !== 'listed' ? sortEntries([...list].sort(order), sortBy) : open.side === 'recent' && !q ? list : [...list].sort(order);
   const groups = (q ? extras.map(g => ({ ...g, items: g.items.filter(x => `${x.name} ${x.note || ''}`.toLowerCase().includes(q.toLowerCase())) }))
     : open.side === 'all' ? extras : open.side.startsWith('extra:') ? [extras[+open.side.slice(6)]] : []).filter(g => g?.items.length);
   const row = (e, note, cls = '', tip = '') => {
@@ -205,11 +228,12 @@ function render() {
   // Beside a name: what the caller says, else a device sound's bank, "Synth" where instruments are mixed, a date.
   const noteOf = e => opts.rowNote?.(e) ?? [e.source === 'mine' && !DATED.has(e.kind) && e.kind !== 'sound' ? 'yours' : '',
     e.kind === 'sound' ? (e.instrument === 'synth' ? (many ? 'Synth' : '') : e.item?.bank) : '',
+    e.version ? `v${e.version}` : '', // a shared song's version (docs/sharing.md)
     DATED.has(e.kind) && e.modified ? String(e.modified).slice(0, 10) : e.source === 'factory' && DATED.has(e.kind) ? 'factory' : '',
     e.kind === 'recording' ? e.tags[0] : '', e.kind === 'jam' && opts.kinds?.includes('song') ? 'jam, opens as a song' : ''].filter(Boolean).join(' · ');
   // Grouped by type (or kind, when several), except in Recent and a single type.
   const groupBy = kinds.length > 1 ? (e => kindLabel(e.kind)) : types.length > 1 ? (e => opts.typeName?.(e.type) || e.type) : () => '';
-  const flat = (!q && (open.side === 'recent' || open.side.startsWith('type:'))) || !groupBy(sorted[0] || {});
+  const flat = sortBy !== 'listed' || (!q && (open.side === 'recent' || open.side.startsWith('type:'))) || !groupBy(sorted[0] || {});
   const byGroup = new Map();
   for (const e of sorted.slice(0, MAX_ROWS)) { const g = flat ? '' : groupBy(e); if (!byGroup.has(g)) byGroup.set(g, []); byGroup.get(g).push(e); }
   el.querySelector('.sp-list').innerHTML = `
@@ -291,6 +315,9 @@ addEventListener('click', e => {
     open.el.querySelector('.sp-list').scrollTop = 0;
     open.el.querySelector('.sp-row.on')?.scrollIntoView({ block: 'nearest' });
   }
+});
+addEventListener('change', e => {
+  if (open && e.target.matches('.sound-picker .sp-sort')) { setPickerSort(e.target.value); open?.el.querySelector('.sp-search')?.focus(); }
 });
 addEventListener('input', e => {
   if (!open || !e.target.matches('.sound-picker .sp-search')) return;
