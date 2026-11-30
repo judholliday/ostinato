@@ -166,6 +166,70 @@ the other person changes it and sends it back), not by playing live. Collaborato
    that change saved sounds. Share links for single sounds came with step 2. Not done: a way to see a contributed
    sound's credit outside the Lab (Library rows don't show the author).
 
+## Mixing and output (agreed 2026-11-29; steps 1–4 built)
+
+Song's mixer today: level, pan, reverb and delay sends, ducking per track; one shared hall and one
+delay; a master rack, the Perform pad and a DynamicsCompressor "limiter" (−3 dB, 20:1, which also
+adds make-up gain); the XL gets level and pan as CC 7 / CC 10 only; Render song keeps peaks ≤ 0.99
+and writes 24-bit WAV. Order below: each step builds on the one before (1 → 6 uses 1's loudness
+measure, 4's buses and 5's XL strip use 3's channel strip). Steps 1–4 and 6 are ☁︎ except where
+they touch the XL; 5 needs the Mac, the XL and the Scarlett.
+
+1. ~~**Loudness you can see and aim for**~~ (built Nov 2026: see CLAUDE.md, Output: limiter and
+   loudness). A true-peak limiter at −1 dBTP everywhere the old compressor-limiter was, the Output
+   strip (short-term LUFS, song so far, true peak, limiter reduction) and Render's loudness target.
+   The open questions about it were answered by default: the target starts off (as mixed); songs that
+   hit the limiter render about 1 dB quieter than before (the Demo −9.8 → −11.1 LUFS).
+
+2. ~~**Render options**~~ (built Nov 2026: see CLAUDE.md, ⤓ Render song). Sections from … to,
+   ending (ring out / cut / loop), stems as heard or before the master, WAV 24/16-bit into
+   recordings or a downloaded .m4a, 48 / 44.1 kHz. Not done: .m4a files in the Library (recordings
+   are WAV only), rendering hardware tracks (step 5).
+
+3. ~~**A channel strip on every computer track**~~ (built Nov 2026: see CLAUDE.md, Channel strip).
+   Low cut, low / mid / high EQ and Squeeze in each Mixer strip, folded to one line; pan and the
+   two sends as automation targets; "Move into the strip" for racks that are only EQ and
+   compression. Changed from the plan: Squeeze sits after the panner (it made mono sounds 3 dB
+   louder before it) and its threshold goes to −40 dB (−30 left most tracks untouched below 50%).
+   The factory racks stay: they are for the master, which has no strip.
+
+4. ~~**More choice in shared effects, and buses**~~ (built Nov 2026: see CLAUDE.md, Shared effects
+   and buses). The shared reverb is any Lab reverb type or Shimmer, the delay Echo (as before),
+   Ping-pong or Tape; old songs sound the same (checked against the old mixer). Up to four buses
+   with a channel strip, rack, level, pan and mute; stems per bus. Not done: a third send.
+
+5. **The XL in the mix** (Mac only: the XL into the Scarlett's input 2)
+   - Setup's microKORG XL section: "Its sound comes in on" (audio input and channel; Scarlett input 2
+     = channel 2), and the delay measured as Recent playing does now (move `latency` into
+     core/settings.js so both use one figure). index.html's Song frame gets `allow="midi; microphone"`.
+   - Song opens the input (`AudioIn`, no processing) when a song has an XL track and the setting is
+     on, and puts it through **one XL strip** in the Mixer (the XL plays one sound at a time, so one
+     strip, named with the XL tracks it carries): channel strip, rack, pan, sends, ducking, bus,
+     meter; level stays CC 7 so the XL's own level isn't doubled. **Monitor through Ostinato** on
+     that strip: on, the Scarlett's direct monitoring must be off (Setup says so) and you hear the XL
+     a few ms later (measure the round trip: Chrome's input + output buffers at 48 kHz); off, the
+     strip only meters and records.
+   - Render song with XL tracks: a live pass first (the song plays in real time, the XL recorded,
+     cut at the measured delay, as Capture's .wav export and Print stems do), then the recording
+     goes through the XL strip in the offline render so the mix has everything. Stems of several XL
+     tracks need a pass each (solo). Print stems in Recent playing then becomes redundant for XL
+     tracks: remove it there once this works.
+   - Test with `tools/listen.py` and the real synth: alignment within 1 ms of the computer tracks,
+     no doubling, levels.
+
+6. ~~**Help with balance, and a mono check**~~ (built Nov 2026 for computer tracks: `js/seq/balance.js`, the Output strip's Stereo meter, Mono and Balance…; the level is anchored on the median of where tracks already are rather than on the drums, so a quiet drum track doesn't pull everything down; offsets not yet tuned on the starter songs; the XL's strip waits for 5) ☁︎ (hardware once 5 is in)
+   - **Balance…** on the Mixer: renders each audible computer track offline over the song's fullest
+     section (8 bars at most, so it takes seconds), measures short-term loudness, and proposes levels
+     from role offsets (drums the reference, bass about −1 dB, lead −3, chords −5, arp −6, pad −8,
+     spot effects −10; the numbers to be tuned on the factory collections' starter songs). Shows a
+     list "Bass 100 → 86 (−2.1 dB)" with Apply (one undo step) and Cancel; never applied by itself.
+     The XL's strip is measured from a short live pass once 5 exists.
+   - Master: a correlation meter (+1 mono … −1 out of phase) and a **Mono** key that sums the mix
+     to mono while lit (a listening check, not saved), so wide sounds that vanish on a phone show up.
+
+Open question before step 5: whether hearing the XL through Ostinato a few ms late is acceptable or
+the strip should only record and meter.
+
 ## More ideas, not ordered
 
 - ~~**The Library, reworked**~~ (Nov 2026, `docs/library-review.md`: opens on Yours, short left side with your collections, sound menus Type / From / Style / Character, the XL's factory sounds hidden behind a switch, one button and ⋯ per row, choose several, Remove with Undo, collections made and filled here). Possible next: hear a sound or pattern from its row; your own tags edited here.

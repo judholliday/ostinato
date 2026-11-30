@@ -7,7 +7,7 @@
 //                pool: { notes, order, latch },
 //                patterns: { A: { length, steps: [{ i, notes, vel, gate, len, prob?, rat?, nv?, nl?, off?, no? }],
 //                                 cc?: [{ cc, glide, steps: [{ i, v }] }], beats?, laneLen? }, B, C, D } }],
-//     meter: '4/4', song: [{ bars, play: ['A', null, ...], meter?, name?, fill? }], masterFx }   // a section's meter overrides the song's   // play[] has one entry per track; null = silent
+//     meter: '4/4', song: [{ bars, play: ['A', null, ...], meter?, name?, fill?, clip? }], masterFx }   // a section's meter overrides the song's   // play[] has one entry per track; null = silent
 //
 // Steps are stored sparsely: only steps that play a note, each with its start index `i`, the MIDI
 // notes it plays (several = a chord; empty on note-pool tracks), velocity 1-127, gate (% of its
@@ -46,6 +46,12 @@
 // track whose notes do the pushing, e.g. the drums; on a drum track only its kicks do). The song's
 // `mix`: { reverb: { size, damping }, delay: { sync, feedback, tone }, release (s: how long ducked
 // tracks take to come back) }. Sends, ducking and meters are for computer sounds only.
+// `strip` (computer tracks; absent = flat): the channel strip before the level ride and pan,
+// { hp (Hz, a 12 dB high-pass; ≤ 20 = off), low (dB, a shelf at 120 Hz), mid (dB) at midHz (a
+// peak), high (dB, a shelf at 8 kHz), comp (0-1: Squeeze, a compressor whose threshold and ratio
+// rise together; its own make-up gain is taken back off) } (`cleanStrip`, mixer.js).
+// `master`: { target } (LUFS, one of LOUD_TARGETS, or null): Render song brings the mix to that
+// loudness (seq/songrender.js). Absent = no target.
 // Automation (song mode, across the whole song): `auto` = [{ ti, target: 'level' | 'filter' | 'cc',
 // cc (for 'cc'), points: [{ at: song bars from the top (fractional), v: 0-1 }] }]. Between points the
 // value moves in a straight line; before the first and after the last it holds. Level is a ride on
@@ -54,8 +60,9 @@
 // The chord track (chords.js): the song's `chords` (a progression typed like a lead sheet, "Am | F |
 // C G"; '' = none), and a track's `follow` ('move' | 'fit'; absent = plays as written).
 
-import { normalizePatch, cleanRack, SYNC } from '../lab/patch.js';
+import { normalizePatch, cleanRack, SYNC, MODULES } from '../lab/patch.js';
 import { cleanLoops } from '../jam/model.js';
+import { LOUD_TARGETS } from '../core/loudness.js';
 
 export const FORMAT = 'mkxl-seq';
 export const VERSION = 1;
@@ -153,7 +160,7 @@ export function newTrack(index = 0, fields = {}) {
   const t = {
     name: `Track ${index + 1}`, out: COMPUTER, ch: 2, voice: VOICES[index % VOICES.length],
     mode: 'steps', rate: '1/16', pattern: 'A', mute: false, solo: false, vol: 100, pan: 0, reverb: 0, delay: 0, duck: 0, sidechain: false,
-    sound: null, program: null, inst: null, fx: null, feel: null, follow: null,
+    sound: null, program: null, inst: null, fx: null, strip: null, feel: null, follow: null,
     pool: { notes: [48, 51, 55], order: 'up', latch: true },
     patterns: Object.fromEntries(PATTERNS.map(p => [p, newPattern()])),
     ...fields,
@@ -172,11 +179,37 @@ export function newSong() {
 }
 
 // The song's mix settings (see the top of this file), with defaults.
+// The shared reverb's types: the Sound Lab's Reverb module's, plus its Shimmer. The shared delay's
+// modes: 'echo' (Song's own: a feedback line whose echoes sit a little right, the delay songs had
+// before there was a choice) and the Lab Delay's ping-pong and tape.
+export const SHARED_REVERBS = ['hall', 'room', 'plate', 'ambience', 'lush', 'spring', 'shimmer', 'file'];
+export const SHARED_DELAYS = ['echo', 'ping-pong', 'tape'];
+// The Sound Lab module (type, params without mix) a shared reverb or delay is built as; null for
+// the echo, which mixer.js builds itself.
+export function sharedModule(which, x) {
+  if (which === 'reverb') {
+    if (x.type === 'shimmer') { const { type, ...rest } = x; return { type: 'shimmer', params: rest }; }
+    return { type: 'reverb', params: { predelay: 20, ...x } };
+  }
+  if (x.mode === 'echo') return null;
+  return { type: 'delay', params: { ...x } };
+}
+// Only the settings the type shows are kept (and always size and damping, or sync, feedback, tone).
+function cleanSharedFx(which, raw, base) {
+  const m = sharedModule(which, { ...base, ...raw, ...(which === 'reverb' ? { type: base.type } : { mode: base.mode }) });
+  if (!m) return base;
+  const [mod] = cleanRack({ modules: [m] }).modules, out = which === 'reverb' ? { type: base.type } : { mode: base.mode };
+  for (const p of MODULES[m.type].params) if (p.key !== 'mix' && p.key !== 'type' && p.key !== 'mode' && (!p.showIf || p.showIf(mod.params))) out[p.key] = mod.params[p.key];
+  return out;
+}
 export function cleanMix(m) {
   const syncs = SYNC.filter(v => v !== 'off');
+  const rType = SHARED_REVERBS.includes(m?.reverb?.type) ? m.reverb.type : 'hall', dMode = SHARED_DELAYS.includes(m?.delay?.mode) ? m.delay.mode : 'echo';
+  const reverb = { type: rType, size: clampF(m?.reverb?.size, 0.3, 12, 2.5), damping: clampF(m?.reverb?.damping, 0, 1, 0.5) };
+  const delay = { mode: dMode, sync: syncs.includes(m?.delay?.sync) ? m.delay.sync : '1/8.', feedback: clampF(m?.delay?.feedback, 0, 0.9, 0.35), tone: clamp(m?.delay?.tone, 500, 16000, 4000) };
   return {
-    reverb: { size: clampF(m?.reverb?.size, 0.3, 10, 2.5), damping: clampF(m?.reverb?.damping, 0, 1, 0.5) },
-    delay: { sync: syncs.includes(m?.delay?.sync) ? m.delay.sync : '1/8.', feedback: clampF(m?.delay?.feedback, 0, 0.9, 0.35), tone: clamp(m?.delay?.tone, 500, 16000, 4000) },
+    reverb: cleanSharedFx("reverb", m?.reverb, reverb),
+    delay: dMode === 'echo' ? delay : { ...cleanSharedFx("delay", m?.delay, delay), feedback: Math.min(0.9, cleanSharedFx("delay", m?.delay, delay).feedback) },
     release: clampF(m?.release, 0.03, 1, 0.18),
   };
 }
@@ -200,7 +233,8 @@ export function normalizeSong(raw) {
     ...(METERS.includes(sec?.meter) ? { meter: sec.meter } : {}),
     ...(typeof sec?.name === 'string' && sec.name.trim() && !OLD_NAME.test(sec.name.trim()) ? { name: sec.name.trim().slice(0, 24) } : {}),
     ...cleanFill(sec?.fill, tracks.length, tracks),
-    ...(sec?.fit === true ? { fit: true } : {}), // its bars follow its longest pattern (sections made by jamming)
+    ...cleanClip(sec?.clip, tracks.length, clamp(sec?.bars, 1, MAX_SECTION_BARS, 4) * barTicks(METERS.includes(sec?.meter) ? sec.meter : METERS.includes(raw.meter) ? raw.meter : '4/4')),
+    ...(sec?.fit === true ? { fit: true } : sec?.fixed === true ? { fixed: true } : {}), // its bars follow its longest pattern (sections made by jamming), or are set in the Jam view's Length and loops made there are exactly that long
   }));
   if (!song.length) song.push({ bars: 4, play: tracks.map(() => 'A') });
   return {
@@ -209,7 +243,8 @@ export function normalizeSong(raw) {
     bpm: Number.isFinite(+raw.bpm) ? Math.min(300, Math.max(20, Math.round(+raw.bpm * 10) / 10)) : 120, // tenths: a first loop in the Jam view sets it from your playing
     swing: clamp(raw.swing, 50, 75, 50),
     scale, meter: METERS.includes(raw.meter) ? raw.meter : '4/4', chords: cleanChords(raw.chords), tracks, song, auto: cleanAuto(raw.auto, tracks.length),
-    masterFx: cleanFx(raw.masterFx), mix: cleanMix(raw.mix),
+    masterFx: cleanFx(raw.masterFx), mix: cleanMix(raw.mix), ...busesOf(raw.buses, tracks),
+    ...(LOUD_TARGETS.includes(raw.master?.target) ? { master: { target: raw.master.target } } : {}),
     ...cleanShared(raw), // shared versions (docs/sharing.md)
   };
 }
@@ -248,7 +283,39 @@ export function compareShared(mine, theirs) {
   }
 }
 
-export const AUTO_TARGETS = { level: 'Level', filter: 'Filter', cc: 'CC' };
+// Buses: `buses` = [{ name, vol, pan, strip, fx, mute }] (≤ MAX_BUSES, names unique; absent when
+// none). A computer track's `bus` (a bus's name) sends its strip there instead of to the master;
+// the bus has its own channel strip, rack, level, pan and mute. Sends stay per track. A track whose
+// bus isn't there plays to the master (its `bus` is dropped).
+export const MAX_BUSES = 4;
+export function cleanBus(b) {
+  return { name: String(b?.name ?? 'Bus').trim().slice(0, 24) || 'Bus', vol: clamp(b?.vol, 0, 127, 100), pan: clampF(b?.pan, -1, 1, 0), strip: cleanStrip(b?.strip), fx: cleanFx(b?.fx), mute: !!b?.mute };
+}
+function busesOf(raw, tracks) {
+  const buses = [];
+  for (const b of Array.isArray(raw) ? raw : []) {
+    const c = cleanBus(b);
+    if (buses.length < MAX_BUSES && !buses.some(x => x.name === c.name)) buses.push(c);
+  }
+  for (const t of tracks) if (t.bus && (t.out !== COMPUTER || !buses.some(b => b.name === t.bus))) delete t.bus;
+  return buses.length ? { buses } : {};
+}
+// A name for a new bus that no other has.
+export const newBusName = song => { for (let n = 1; ; n++) if (!(song.buses || []).some(b => b.name === `Bus ${n}`)) return `Bus ${n}`; };
+
+export const AUTO_TARGETS = { level: 'Level', filter: 'Filter', pan: 'Pan', reverb: 'Reverb send', delay: 'Delay send', cc: 'CC' };
+// The controller a lane sends to hardware (and writes in the .mid), or null (the sends).
+export const autoCC = lane => ({ level: 7, filter: 74, pan: 10, cc: lane.cc }[lane.target] ?? null);
+// Which targets a track can have: sends are for computer sounds, a CC for hardware.
+export const autoTargetOk = (t, target) => (target === 'cc' ? t?.out !== COMPUTER : target === 'reverb' || target === 'delay' ? t?.out === COMPUTER : !!AUTO_TARGETS[target]);
+
+// The channel strip: flat settings, and the cleaned strip (null when it does nothing).
+export const STRIP_FLAT = { hp: 20, low: 0, mid: 0, midHz: 1000, high: 0, comp: 0 };
+export function cleanStrip(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const s = { hp: clampF(raw.hp, 20, 500, 20), low: clampF(raw.low, -12, 12, 0), mid: clampF(raw.mid, -12, 12, 0), midHz: clampF(raw.midHz, 200, 5000, 1000), high: clampF(raw.high, -12, 12, 0), comp: clampF(raw.comp, 0, 1, 0) };
+  return s.hp > 20 || s.low || s.mid || s.high || s.comp ? s : null;
+}
 export const MAX_AUTO = 8;
 export function cleanAuto(raw, n) {
   const lanes = [];
@@ -280,6 +347,38 @@ export function autoValue(points, at) {
 function cleanFill(raw, n, tracks = []) {
   const fill = Array.from({ length: n }, (_, ti) => (Array.isArray(raw) && hasPattern(tracks[ti], raw[ti]) ? raw[ti] : null));
   return fill.some(Boolean) ? { fill } : {};
+}
+
+// A section's boxes cropped or moved on the timeline: `clip` has one entry per track, null (the whole
+// section, the pattern from its start) or { from, to, shift } in ticks from the section's start:
+// the track is heard only in [from, to), and its pattern's passes start at shift (+ = later), so
+// cropping an edge doesn't move the notes and moving the box moves them with it. Absent when no
+// track has one. `len` = the section's length in ticks.
+export function clipOf(sec, ti, len) {
+  const c = sec?.clip?.[ti];
+  return c ? { from: c.from, to: Math.min(c.to, len), shift: c.shift } : null;
+}
+export function cleanClip(raw, n, len) {
+  const one = c => {
+    if (!c || typeof c !== 'object') return null;
+    const from = Math.round(+c.from), to = Math.round(+c.to), shift = Math.round(+c.shift || 0);
+    if (!Number.isFinite(from) || !Number.isFinite(to)) return null;
+    const f = Math.max(0, Math.min(len - 1, from)), t = Math.max(f + 1, Math.min(len, to)), sh = Math.max(-len * 4, Math.min(len * 4, shift));
+    return f === 0 && t === len && sh === 0 ? null : { from: f, to: t, shift: sh };
+  };
+  const clip = Array.from({ length: n }, (_, ti) => (Array.isArray(raw) ? one(raw[ti]) : null));
+  return clip.some(Boolean) ? { clip } : {};
+}
+// Sets (or with null clears) one box's crop; tidies the section. → the clip kept (or null).
+export function setClip(song, si, ti, c) {
+  const sec = song.song[si];
+  if (!sec) return null;
+  const len = sec.bars * barTicks(meterAt(song, si));
+  const all = (sec.clip || song.tracks.map(() => null)).slice();
+  all[ti] = c;
+  const out = cleanClip(all, song.tracks.length, len);
+  if (out.clip) sec.clip = out.clip; else delete sec.clip;
+  return sec.clip?.[ti] || null;
 }
 
 // A chord progression's text (chords.js parses it), tidied: one line, at most 400 characters.
@@ -452,6 +551,8 @@ function normalizeTrack(t, ti) {
     sound: cleanSound(t?.sound),
     inst: cleanInst(t?.inst),
     fx: cleanFx(t?.fx),
+    strip: cleanStrip(t?.strip),
+    ...(typeof t?.bus === 'string' && t.bus ? { bus: t.bus.slice(0, 24) } : {}),
     feel: cleanFeel(t?.feel),
     follow: FOLLOWS.includes(t?.follow) ? t.follow : null,
     program: Number.isInteger(t?.program) && t.program >= 0 && t.program <= 127 ? t.program : null,
@@ -696,7 +797,7 @@ export function addTrack(song, fields = {}) {
   if (song.tracks.length >= MAX_TRACKS) return null;
   const t = newTrack(song.tracks.length, fields);
   song.tracks.push(t);
-  song.song.forEach(sec => { sec.play.push('A'); sec.fill?.push(null); });
+  song.song.forEach(sec => { sec.play.push('A'); sec.fill?.push(null); sec.clip?.push(null); });
   return t;
 }
 
@@ -723,6 +824,6 @@ export function guessRole(track) {
 export function removeTrack(song, ti) {
   if (song.tracks.length <= 1) return;
   song.tracks.splice(ti, 1);
-  song.song.forEach(sec => { sec.play.splice(ti, 1); sec.fill?.splice(ti, 1); if (sec.fill && !sec.fill.some(Boolean)) delete sec.fill; });
+  song.song.forEach(sec => { sec.play.splice(ti, 1); sec.fill?.splice(ti, 1); if (sec.fill && !sec.fill.some(Boolean)) delete sec.fill; sec.clip?.splice(ti, 1); if (sec.clip && !sec.clip.some(Boolean)) delete sec.clip; });
   if (song.auto) song.auto = song.auto.filter(l => l.ti !== ti).map(l => (l.ti > ti ? { ...l, ti: l.ti - 1 } : l));
 }

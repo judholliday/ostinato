@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { autoValue, normalizeSong, newSong, newTrack, putStep, removeStep, stepAt, coverMap, maxLen, noteSteps, rollNotes, setRollNotes, mapNotes,
   poolOrder, inScale, snapToScale, addTrack, removeTrack, copyPattern, cleanPattern, guessRole, MAX_STEPS, laneValue } from '../js/seq/model.js';
 import { Engine } from '../js/seq/engine.js';
+import { cleanStrip, autoTargetOk, autoCC, COMPUTER } from '../js/seq/model.js';
+import { squeeze, stripFilters } from '../js/seq/mixer.js';
 import { PATTERN_NAMES, MAX_PATTERNS, MAX_SECTIONS, MAX_SECTION_BARS, patternNames, addPattern, removePattern, patternUses, hasPattern } from '../js/seq/model.js';
 import { cleanOff, offOf, setOffsets, quantizeTiming, hasOffsets, earliest } from '../js/seq/model.js';
 import { cross, mutate } from '../js/seq/breed.js';
@@ -12,6 +14,8 @@ import { randomIdea, euclid, seeded } from '../js/seq/generate.js';
 import { STOCK } from '../js/seq/stock.js';
 import { writeMidi, readMidi, renderSong } from '../js/seq/midifile.js';
 import { padValues, PerfPad } from '../js/seq/perfpad.js';
+import { volForGain, fullestSection, proposeLevels } from '../js/seq/balance.js';
+import { trackGain } from '../js/seq/model.js';
 import { notesOf, splitTakes, estimateTempo, takeTicks, takeToPattern, takeMidiNotes, barsPerPattern } from '../js/seq/capture.js';
 
 const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 0.01, `${msg}: ${a} vs ${b}`);
@@ -692,7 +696,17 @@ function run(song, { ms, mode = 'loop', pool = () => [] } = {}) {
   const m = normalizeSong({ tracks: [{ pan: -0.35, reverb: 0.4, delay: 2, duck: 0.6, sidechain: true }, { sidechain: true }], mix: { reverb: { size: 4.25 }, delay: { sync: '1/4', feedback: 0.5 }, release: 0.3 } });
   assert.deepEqual([m.tracks[0].pan, m.tracks[0].reverb, m.tracks[0].delay, m.tracks[0].duck], [-0.35, 0.4, 1, 0.6]);
   assert.deepEqual(m.tracks.map(t => t.sidechain), [true, false], 'one side-chain source');
-  assert.deepEqual(m.mix, { reverb: { size: 4.25, damping: 0.5 }, delay: { sync: '1/4', feedback: 0.5, tone: 4000 }, release: 0.3 });
+  assert.deepEqual(m.mix, { reverb: { type: 'hall', size: 4.25, predelay: 20, damping: 0.5 }, delay: { mode: 'echo', sync: '1/4', feedback: 0.5, tone: 4000 }, release: 0.3 });
+  // Shared effects of other types keep only the settings their type shows; buses and a track's bus.
+  const sp = normalizeSong({ tracks: [{}], mix: { reverb: { type: 'spring', drip: 0.8, motion: 0.9 }, delay: { mode: 'tape', wobble: 0.6, feedback: 0.95 } } }).mix;
+  assert.equal(sp.reverb.drip, 0.8); assert.equal(sp.reverb.motion, undefined);
+  assert.deepEqual([sp.delay.wobble, sp.delay.feedback], [0.6, 0.9]);
+  assert.equal(normalizeSong({ tracks: [{}], mix: { reverb: { type: 'nope' } } }).mix.reverb.type, 'hall');
+  const bs = normalizeSong({ tracks: [{ name: 'A', bus: 'Drums' }, { name: 'B', bus: 'Gone' }, { name: 'C', bus: 'Drums', out: 'XL' }], buses: [{ name: 'Drums', vol: 90 }, { name: 'Drums' }, ...Array(6).fill(0).map((_, i) => ({ name: `B${i}` }))] });
+  assert.deepEqual(bs.tracks.map(t => t.bus), ['Drums', undefined, undefined], 'unknown buses and hardware tracks play to the master');
+  assert.equal(bs.buses.length, 4, 'at most four buses, names unique');
+  assert.equal(normalizeSong({ tracks: [{}] }).buses, undefined);
+  assert.deepEqual(normalizeSong(JSON.parse(JSON.stringify(bs))), bs, 'buses survive a round trip');
   assert.deepEqual(normalizeSong({ tracks: [{}] }).mix.delay.sync, '1/8.', 'defaults');
   assert.deepEqual(normalizeSong(JSON.parse(JSON.stringify(m))), m, 'mix survives a round trip');
 }
@@ -1150,5 +1164,64 @@ function run(song, { ms, mode = 'loop', pool = () => [] } = {}) {
   for (let i = 2; i <= 6; i++) list = V.withVersion(list, e(String(i), i % 2 ? 'saved' : 'working'), 4);
   assert.deepEqual(list.map(x => x.doc), ['1', '3', '5', '6'], 'over the limit, working copies go first');
   assert.equal(V.versionTitle({ why: 'shared', n: 2, label: 'faster' }), 'Shared as version 2 “faster”');
+}
+// A box cropped and moved on the timeline (section clip): heard only in [from, to), its pattern's
+// passes starting at shift, notes cut at the box's end; cleaned on load, kept aligned with tracks.
+{
+  const M = await import('../js/seq/model.js');
+  const song = newSong();
+  song.swing = 50;
+  const t = song.tracks[0];
+  t.patterns.A.length = 16;
+  putStep(t.patterns.A, 0, { notes: [36] });
+  putStep(t.patterns.A, 8, { notes: [38], len: 8, gate: 100 });
+  song.song = [{ bars: 4, play: ['A'], clip: [{ from: 384, to: 1104, shift: 96 }] }];
+  const r = renderSong(song);
+  assert.deepEqual(r.tracks[0].notes.map(n => [n.tick, n.note]), [[480, 36], [672, 38], [864, 36], [1056, 38]], 'heard inside the box, passes from the shift');
+  assert.ok(r.tracks[0].notes.at(-1).dur <= 48, 'the last note ends at the box');
+  const back = normalizeSong(JSON.parse(JSON.stringify(song)));
+  assert.deepEqual(back.song[0].clip, [{ from: 384, to: 1104, shift: 96 }]);
+  M.setClip(back, 0, 0, { from: 0, to: 1536, shift: 0 });
+  assert.equal(back.song[0].clip, undefined, 'the whole section again: no clip');
+  M.setClip(back, 0, 0, { from: 0, to: 768, shift: 0 });
+  addTrack(back);
+  assert.deepEqual(back.song[0].clip, [{ from: 0, to: 768, shift: 0 }, null]);
+  M.removeTrack(back, 0);
+  assert.equal(back.song[0].clip, undefined);
+}
+// The channel strip: flat is absent, values held to their ranges, kept through a song's round trip.
+{
+  assert.equal(cleanStrip({ hp: 20, low: 0, mid: 0, high: 0, comp: 0, midHz: 300 }), null);
+  assert.deepEqual(cleanStrip({ hp: 9999, low: -40, mid: 3, high: 2, comp: 2 }), { hp: 500, low: -12, mid: 3, midHz: 1000, high: 2, comp: 1 });
+  const sg = normalizeSong({ tracks: [{ name: 'A', strip: { low: 3, comp: 0.4 } }, { name: 'B', strip: { low: 0 } }] });
+  assert.deepEqual(sg.tracks[0].strip, { hp: 20, low: 3, mid: 0, midHz: 1000, high: 0, comp: 0.4 });
+  assert.equal(sg.tracks[1].strip, null);
+  assert.equal(stripFilters({ hp: 20, low: 0, mid: 0, midHz: 1000, high: 0 })[0][1], 0); // high-pass off = 0 Hz
+  // Squeeze's make-up correction: 0 = none; at full, threshold −40 dB and 6:1 give +20 dB to take back.
+  assert.equal(squeeze(0).makeup, 1);
+  assert.ok(Math.abs(20 * Math.log10(squeeze(1).makeup) + 0.6 * 40 * (1 - 1 / 6)) < 1e-9);
+  // Automation targets: sends for computer sounds, CC for hardware, pan for both.
+  assert.ok(autoTargetOk({ out: COMPUTER }, 'reverb') && !autoTargetOk({ out: 'XL' }, 'reverb'));
+  assert.ok(autoTargetOk({ out: 'XL' }, 'cc') && !autoTargetOk({ out: COMPUTER }, 'cc'));
+  assert.ok(autoTargetOk({ out: 'XL' }, 'pan') && autoTargetOk({ out: COMPUTER }, 'pan'));
+  assert.deepEqual(['level', 'filter', 'pan', 'reverb', 'cc'].map(t => autoCC({ target: t, cc: 20 })), [7, 74, 10, null, 20]);
+  assert.deepEqual(normalizeSong({ tracks: [{ name: 'A' }], auto: [{ ti: 0, target: 'pan', points: [{ at: 0, v: 0.2 }] }] }).auto[0].target, 'pan');
+}
+// Balance…: levels proposed against the drums by role; volForGain undoes trackGain.
+{
+  for (const v of [0, 10, 64, 100, 113, 127]) assert.equal(volForGain(trackGain({ vol: v })), v);
+  const sg = normalizeSong({ tracks: [{ name: 'D', role: 'drums' }, { name: 'B', role: 'bass' }, { name: 'P', role: 'pad' }, { name: 'H', role: 'drums' }],
+    song: [{ bars: 4 }, { bars: 4 }] });
+  const bar = 4 * 96;
+  // Section 2 has three tracks playing, section 1 one.
+  assert.equal(fullestSection(sg, [[{ tick: 0 }, { tick: 5 * bar }], [{ tick: 4 * bar }], [{ tick: 6 * bar }], []]), 1);
+  // Measured where the offsets want them except the bass (6 dB low): only the bass moves.
+  const { rows } = proposeLevels(sg, [{ ti: 0, lufs: -14 }, { ti: 1, lufs: -21 }, { ti: 2, lufs: -22 }, { ti: 3, lufs: -18 }, { ti: 9, lufs: -Infinity }]);
+  const by = Object.fromEntries(rows.map(r => [r.ti, r]));
+  assert.equal(rows.length, 4);
+  assert.ok([0, 2, 3].every(ti => by[ti].to === by[ti].from), 'the others stay');
+  assert.ok(Math.abs(by[1].dB - 6) < 0.3, `bass ${by[1].dB}`);
+  // Everything 10 dB quiet but in balance: nothing moves (the median keeps the level).
+  assert.ok(proposeLevels(sg, [{ ti: 0, lufs: -24 }, { ti: 1, lufs: -25 }, { ti: 2, lufs: -32 }]).rows.every(r => r.dB === 0));
 }
 console.log('ok — sequencer model and engine');

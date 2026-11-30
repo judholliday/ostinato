@@ -3,6 +3,7 @@
 
 import { FxChain } from '../lab/engine.js';
 import { PerfPad } from './perfpad.js';
+import { makeLimiter, makeLoudMeter } from '../core/masterout.js';
 
 const VOICES = {
   Bass:  { wave: 'sawtooth', cut: 380,  env: 1400, q: 7, a: .004, d: .22, s: .55, r: .07 },
@@ -11,7 +12,8 @@ const VOICES = {
   Keys:  { wave: 'triangle', cut: 4000, env: 0,    q: 1, a: .005, d: .40, s: .35, r: .30 },
 };
 
-let ac = null, master = null, out = null, clickOut = null, masterFx = null, masterRack = null, pad = null;
+let ac = null, master = null, out = null, clickOut = null, masterFx = null, masterRack = null, pad = null, limiter = null, meter = null, loud = null;
+let monoGains = null, corrTaps = null, mono = false, corr = null;
 const live = new Set(); // { gain, oscs, release }
 
 // Browsers only allow audio to start after a click or key press, so call this from one.
@@ -20,14 +22,9 @@ export function wake() {
     ac = new AudioContext({ latencyHint: 'interactive' });
     master = ac.createGain();
     master.gain.value = 0.9;
-    // A limiter, not a compressor: it only catches peaks, so turning a track up makes it louder.
-    // (The compressor's default settings were squashing everything loud back down.)
-    const limiter = ac.createDynamicsCompressor();
-    limiter.threshold.value = -3;
-    limiter.knee.value = 0;
-    limiter.ratio.value = 20;
-    limiter.attack.value = 0.002;
-    limiter.release.value = 0.1;
+    // A limiter, not a compressor: it only catches peaks (true peaks over −1 dB), so turning a
+    // track up makes it louder (core/masterout.js; the same one renders use).
+    limiter = makeLimiter(ac);
     // The song's master effect rack (straight through when it has none), before the limiter.
     masterFx = new FxChain(ac);
     masterFx.tempo = tempo;
@@ -37,8 +34,22 @@ export function wake() {
     pad = new PerfPad(ac);
     pad.setTempo(tempo);
     masterFx.output.connect(pad.input);
-    pad.output.connect(limiter).connect(ac.destination);
-    out = limiter;
+    pad.output.connect(limiter.input);
+    out = limiter.output;
+    // Then the Mono check (a listening check, not saved: both sides become their sum) and the
+    // correlation meter, which reads the mix before it.
+    const split = ac.createChannelSplitter(2), merge = ac.createChannelMerger(2);
+    out.connect(split);
+    monoGains = [[0, 0], [0, 1], [1, 0], [1, 1]].map(([from, to]) => {
+      const g = ac.createGain();
+      g.gain.value = mono ? 0.5 : from === to ? 1 : 0;
+      split.connect(g, from);
+      g.connect(merge, 0, to);
+      return g;
+    });
+    merge.connect(ac.destination);
+    corrTaps = [0, 1].map(i => { const a = ac.createAnalyser(); a.fftSize = 2048; split.connect(a, i); return a; });
+    meter = makeLoudMeter(ac, out, r => { loud = r; });
     // The metronome goes straight out, so it isn't in recordings of the mix.
     clickOut = ac.createGain();
     clickOut.connect(ac.destination);
@@ -47,6 +58,34 @@ export function wake() {
   return ac;
 }
 
+// The master's meters: { loud: the loudness meter's latest reading (core/loudness.js LoudCore.read)
+// or null, reduction: the limiter's most gain reduction since the last call (dB, ≤ 0) }.
+export function masterMeters() { return { loud: meter?.node ? loud : null, reduction: limiter ? limiter.reduction() : 0 }; }
+// Integrated loudness and the true peak start again (at Play).
+export function resetLoudness() { meter?.reset(); loud = null; }
+// Mono check: both sides play L + R halved while on (what a mono speaker or phone plays). Live only.
+export function setMono(on) {
+  mono = !!on;
+  if (!monoGains) return;
+  const t = ac.currentTime;
+  monoGains.forEach((g, k) => g.gain.setTargetAtTime(mono ? 0.5 : k === 0 || k === 3 ? 1 : 0, t, 0.01));
+}
+export const monoOn = () => mono;
+// The correlation of left and right over the last ~40 ms, smoothed: +1 = the same on both sides
+// (mono), 0 = unrelated (wide), below 0 = out of phase (parts cancel in mono). null while silent.
+let corrBufs = null;
+export function correlation() {
+  if (!corrTaps) return null;
+  corrBufs ||= corrTaps.map(a => new Float32Array(a.fftSize));
+  corrTaps.forEach((a, i) => a.getFloatTimeDomainData(corrBufs[i]));
+  const [l, r] = corrBufs;
+  let lr = 0, ll = 0, rr = 0;
+  for (let i = 0; i < l.length; i++) { lr += l[i] * r[i]; ll += l[i] * l[i]; rr += r[i] * r[i]; }
+  if (ll + rr < 1e-6 * l.length) { corr = null; return null; }
+  const c = ll > 0 && rr > 0 ? lr / Math.sqrt(ll * rr) : 0;
+  corr = corr == null ? c : corr * 0.8 + c * 0.2;
+  return corr;
+}
 // The master input (after wake), for other instruments to play through the same limiter.
 export function output() { wake(); return master; }
 // The song's master effects: { rack, mix, off } (see seq/model.js cleanFx), or null for none.

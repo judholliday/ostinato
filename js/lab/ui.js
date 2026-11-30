@@ -29,6 +29,7 @@ import { encodeWav } from '../rec/audio.js';
 import { zonesFor, noteInName } from '../rec/sampleinst.js';
 import { heat, rowHz } from '../core/spectral.js';
 import { typeRank } from '../core/catalog.js';
+import { makeLimiter } from '../core/masterout.js';
 
 const $ = sel => document.querySelector(sel);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -61,10 +62,9 @@ const savePrefs = () => store.set('prefs', prefs);
 // Sound
 
 const ac = new AudioContext({ latencyHint: 'interactive' });
-const limiter = ac.createDynamicsCompressor();
-limiter.threshold.value = -3; limiter.knee.value = 0; limiter.ratio.value = 20; limiter.attack.value = 0.002; limiter.release.value = 0.1;
-limiter.connect(ac.destination);
-const synth = new LabSynth(ac, limiter);
+const limiter = makeLimiter(ac); // core/masterout.js: the same limiter as Song's
+limiter.output.connect(ac.destination);
+const synth = new LabSynth(ac, limiter.input);
 
 function wake() {
   if (ac.state !== 'running') ac.resume().then(showAudio);

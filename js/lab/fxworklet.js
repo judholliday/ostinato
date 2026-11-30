@@ -3,6 +3,7 @@
 // and Grain delay, the String, Piano and Resonator voices (buildVoice), plus the Rotary's speed changes.
 // The Wavetable voice ('ost-wavetable') is in wavetables.js, added to this code when it loads.
 import { WAVETABLE_WORKLET } from './wavetables.js';
+import { LOUDNESS_WORKLET } from '../core/loudness.js'; // the master's limiter and loudness meter
 const CODE = `
 // Bitcrusher: fewer bits (coarser steps) and a lower sample rate (each sample held for 'hold').
 class Crush extends AudioWorkletProcessor {
@@ -1635,7 +1636,7 @@ export const WORKLET_HELPED = ['rotary']; // effects that work without it, bette
 const loaded = new WeakMap(); // AudioContext -> Promise, then true once ready
 export function ensureFx(ac) {
   if (!loaded.has(ac)) {
-    const p = ac.audioWorklet.addModule(URL.createObjectURL(new Blob([CODE, WAVETABLE_WORKLET], { type: 'text/javascript' })))
+    const p = ac.audioWorklet.addModule(URL.createObjectURL(new Blob([CODE, WAVETABLE_WORKLET, LOUDNESS_WORKLET], { type: 'text/javascript' })))
       .then(() => { loaded.set(ac, true); return true; }, () => false);
     loaded.set(ac, p);
   }

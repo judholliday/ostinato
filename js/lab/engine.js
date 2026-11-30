@@ -1215,7 +1215,9 @@ export class LabSynth {
     input.connect(dry).connect(output);
     wet.connect(output);
     const g = { input, output, nodes: [input, output, dry, wet], set: {} };
-    const mix = (wetAmount, dryAmount = 1 - wetAmount) => { wet.gain.setTargetAtTime(wetAmount, ac.currentTime, 0.02); dry.gain.setTargetAtTime(dryAmount, ac.currentTime, 0.02); };
+    // `m.wetOnly` (Song's shared effects): no dry sound whatever the module would keep.
+    const mix = (wetAmount, dryAmount = 1 - wetAmount) => { wet.gain.setTargetAtTime(wetAmount, ac.currentTime, 0.02); dry.gain.setTargetAtTime(m.wetOnly ? 0 : dryAmount, ac.currentTime, 0.02); };
+    if (m.wetOnly) dry.gain.value = 0;
     if (m.type === 'chorus' && p.mode === 'ensemble') {
       // A string machine's ensemble: three delay lines (left, centre, right), each moved by a slow
       // and a fast sine, the three a third of a cycle apart (Rate = the slow one, the fast one ×9.6:
@@ -2912,6 +2914,27 @@ export class FxChain {
     this.g = this.buildRack(this.patch.modules[0]);
     this.input.connect(this.g.input);
     this.g.output.connect(this.output);
+  }
+  // One effect, fully wet (none of the dry sound): Song's shared reverb and delay. Rebuilt when its
+  // type or a rebuild setting changes (or once the worklet arrives, for lush and spring), otherwise
+  // its settings move in place.
+  setWet(type, params) {
+    const m = { id: 'wet', type, params: { ...params, mix: 1 }, wetOnly: true };
+    const shape = JSON.stringify([type, ...MODULES[type].params.filter(x => x.rebuild).map(x => m.params[x.key])]);
+    const old = this.wet;
+    this.wet = m;
+    if (this.g && shape === this.shape) {
+      for (const [k, v] of Object.entries(m.params)) if (old.params[k] !== v) this.g.set[k]?.(v);
+      return;
+    }
+    this.shape = shape;
+    this.input.disconnect();
+    if (this.g) this.g.nodes.forEach(n => { try { n.stop?.(); } catch { /* not started */ } n.disconnect(); });
+    this.fxPending = false;
+    this.g = this.buildEffect(m, () => this.wet.params);
+    this.input.connect(this.g.input);
+    this.g.output.connect(this.output);
+    if (this.fxPending) ensureFx(this.ac).then(ok => { if (ok && this.wet === m) { this.shape = ''; this.setWet(type, params); } });
   }
 }
 FxChain.prototype.buildRack = LabSynth.prototype.buildRack;

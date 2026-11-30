@@ -6,6 +6,7 @@
 import { LabSynth, FxChain } from '../lab/engine.js';
 import { ensureFx } from '../lab/fxworklet.js';
 import { renderVoice } from '../seq/testsynth.js';
+import { makeLimiter } from '../core/masterout.js';
 
 // parts: [{ sound: { kind: 'lab', patch } | { kind: 'voice', voice }, fx, gain, notes: [{ t, dur, note, vel }] }]
 // (times in seconds). Returns [left, right] Float32Arrays of `seconds` at sampleRate.
@@ -15,13 +16,12 @@ export async function renderComputer(parts, { seconds, sampleRate = 48000, maste
   // As the Sequencer's mix: master → master effects → limiter.
   const master = ctx.createGain();
   master.gain.value = 0.9;
-  const limiter = ctx.createDynamicsCompressor();
-  limiter.threshold.value = -3; limiter.knee.value = 0; limiter.ratio.value = 20; limiter.attack.value = 0.002; limiter.release.value = 0.1;
+  const limiter = makeLimiter(ctx);
   const mfx = new FxChain(ctx);
   mfx.tempo = bpm; // tempo-synced effects
   mfx.set(masterFx);
   master.connect(mfx.input);
-  mfx.output.connect(limiter).connect(ctx.destination);
+  mfx.output.connect(limiter.input); limiter.output.connect(ctx.destination);
   const synths = [];
   for (const p of parts) {
     const fx = new FxChain(ctx);

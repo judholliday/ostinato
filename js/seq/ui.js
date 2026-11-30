@@ -2,6 +2,8 @@
 // and the test synth. No framework. `song` is what gets saved; `views` and `sel` are view state.
 import { icon } from '../core/icons.js';
 import * as M from './model.js';
+import { LOUD_TARGETS } from '../core/loudness.js';
+import { encodeM4a, m4aSupported } from '../core/m4a.js';
 import { Engine, LOOKAHEAD_MS } from './engine.js';
 import * as synth from './testsynth.js';
 import { demoSong } from './demo.js';
@@ -15,8 +17,9 @@ import { writeMidi, renderSong as songToMidi } from './midifile.js';
 import * as C from './capture.js';
 import * as CH from './chords.js';
 import { STARTER_TRACKS, addStarterTrack, keepLanes, putClip, guessClipRole, trackSound } from './putclip.js';
-import { Mixer } from './mixer.js';
-import { renderSongAudio, finish as finishRender, soundLength } from './songrender.js';
+import { Mixer, stripFilters } from './mixer.js';
+import { renderSongAudio, finish as finishRender, soundLength, measureBalance } from './songrender.js';
+import { proposeLevels } from './balance.js';
 import { PAD_MODES, PAD_LABELS, PAD_HELP, padValues } from './perfpad.js';
 import { STOCK } from './stock.js';
 import { portLabel, looksLikeSynthIn, looksLikeSynthOut } from '../core/midiports.js';
@@ -26,7 +29,7 @@ import { openSoundPicker, closeSoundPicker } from '../core/soundpicker.js';
 import { refreshPicker, openPicker } from '../core/picker.js';
 import { commonType } from '../core/catalog.js';
 import { deviceForOut } from '../core/devices.js';
-import { storage, placeOf, stemOf } from '../core/storage.js';
+import { storage, placeOf, stemOf, FACTORY_SAMPLES } from '../core/storage.js';
 import { STATIC } from '../core/mode.js';
 import { QWERTY, attachQwerty, qwertyRange, setQwertyScale } from '../core/qwerty.js';
 import { LabSynth, FxChain } from '../lab/engine.js';
@@ -101,7 +104,7 @@ let sysexOk = false; // SysEx is needed to send XL sounds
 function syncViews() {
   while (views.length < song.tracks.length) {
     const ti = views.length;
-    views.push({ pat: song.tracks[ti].pattern, page: 0, collapsed: false, rollTop: null, rollLen: 2, rollSel: null, kbdLow: 36, lastNote: 48, ai: newAi(), ideas: newIdeas(), snd: newSnd(), feelOpen: false });
+    views.push({ pat: song.tracks[ti].pattern, page: 0, collapsed: false, rollTop: null, rows: null, fitRows: null, span: null, rollLen: 2, rollSel: null, kbdLow: 36, lastNote: 48, ai: newAi(), ideas: newIdeas(), snd: newSnd(), feelOpen: false });
   }
   views.length = song.tracks.length;
   views.forEach((v, ti) => { v.page = Math.min(v.page, pages(ti) - 1); });
@@ -110,8 +113,45 @@ function syncViews() {
 
 // The pattern shown for a track (back to A if the one shown has gone, e.g. undone).
 const viewPattern = ti => { const t = song.tracks[ti], v = views[ti]; if (!M.hasPattern(t, v.pat)) v.pat = 'A'; return t.patterns[v.pat]; };
-const pageSize = ti => viewPattern(ti).length <= 16 ? 16 : 32;
+// How many steps the grid shows at once: the track's zoom (`v.span`), else the whole pattern (the
+// piano roll, up to MAX_STEPS) or up to 64 steps (drum lanes and the other grids, whose cells need
+// room to click). Zoomed in, the rest is on pages.
+const FIT_LANES = 64;
+const fitSpan = ti => { const len = viewPattern(ti).length; return hasRoll(ti) ? len : len <= 16 ? 16 : Math.min(len, FIT_LANES); };
+const pageSize = ti => { const v = views[ti], fit = fitSpan(ti); return v.span && v.span < fit ? v.span : fit; };
 const pages = ti => Math.ceil(viewPattern(ti).length / pageSize(ti));
+// Zoom steps across: halving or doubling what's shown, in whole bars where a bar is whole steps.
+const SPANS = [4, 8, 16, 32, 64, 128, 256];
+function zoomX(ti, d) {
+  const v = views[ti], PS = pageSize(ti), fit = fitSpan(ti), first = v.page * PS;
+  const next = d > 0 ? [...SPANS].reverse().find(s => s < PS) : SPANS.find(s => s > PS);
+  if (!next && d > 0) return;
+  v.span = !next || next >= fit ? null : next;
+  v.page = Math.min(Math.floor(first / pageSize(ti)), pages(ti) - 1);
+  refreshGrid(ti);
+}
+// Zoom pitches: fewer rows, each taller (in), or more rows (out), keeping the middle where it is.
+function zoomY(ti, d) {
+  const v = views[ti], rows = rollRows(ti), mid = rollTop(ti) - rows / 2;
+  const n = Math.max(ROLL_MIN, Math.min(ROLL_MAX, d > 0 ? rows - Math.max(4, Math.round(rows / 4)) : rows + Math.max(6, Math.round(rows / 3))));
+  if (n === rows) return;
+  v.rows = n;
+  v.rollTop = Math.max(n - 1, Math.min(127, Math.round(mid + n / 2)));
+  refreshGrid(ti);
+}
+function zoomFit(ti) { const v = views[ti]; v.span = null; v.rows = null; v.fitRows = null; v.rollTop = null; v.page = 0; refreshGrid(ti); }
+// Above every grid: its pages (when zoomed in or long) and the zoom keys.
+function gridBarHTML(ti) {
+  const v = views[ti], roll = hasRoll(ti), PS = pageSize(ti), spb = M.stepsPerBar(song.meter, M.RATES[song.tracks[ti].rate]);
+  const shown = spb && PS % spb === 0 ? `${PS / spb} bar${PS / spb > 1 ? 's' : ''}` : `${PS} steps`;
+  return `<div class="grid-bar">${pagerHTML(ti)}<span class="spacer"></span>
+    <span class="zoom" title="Zoom: how much of the pattern you see at once (⌘-scroll over the roll zooms across, ⌥-scroll moves up and down)">
+      <span class="dim">Showing ${shown}</span>
+      <span class="seg-btn"><button data-act="zoom-x" data-d="-1" title="Zoom out: see more steps"${PS >= fitSpan(ti) ? ' disabled' : ''}>⟷ −</button><button data-act="zoom-x" data-d="1" title="Zoom in: fewer steps, wider"${PS <= SPANS[0] ? ' disabled' : ''}>+</button></span>
+      ${roll ? `<span class="seg-btn"><button data-act="zoom-y" data-d="-1" title="Zoom out: more notes up and down"${rollRows(ti) >= ROLL_MAX ? ' disabled' : ''}>↕ −</button><button data-act="zoom-y" data-d="1" title="Zoom in: fewer notes, taller"${rollRows(ti) <= ROLL_MIN ? ' disabled' : ''}>+</button></span>` : ''}
+      <button class="ghost small" data-act="zoom-fit" title="Show the whole pattern${roll ? ' and every note in it' : ''}"${!v.span && (!roll || v.rows === null) ? ' disabled' : ''}>Fit</button>
+    </span></div>`;
+}
 // The page buttons above a long pattern's grid: labelled in bars when a page is whole bars (else
 // steps), a dot on pages with notes, ◀ ▶ to step through them. The playhead turns pages itself
 // while Follow is on.
@@ -165,6 +205,21 @@ function changed({ coalesce = false } = {}) {
   renderFileBar();
   postSeqState();
   syncFx();
+  cutMuted();
+}
+
+// A track muted (or another soloed) while playing goes quiet at once: its sounding notes are let go,
+// long pads and releases included. Before, only its next notes were left out, so a held chord rang on.
+let wasAudible = [];
+function cutMuted() {
+  const now = song.tracks.map((t, ti) => M.audible(song, ti));
+  if (engine.playing) now.forEach((on, ti) => {
+    if (on || wasAudible[ti] === false) return;
+    labSynths.get(ti)?.synth.allOff(true);
+    const t = song.tracks[ti], port = t.out !== M.COMPUTER && outPort(t.out), at = performance.now();
+    if (port) for (const n of sounding) if (n.ti === ti && n.off > at) { send(port, [0x80 | n.ch, n.note, 0]); n.off = at; }
+  });
+  wasAudible = now;
 }
 
 // entry: the song before an edit (a string), or another song from before a switch ({ doc, meta };
@@ -286,8 +341,8 @@ const sink = {
     const t = song.tracks[ti];
     if (!t) return;
     if (t.out === M.COMPUTER) { if (lane.target !== 'cc') { fxFor(ti); mixerOf().automate(ti, lane.target, v, audioTime(at)); } return; }
-    const port = outPort(t.out), cc = lane.target === 'level' ? 7 : lane.target === 'filter' ? 74 : lane.cc;
-    if (port) send(port, [0xb0 | (t.ch - 1), cc, lane.target === 'level' ? Math.round(Math.min(127, t.vol) * v) : Math.round(v * 127)], at);
+    const port = outPort(t.out), cc = M.autoCC(lane);
+    if (port && cc != null) send(port, [0xb0 | (t.ch - 1), cc, lane.target === 'level' ? Math.round(Math.min(127, t.vol) * v) : Math.round(v * 127)], at);
   },
   cc(ti, cc, value, at) {
     const t = song.tracks[ti], port = t.out === M.COMPUTER ? null : outPort(t.out);
@@ -413,7 +468,7 @@ const trackFx = new Map(); // track index -> { chain, json }
 // The mix (mixer.js): each computer track's effects feed its strip (pan, duck, sends, meter).
 let mixer = null;
 function mixerOf() {
-  if (!mixer) { mixer = new Mixer(synth.wake(), synth.output()); mixer.setMix(song.mix, song.bpm); }
+  if (!mixer) { mixer = new Mixer(synth.wake(), synth.output()); mixer.setMix(song.mix, song.bpm); mixer.setBuses(song.buses, song.bpm); }
   return mixer;
 }
 // The engine's time (performance.now() ms) on the test synth's audio clock.
@@ -436,7 +491,7 @@ function syncFx() {
   synth.setTempo(song.bpm);
   for (const f of trackFx.values()) f.chain.setTempo(song.bpm);
   for (const l of labSynths.values()) l.synth.setTempo(song.bpm);
-  if (mixer) { mixer.setMix(song.mix, song.bpm); song.tracks.forEach((t, ti) => { if (t.out === M.COMPUTER) mixer.setTrack(ti, t); else if (mixer.strips.has(ti)) mixer.setTrack(ti, { duck: 0 }); }); }
+  if (mixer) { mixer.setMix(song.mix, song.bpm); mixer.setBuses(song.buses, song.bpm); song.tracks.forEach((t, ti) => { if (t.out === M.COMPUTER) mixer.setTrack(ti, t); else if (mixer.strips.has(ti)) mixer.setTrack(ti, { duck: 0 }); }); }
 }
 const rackFx = (r, was) => M.cleanFx({ name: r.name, rack: r.rack, mix: was?.mix ?? 1 });
 const sameRack = (fx, r) => !!r && JSON.stringify(fx.rack.modules) === JSON.stringify(r.rack.modules);
@@ -486,7 +541,7 @@ function playNote(ti, note, vel, at, dur) {
   send(port, [0x80 | ch, note, 0], at + dur);
   const now = performance.now();
   while (sounding.length && sounding[0].off < now) sounding.shift();
-  sounding.push({ port, ch, note, off: at + dur });
+  sounding.push({ ti, port, ch, note, off: at + dur });
 }
 
 // Plays a key through the selected track's output; returns a function that stops it.
@@ -632,6 +687,7 @@ function play({ countIn: force, delay = 0, from, at = null } = {}) {
   engine.loopSection = loopSec;
   engine.jumpTo = null;
   synth.wake();
+  synth.resetLoudness(); // the Output strip's "song so far" starts again
   updateClockTargets();
   engine.mode = prefs.mode;
   prepareSounds();
@@ -1160,6 +1216,151 @@ function mixSlider(ti, key, label, v, min, max, step, text, help, disabled = fal
   return `<label class="mx-row${disabled ? ' off' : ''}" title="${esc(help)}"><span>${label}</span>
     <input type="range" min="${min}" max="${max}" step="${step}" value="${v}" data-mix="${key}" data-t="${ti}" ${disabled ? 'disabled' : ''}><b>${esc(text)}</b></label>`;
 }
+// The channel strip (model.js `strip`, mixer.js): one line saying what it does, opened (per track,
+// for this visit) to a curve of the EQ and its sliders.
+const stripOpen = new Set(); // track indexes and bus keys ('b0'…)
+const keyOf = v => (String(v)[0] === 'b' ? String(v) : +v);
+const stripOwner = k => (String(k)[0] === 'b' ? song.buses?.[+String(k).slice(1)] : song.tracks[k]);
+const dB = v => `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(Math.round(v * 10) / 10)}`;
+const hzText = v => (v >= 1000 ? `${Math.round(v / 100) / 10}k` : String(Math.round(v)));
+function stripSum(st) {
+  if (!st) return 'flat';
+  return [st.hp > 20 && `HP ${hzText(st.hp)}`, st.low && `${dB(st.low)} low`, st.mid && `${dB(st.mid)} at ${hzText(st.midHz)}`, st.high && `${dB(st.high)} high`, st.comp && `Squeeze ${pct(st.comp)}`].filter(Boolean).join(' · ');
+}
+const STRIP_ROWS = [
+  ['hp', 'Low cut', 20, 500, 1, v => (v > 20 ? `${hzText(v)} Hz` : 'off'), 'A high-pass: takes away rumble and low end below this (all the way left = off)'],
+  ['low', 'Low', -12, 12, 0.5, dB, 'More or less bass (a shelf at 120 Hz)'],
+  ['mid', 'Mid', -12, 12, 0.5, dB, 'More or less of the middle, around Mid at'],
+  ['midHz', 'Mid at', 200, 5000, 10, v => `${hzText(v)}`, 'Where Mid is centred (Hz)'],
+  ['high', 'High', -12, 12, 0.5, dB, 'More or less treble (a shelf at 8 kHz)'],
+  ['comp', 'Squeeze', 0, 1, 0.01, pct, 'Compression: evens out loud and soft notes. Its level stays where it is; only the dynamics change'],
+];
+const LOG_ROWS = new Set(['hp', 'midHz']); // sliders that move evenly in octaves
+function stripHTML(t, ti) { // ti: a track index, or a bus key
+  const st = { ...M.STRIP_FLAT, ...t.strip }, open = stripOpen.has(ti);
+  return `<div class="mx-strip${open ? ' open' : ''}">
+    <button class="mx-strip-head" data-act="strip-open" data-k="${ti}" title="The channel strip: EQ and compression"><span>${open ? '▾' : '▸'} EQ</span><i data-strip-sum="${ti}">${esc(stripSum(t.strip))}</i></button>
+    ${open ? `<canvas class="eq-curve" data-eq="${ti}" width="300" height="80"></canvas>
+      ${STRIP_ROWS.map(([k, label, min, max, step, fmt, help]) => `<label class="mx-row" title="${esc(help)}"><span>${label}</span>
+        ${LOG_ROWS.has(k) ? `<input type="range" min="0" max="1" step="0.001" value="${Math.log(st[k] / min) / Math.log(max / min)}" data-strip="${k}" data-k="${ti}">`
+          : `<input type="range" min="${min}" max="${max}" step="${step}" value="${st[k]}" data-strip="${k}" data-k="${ti}">`}<b>${esc(fmt(st[k]))}</b></label>`).join('')}
+      <div class="mx-btns"><span class="hint" data-squeezed="${ti}"></span><button class="small" data-act="strip-flat" data-k="${ti}" ${t.strip ? '' : 'disabled'}>Flat</button></div>` : ''}
+  </div>`;
+}
+// The EQ's response, drawn from the same filters the strip uses (on a context that never plays).
+let eqCtx = null;
+function drawEq(ti) {
+  const cv = document.querySelector(`#mixer [data-eq="${ti}"]`);
+  if (!cv) return;
+  eqCtx ||= new OfflineAudioContext(1, 128, 48000);
+  const N = 120, hz = new Float32Array(N).map((_, i) => 20 * 1000 ** (i / (N - 1))), mag = new Float32Array(N), ph = new Float32Array(N), tot = new Float32Array(N).fill(1);
+  for (const [type, f, g, q] of stripFilters({ ...M.STRIP_FLAT, ...stripOwner(ti)?.strip })) {
+    const b = eqCtx.createBiquadFilter();
+    b.type = type; b.frequency.value = f; b.gain.value = g; if (q) b.Q.value = q;
+    b.getFrequencyResponse(hz, mag, ph);
+    for (let i = 0; i < N; i++) tot[i] *= mag[i];
+  }
+  const c = cv.getContext('2d'), W = cv.width, H = cv.height, y = db => H / 2 - db / 15 * (H / 2 - 4);
+  const css = getComputedStyle(cv);
+  c.clearRect(0, 0, W, H);
+  c.strokeStyle = css.getPropertyValue('--line') || '#888'; c.lineWidth = 1;
+  c.beginPath(); c.moveTo(0, y(0)); c.lineTo(W, y(0));
+  for (const f of [100, 1000, 10000]) { const x = Math.log(f / 20) / Math.log(1000) * W; c.moveTo(x, 0); c.lineTo(x, H); }
+  c.stroke();
+  c.strokeStyle = typeof ti === 'number' ? COLORS[ti] : (css.getPropertyValue('--pri').trim() || '#e80'); c.lineWidth = 2; c.beginPath();
+  for (let i = 0; i < N; i++) { const x = i / (N - 1) * W, v = y(Math.max(-15, Math.min(15, 20 * Math.log10(tot[i] || 1e-9)))); i ? c.lineTo(x, v) : c.moveTo(x, v); }
+  c.stroke();
+}
+// A track's rack that's nothing but an EQ and/or a compressor (one of each at most) can become its strip.
+const movableRack = fx => !!fx && fx.rack.modules.length > 0 && fx.rack.modules.every(e => e.type === 'eq' || e.type === 'compressor')
+  && fx.rack.modules.filter(e => e.type === 'eq').length <= 1 && fx.rack.modules.filter(e => e.type === 'compressor').length <= 1;
+function rackToStrip(ti) {
+  const t = song.tracks[ti], st = { ...M.STRIP_FLAT, ...t.strip };
+  for (const e of t.fx.rack.modules) {
+    if (e.off) continue;
+    const p = e.params;
+    if (e.type === 'eq') Object.assign(st, { low: p.low ?? 0, mid: p.mid ?? 0, midHz: p.midfreq ?? 1000, high: p.high ?? 0 });
+    else st.comp = Math.max(0, Math.min(1, (-(p.threshold ?? -20) / 40 + ((p.ratio ?? 4) - 1) / 5) / 2));
+  }
+  edit(ti, () => { t.strip = M.cleanStrip(st); t.fx = null; });
+  syncFx(); renderMixer();
+  toast(`${t.name}: the rack is now its channel strip (compression is close, not exact). Undo puts it back.`);
+}
+
+// The shared reverb's and delay's own settings, drawn from the Sound Lab module they're built as
+// (model.js sharedModule): sliders (log ones move evenly), menus, and a recording for a file reverb.
+const REVERB_NAMES = { hall: 'Hall', room: 'Room', plate: 'Plate', ambience: 'Ambience', lush: 'Lush (moving)', spring: 'Spring', shimmer: 'Shimmer', file: 'A recording' };
+const DELAY_NAMES = { echo: 'Echo', 'ping-pong': 'Ping-pong', tape: 'Tape' };
+const SKIP_SHARED = new Set(['type', 'mode', 'mix', 'sync', 'time', 'feedback', 'tone']);
+let recFiles = null; // recordings, for a file reverb (loaded when first needed)
+function paramText(p, v) {
+  if (p.unit === 's') return `${v < 1 ? v.toFixed(2) : v.toFixed(1)} s`;
+  if (p.unit === 'ms') return `${Math.round(v)} ms`;
+  if (p.unit === 'Hz') return `${hzText(v)} Hz`;
+  return p.max <= 1 ? pct(v) : String(Math.round(v * 10) / 10);
+}
+function sharedRows(which, only) {
+  const mod = M.sharedModule(which, song.mix[which]);
+  if (!mod) return '';
+  const params = { ...Object.fromEntries(MODULES[mod.type].params.map(p => [p.key, p.def])), ...mod.params };
+  return MODULES[mod.type].params.filter(p => (only ? only.includes(p.key) : !SKIP_SHARED.has(p.key) || (which === 'reverb' && p.key === 'tone')) && (!p.showIf || p.showIf(params))).map(p => {
+    const v = params[p.key], attrs = `data-shared="${which}" data-k="${p.key}"`;
+    if (p.kind === 'choice') return `<label class="mx-row" title="${esc(p.help || '')}"><span>${esc(p.label)}</span><select ${attrs}>${p.choices.map(o => `<option ${o === v ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></label>`;
+    if (p.kind === 'file') {
+      if (!recFiles) { recFiles = []; storage.list('audio').then(l => { recFiles = l.map(r => r.file); renderMixer(); }).catch(() => {}); }
+      const files = [...recFiles, ...FACTORY_SAMPLES.map(f => `factory/${f}`)];
+      return `<label class="mx-row" title="${esc(p.help || '')}"><span>${esc(p.label)}</span><select ${attrs}><option value="">(choose)</option>${files.map(f => `<option value="${esc(f)}" ${f === v ? 'selected' : ''}>${esc(f.replace(/^factory\//, ''))}</option>`).join('')}</select></label>`;
+    }
+    const log = p.curve === 'log', pos = log ? Math.log(v / p.min) / Math.log(p.max / p.min) : v;
+    return `<label class="mx-row" title="${esc(p.help || '')}"><span>${esc(p.label)}</span><input type="range" ${log ? 'min="0" max="1" step="0.001"' : `min="${p.min}" max="${p.max}" step="${p.step || (p.max - p.min) / 200}"`} value="${pos}" ${attrs}${log ? ' data-log' : ''}><b>${esc(paramText(p, v))}</b></label>`;
+  }).join('');
+}
+function setShared(el) {
+  const which = el.dataset.shared, key = el.dataset.k, mod = M.sharedModule(which, song.mix[which]), p = MODULES[mod.type].params.find(x => x.key === key);
+  let v = el.value;
+  if (el.type === 'range') v = el.dataset.log ? p.min * (p.max / p.min) ** +el.value : +el.value;
+  song.mix = M.cleanMix({ ...song.mix, [which]: { ...song.mix[which], [key]: v } });
+  if (el.type === 'range') el.closest('label').querySelector('b').textContent = paramText(p, song.mix[which][key] ?? v);
+  changed({ coalesce: el.type === 'range' });
+  syncFx();
+  if (el.type !== 'range') renderMixer(); // a menu can show or hide settings
+}
+
+// Buses (model.js buses): a strip each between the tracks and the shared effects, with its tracks
+// named, a level, pan, channel strip, rack and mute; + Bus adds one (up to MAX_BUSES).
+function busStrips() {
+  const buses = song.buses || [];
+  return buses.map((b, i) => {
+    const on = song.tracks.filter(t => t.bus === b.name).map(t => t.name);
+    return `<div class="strip bus${b.mute ? ' muted' : ''}" data-b="${i}">
+      <div class="strip-name"><input class="bus-name" data-bus="name" value="${esc(b.name)}" maxlength="24" title="The bus's name"><button class="ghost small x" data-act="bus-del" title="Remove this bus (its tracks go back to the master)">✕</button></div>
+      <div class="meter" title="Level (peak)"><i data-meter="b${i}"></i></div>
+      <div class="hint bus-tracks">${on.length ? esc(on.join(', ')) : 'No tracks yet: choose this bus in a track\'s Bus menu'}</div>
+      <label class="mx-row" title="The bus's level (100 = as it comes in)"><span>Level</span><input type="range" min="0" max="127" step="1" value="${b.vol}" data-bus="vol"><b>${b.vol}</b></label>
+      <label class="mx-row" title="Left to right"><span>Pan</span><input type="range" min="-1" max="1" step="0.01" value="${b.pan}" data-bus="pan"><b>${panText(b.pan)}</b></label>
+      ${stripHTML(b, `b${i}`)}
+      <div class="mx-fx">${fxHTML(b.fx, 'bfx', 'this bus')}</div>
+      <div class="mx-btns"><button class="small${b.mute ? ' on' : ''}" data-bus="mute">M</button></div>
+    </div>`;
+  }).join('') + (buses.length < M.MAX_BUSES ? `<div class="strip add-bus"><button class="small" data-act="bus-add" title="A bus: several tracks through one channel strip and rack, with one level (drums together, say)">+ Bus</button></div>` : '');
+}
+function busOf(el) { const i = +el.closest('[data-b]').dataset.b; return { i, b: song.buses[i] }; }
+function setBus(el) {
+  const { b } = busOf(el), k = el.dataset.bus;
+  if (k === 'name') {
+    const name = el.value.trim().slice(0, 24);
+    if (!name || song.buses.some(x => x !== b && x.name === name)) { el.value = b.name; return; }
+    for (const t of song.tracks) if (t.bus === b.name) t.bus = name;
+    b.name = name;
+    changed(); renderMixer(); return;
+  }
+  if (k === 'mute') { b.mute = !b.mute; changed(); syncFx(); renderMixer(); return; }
+  b[k] = +el.value;
+  el.closest('label').querySelector('b').textContent = k === 'pan' ? panText(b.pan) : String(b.vol);
+  changed({ coalesce: true });
+  syncFx();
+}
+
 function renderMixer() {
   const el = $('#mixer');
   el.hidden = !prefs.mixOpen;
@@ -1178,7 +1379,9 @@ function renderMixer() {
       <div class="meter" title="${pc ? 'Level (peak)' : 'No meter for hardware'}"><i data-meter="${ti}"></i></div>
       ${mixSlider(ti, 'vol', 'Level', t.vol, 0, 127, 1, String(t.vol), 'Level (100 = as the sound was made); sent to hardware as CC 7')}
       ${mixSlider(ti, 'pan', 'Pan', t.pan, -1, 1, 0.01, panText(t.pan), 'Left to right; sent to hardware as CC 10')}
-      ${pc ? `<div class="mx-fx">${fxHTML(t.fx, 'fx', 'this track')}</div>` : ''}
+      ${pc && song.buses?.length ? `<label class="mx-row" title="Where this track's sound goes: straight to the master, or into a bus (its sends still go to the shared effects)"><span>Bus</span><select data-mix="bus" data-t="${ti}"><option value="">Master</option>${song.buses.map(b => `<option ${b.name === t.bus ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></label>` : ''}
+      ${pc ? stripHTML(t, ti) : ''}
+      ${pc ? `<div class="mx-fx">${fxHTML(t.fx, 'fx', 'this track')}${movableRack(t.fx) ? `<button class="small" data-act="strip-take" data-t="${ti}" title="This rack is only EQ and compression: put them in the channel strip instead">Move into the strip</button>` : ''}</div>` : ''}
       ${mixSlider(ti, 'reverb', 'Reverb', t.reverb, 0, 1, 0.01, pct(t.reverb), pc ? 'How much goes to the shared reverb' : why, !pc)}
       ${mixSlider(ti, 'delay', 'Delay', t.delay, 0, 1, 0.01, pct(t.delay), pc ? 'How much goes to the shared delay' : why, !pc)}
       ${mixSlider(ti, 'duck', 'Duck', t.duck, 0, 1, 0.01, pct(t.duck), pc ? 'How far this track dips each time the side-chain source plays (its kicks, if it\'s a drum track)' : why, !pc || t.sidechain)}
@@ -1187,16 +1390,20 @@ function renderMixer() {
         <button class="small${t.mute ? ' on' : ''}" data-mix="mute" data-t="${ti}">M</button><button class="small${t.solo ? ' on' : ''}" data-mix="solo" data-t="${ti}">S</button>
       </div>
     </div>`;
-  }).join('') + `<div class="strip master">
+  }).join('') + busStrips() + `<div class="strip master">
       <div class="strip-name">Shared effects</div>
-      ${mixSlider('m', 'revSize', 'Reverb', m.reverb.size, 0.3, 10, 0.1, `${m.reverb.size.toFixed(1)} s`, 'How long the shared reverb rings')}
-      ${mixSlider('m', 'revDamp', 'Damping', m.reverb.damping, 0, 1, 0.01, pct(m.reverb.damping), 'How much faster its highs fade')}
-      <label class="mx-row" title="The shared delay's echo time, locked to the tempo"><span>Delay</span><select data-mix="dlySync" data-t="m">${SYNC.filter(x => x !== 'off').map(x => `<option ${x === m.delay.sync ? 'selected' : ''}>${x}</option>`).join('')}</select></label>
+      <label class="mx-row" title="The shared reverb: the Sound Lab's reverb types, and Shimmer (a tail that rings an octave or a fifth higher each pass)"><span>Reverb</span><select data-mix="revType" data-t="m">${M.SHARED_REVERBS.map(x => `<option value="${x}" ${x === m.reverb.type ? 'selected' : ''}>${REVERB_NAMES[x]}</option>`).join('')}</select></label>
+      ${sharedRows('reverb')}
+      <label class="mx-row" title="The shared delay: Echo (Song's own), Ping-pong (bounces left and right) or Tape (wobbling, darkening repeats)"><span>Delay</span><select data-mix="dlyMode" data-t="m">${M.SHARED_DELAYS.map(x => `<option value="${x}" ${x === m.delay.mode ? 'selected' : ''}>${DELAY_NAMES[x]}</option>`).join('')}</select></label>
+      <label class="mx-row" title="The shared delay's echo time, locked to the tempo"><span>Time</span><select data-mix="dlySync" data-t="m">${SYNC.filter(x => x !== 'off').map(x => `<option ${x === m.delay.sync ? 'selected' : ''}>${x}</option>`).join('')}</select></label>
       ${mixSlider('m', 'dlyFb', 'Echoes', m.delay.feedback, 0, 0.9, 0.01, pct(m.delay.feedback), 'How much each echo feeds the next')}
       ${mixSlider('m', 'dlyTone', 'Tone', m.delay.tone, 500, 16000, 100, `${Math.round(m.delay.tone / 100) / 10} kHz`, 'How bright the echoes are')}
+      ${m.delay.mode === 'tape' ? sharedRows('delay', ['wobble']) : ''}
       ${mixSlider('m', 'release', 'Release', m.release, 0.03, 1, 0.01, `${Math.round(m.release * 1000)} ms`, 'How long ducked tracks take to come back')}
-    </div>${masterStrip()}${perfStrip()}`;
+    </div>${masterStrip()}${perfStrip()}${outputStrip()}`;
   startMeters();
+  paintOutput();
+  for (const ti of stripOpen) drawEq(ti);
 }
 // The last strip: Master FX, an effect rack on everything the computer plays (after the tracks, their
 // sends and the shared effects; before the limiter). MIDI instruments play through their own outputs.
@@ -1212,6 +1419,106 @@ function masterStrip() {
       <button class="small" data-act="mfx-edit" title="Open these effects in the Sound Lab to change them, add or remove effects; the song plays your changes as you make them">${fx ? 'Edit' : 'Build'} in Sound Lab</button>
     </div>
   </div>`;
+}
+// The Output strip: the end of the computer's mix, the limiter (true peaks over −1 dB are held
+// back, nothing else changed) and the loudness meter after it (core/loudness.js, EBU R128): short-term
+// loudness (the last 3 s) large, the song so far (integrated since Play) and its highest true peak,
+// and how much the limiter is taking off. Render to: the loudness Render song brings the mix to.
+const TARGET_NAMES = { '-9': 'loud', '-14': 'streaming', '-16': 'quieter streaming', '-23': 'broadcast' };
+const fmtDb = (v, d = 1) => (Number.isFinite(v) ? v.toFixed(d).replace('-', '−') : '–');
+function outputStrip() {
+  const tgt = song.master?.target ?? null;
+  return `<div class="strip master output">
+    <div class="strip-name" title="The end of the chain: the limiter, then what you hear and what Render song saves">Output</div>
+    <div class="out-lcd lcd" title="Loudness of the last 3 seconds (LUFS, as streaming services measure it)"><b id="out-short">–</b><span>LUFS</span></div>
+    <div class="out-read hint" id="out-song" title="Since Play: the whole song's loudness so far, and its highest peak (true peak, between the samples too)">Song so far –</div>
+    <div class="out-gr" title="How much the limiter is turning the mix down to keep its peaks under −1 dB. A little is fine; more than about 3 dB squashes the loudest moments: turn something down instead.">
+      <span>Limiter</span><span class="out-gr-bar"><i id="out-gr"></i></span><b id="out-gr-db">0</b></div>
+    <label class="mx-row" title="Render song measures the mix and brings it to this loudness (louder through the limiter, quieter by turning it down); stems get the same change"><span>Render</span><select data-act="loud-target">
+      <option value="" ${tgt == null ? 'selected' : ''}>as mixed</option>
+      ${LOUD_TARGETS.map(t => `<option value="${t}" ${t === tgt ? 'selected' : ''}>${fmtDb(t, 0)} LUFS (${TARGET_NAMES[t]})</option>`).join('')}</select></label>
+    <div class="out-read hint" id="out-to"></div>
+    <div class="out-corr" title="Left against right: +1 = the same on both sides (mono), 0 = wide, below 0 = out of phase (those parts get quieter or vanish on a phone or a mono speaker)">
+      <span>Stereo</span><span class="out-corr-bar"><i class="mid"></i><i id="out-corr"></i></span><b id="out-corr-v">–</b></div>
+    <div class="mx-btns">
+      <button class="small${synth.monoOn() ? ' on' : ''}" data-act="mono" title="Hear the mix in mono, as a phone or one speaker plays it (only while lit; not saved, not in Render song)">Mono</button>
+      <button class="small" data-act="balance" title="Measure each computer track over the song's fullest section and suggest levels (drums as the reference, bass just under, pads well under). Nothing changes until you click Apply.">Balance…</button>
+    </div>
+  </div>`;
+}
+// Balance…: measures each computer track alone over the fullest section (songrender.js
+// measureBalance) and lists the levels balance.js suggests; ticked rows are set on Apply (one undo
+// step). Nothing changes otherwise.
+let balancing = false;
+async function openBalance() {
+  if (balancing) return;
+  balancing = true;
+  const back = Object.assign(document.createElement('div'), { className: 'ns-back' });
+  back.innerHTML = `<div class="ns balance" role="dialog" aria-label="Balance"><div class="ns-head"><b>Balance</b><span class="spacer"></span><button class="small" data-b="cancel">Cancel</button></div>
+    <div class="hint" id="bal-body">Measuring…</div></div>`;
+  document.body.append(back);
+  let stop = false;
+  const close = () => { stop = true; back.remove(); balancing = false; };
+  back.addEventListener('click', e => { if (e.target === back || e.target.closest('[data-b="cancel"]')) close(); });
+  back.addEventListener('keydown', e => { if (e.key === 'Escape') close(); e.stopPropagation(); });
+  const body = back.querySelector('#bal-body');
+  const doc = JSON.parse(JSON.stringify(song)); // measured as it is now
+  let r;
+  try {
+    r = await measureBalance(doc, { onProgress: name => { body.textContent = `Measuring ${name}…`; } });
+  } catch (err) { if (!stop) body.textContent = `Couldn't measure: ${err.message}`; balancing = false; return; }
+  if (stop) return;
+  const { rows } = proposeLevels(doc, r.measured);
+  const sec = doc.song[r.si], secName = sec.name || `section ${r.si + 1}`;
+  const lufs = new Map(r.measured.map(m => [m.ti, m.lufs]));
+  if (!rows.length) { body.textContent = 'No computer tracks play in the song yet.'; balancing = false; return; }
+  body.className = '';
+  body.innerHTML = `<p class="hint">Each track was played alone over ${esc(secName)} (${r.bars} bar${r.bars > 1 ? 's' : ''}, the most tracks playing) and measured. These levels put the drums loudest, the bass just under, leads, then chords and arpeggios, and pads well under, keeping the mix about as loud as it is. A starting point: trust your ears.</p>
+    <div class="bal-rows">${rows.map(x => {
+      const t = doc.tracks[x.ti], same = x.to === x.from;
+      return `<label class="bal-row"><input type="checkbox" data-ti="${x.ti}" ${same ? 'disabled' : 'checked'}>
+        <span class="dot" style="background:${COLORS[x.ti]}"></span><b>${esc(t.name)}</b><span class="hint">${esc(M.ROLES[M.roleOf(t)])} · ${fmtDb(lufs.get(x.ti))} LUFS</span>
+        <span>${same ? `${x.from} (keeps its level)` : `${x.from} → <b>${x.to}</b> (${x.dB > 0 ? '+' : '−'}${Math.abs(x.dB).toFixed(1)} dB)`}</span></label>`;
+    }).join('')}</div>
+    ${r.missing.length ? `<p class="hint">Not measured (hardware, its sound isn't rendered): ${esc(r.missing.join(', '))}.</p>` : ''}
+    ${r.measured.filter(m => !Number.isFinite(m.lufs)).map(m => `<p class="hint">${esc(doc.tracks[m.ti].name)} made no sound there.</p>`).join('')}
+    <div class="mx-btns"><span class="spacer"></span><button data-b="apply" class="primary">Apply</button></div>`;
+  balancing = false;
+  body.querySelector('[data-b="apply"]').addEventListener('click', () => {
+    let n = 0;
+    for (const box of body.querySelectorAll('input[data-ti]:checked')) {
+      const x = rows.find(q => q.ti === +box.dataset.ti), t = song.tracks[x.ti];
+      if (t && t.name === doc.tracks[x.ti].name) { t.vol = x.to; n++; }
+    }
+    close();
+    if (!n) return;
+    changed(); syncFx(); renderMixer();
+    toast(`Set ${n} track level${n > 1 ? 's' : ''}. Undo puts them back.`);
+  });
+}
+let grShown = 0;
+function paintOutput() {
+  const short = $('#out-short');
+  if (!short) return;
+  const { loud, reduction } = synth.awake() ? synth.masterMeters() : { loud: null, reduction: 0 };
+  grShown = Math.min(reduction, grShown * 0.85); // falls back slowly so a short dip can be seen
+  short.textContent = loud && Number.isFinite(loud.short) ? fmtDb(loud.short) : '–';
+  $('#out-song').textContent = loud && Number.isFinite(loud.integrated) ? `Song so far ${fmtDb(loud.integrated)} LUFS · peak ${fmtDb(loud.truePeak)} dBTP` : 'Song so far –';
+  const gr = -grShown;
+  $('#out-gr').style.width = `${Math.min(100, gr / 12 * 100)}%`;
+  $('#out-gr').classList.toggle('hot', gr > 3);
+  $('#out-gr-db').textContent = gr < 0.05 ? '0' : fmtDb(-gr);
+  const c = synth.awake() ? synth.correlation() : null, ci = $('#out-corr');
+  if (ci) {
+    ci.style.left = c == null ? '50%' : `${Math.min(50, 50 + c * 50)}%`;
+    ci.style.width = c == null ? '0' : `${Math.abs(c) * 50}%`;
+    ci.classList.toggle('hot', c != null && c < 0);
+    $('#out-corr-v').textContent = c == null ? '–' : (c >= 0 ? '+' : '−') + Math.abs(c).toFixed(2);
+  }
+  const tgt = song.master?.target;
+  $('#out-to').textContent = tgt != null && loud && Number.isFinite(loud.integrated)
+    ? (Math.abs(tgt - loud.integrated) < 0.5 ? 'Already at the target' : `Render song will ${tgt > loud.integrated ? 'raise' : 'lower'} it ${fmtDb(Math.abs(tgt - loud.integrated))} dB`)
+    : '';
 }
 // The Perform strip: the performance pad (perfpad.js) at the end of the computer's mix. It bends
 // everything while you hold it and lets go when you do; Hold keeps it on until you click Hold again.
@@ -1277,12 +1584,14 @@ $('#mixer').addEventListener('click', e => {
 function setMix(el) {
   const k = el.dataset.mix, v = el.type === 'range' ? +el.value : el.value, m = song.mix;
   if (el.dataset.t === 'm') {
-    if (k === 'revSize') m.reverb.size = v; else if (k === 'revDamp') m.reverb.damping = v;
+    if (k === 'revType') song.mix = M.cleanMix({ ...m, reverb: { type: v, size: m.reverb.size, damping: m.reverb.damping, predelay: m.reverb.predelay } });
+    else if (k === 'dlyMode') song.mix = M.cleanMix({ ...m, delay: { ...m.delay, mode: v } });
     else if (k === 'dlySync') m.delay.sync = v; else if (k === 'dlyFb') m.delay.feedback = v;
     else if (k === 'dlyTone') m.delay.tone = v; else if (k === 'release') m.release = v;
   } else {
     const ti = +el.dataset.t, t = song.tracks[ti];
     if (k === 'sidechain') song.tracks.forEach((x, i) => { x.sidechain = i === ti && el.checked; });
+    else if (k === 'bus') { if (v) t.bus = v; else delete t.bus; }
     else t[k] = v;
     if (k === 'vol') { if (t.out === M.COMPUTER) labFor(ti); else sendVolume(t); }
     if (k === 'pan' && t.out !== M.COMPUTER) sendPan(t);
@@ -1291,10 +1600,27 @@ function setMix(el) {
   syncFx();
   const b = el.closest('label')?.querySelector('b');
   if (b) b.textContent = k === 'pan' ? panText(v) : k === 'vol' ? String(v) : k === 'revSize' ? `${v.toFixed(1)} s` : k === 'dlyTone' ? `${Math.round(v / 100) / 10} kHz` : k === 'release' ? `${Math.round(v * 1000)} ms` : pct(v);
-  if (k === 'sidechain') renderMixer();
+  if (k === 'sidechain' || k === 'bus' || k === 'revType' || k === 'dlyMode') renderMixer();
+}
+function setStripValue(el) {
+  const ti = keyOf(el.dataset.k), t = stripOwner(ti), k = el.dataset.strip, row = STRIP_ROWS.find(r => r[0] === k);
+  const v = LOG_ROWS.has(k) ? Math.round(row[2] * (row[3] / row[2]) ** +el.value / row[4]) * row[4] : +el.value;
+  t.strip = M.cleanStrip({ ...M.STRIP_FLAT, ...t.strip, [k]: v });
+  el.closest('label').querySelector('b').textContent = row[5](v);
+  const sum = document.querySelector(`#mixer [data-strip-sum="${ti}"]`);
+  if (sum) sum.textContent = stripSum(t.strip);
+  const flat = el.closest('.mx-strip').querySelector('[data-act="strip-flat"]');
+  if (flat) flat.disabled = !t.strip;
+  changed({ coalesce: true });
+  syncFx();
+  drawEq(ti);
 }
 $('#mixer').addEventListener('input', e => {
-  if (e.target.dataset.mix) setMix(e.target);
+  if (e.target.dataset.shared) { if (e.target.type === 'range') setShared(e.target); }
+  else if (e.target.dataset.bus && e.target.type === 'range') setBus(e.target);
+  else if (e.target.dataset.act === 'bfx-mix') { const { b } = busOf(e.target); if (b.fx) { b.fx.mix = +e.target.value / 100; changed({ coalesce: true }); syncFx(); } }
+  else if (e.target.dataset.strip) setStripValue(e.target);
+  else if (e.target.dataset.mix) setMix(e.target);
   else if (e.target.dataset.act === 'mfx-mix' && song.masterFx) {
     song.masterFx.mix = +e.target.value / 100;
     e.target.closest('label').querySelector('b').textContent = `${e.target.value}%`;
@@ -1302,13 +1628,41 @@ $('#mixer').addEventListener('input', e => {
   }
 });
 $('#mixer').addEventListener('change', e => {
-  if (e.target.dataset.mix && e.target.type !== 'range') setMix(e.target);
+  if (e.target.dataset.shared && e.target.type !== 'range') setShared(e.target);
+  else if (e.target.dataset.bus === 'name') setBus(e.target);
+  else if (e.target.dataset.act === 'bfx') { const { b } = busOf(e.target); b.fx = pickFx(e.target.value, b.fx); changed(); syncFx(); renderMixer(); }
+  else if (e.target.dataset.mix && e.target.type !== 'range') setMix(e.target);
   else if (e.target.dataset.act === 'mfx') { song.masterFx = pickFx(e.target.value, song.masterFx); changed(); renderMixer(); }
+  else if (e.target.dataset.act === 'loud-target') {
+    if (e.target.value === '') delete song.master; else song.master = { target: +e.target.value };
+    changed(); paintOutput(); e.target.blur();
+  }
 });
 $('#mixer').addEventListener('click', e => {
   const act = e.target.closest('button[data-act]')?.dataset.act;
   if (act === 'mfx-off' && song.masterFx) { if (song.masterFx.off) delete song.masterFx.off; else song.masterFx.off = true; changed(); renderMixer(); return; }
   if (act === 'mfx-edit') { editMasterFx(); return; }
+  if (act === 'strip-open') { const ti = keyOf(e.target.closest('[data-k]').dataset.k); if (!stripOpen.delete(ti)) stripOpen.add(ti); renderMixer(); return; }
+  if (act === 'strip-flat') { const ti = keyOf(e.target.closest('[data-k]').dataset.k); stripOwner(ti).strip = null; changed(); syncFx(); renderMixer(); return; }
+  if (act === 'bus-add') {
+    song.buses = [...(song.buses || []), M.cleanBus({ name: M.newBusName(song) })];
+    changed(); syncFx(); renderMixer(); return;
+  }
+  if (act === 'bus-del') {
+    const { i, b } = busOf(e.target);
+    for (const t of song.tracks) if (t.bus === b.name) delete t.bus;
+    song.buses.splice(i, 1);
+    if (!song.buses.length) delete song.buses;
+    stripOpen.clear();
+    changed(); syncFx(); renderMixer();
+    toast(`Removed ${b.name}. Undo brings it back.`);
+    return;
+  }
+  if (act === 'bfx-off') { const { b } = busOf(e.target); if (b.fx) { if (b.fx.off) delete b.fx.off; else b.fx.off = true; changed(); syncFx(); renderMixer(); } return; }
+  if (e.target.closest('button[data-bus="mute"]')) { setBus(e.target.closest('button')); return; }
+  if (act === 'mono') { synth.setMono(!synth.monoOn()); e.target.closest('button').classList.toggle('on', synth.monoOn()); return; }
+  if (act === 'balance') { openBalance(); return; }
+  if (act === 'strip-take') { rackToStrip(+e.target.closest('[data-t]').dataset.t); return; }
   const b = e.target.closest('button[data-mix]');
   if (!b) return;
   const t = song.tracks[+b.dataset.t];
@@ -1331,36 +1685,101 @@ function onRackEdit(m) {
   changed({ coalesce: true });
   renderMixer();
 }
-// ⤓ Render song: the whole song offline (songrender.js) into Capture's Recordings, as one mix and,
-// if asked, one file per computer track (stems: each with its own sends and ducking).
-let rendering = false;
+// ⤓ Render song: the song (or some of its sections) offline (songrender.js), as one mix and, if
+// asked, one file per computer track (stems: each with its own sends and ducking). The bar is a small
+// form whose choices are remembered (prefs.render; the sections are not: they start as the whole
+// song, or the ⟳ looped section). WAV goes to your recordings in the Library; .m4a is downloaded
+// (recordings are WAV only), for listening on a phone or sending.
+let rendering = false, m4aOk = null;
+const RENDER_DEFAULTS = { stems: false, stemsBy: 'track', stemsMaster: true, ending: 'ring', format: 'wav24', rate: 48000 };
+const ro = () => ({ ...RENDER_DEFAULTS, ...prefs.render });
+const renderRange = { from: 0, to: 1 };
 function renderBar(html) { const el = $('#render-bar'); el.hidden = !html; el.innerHTML = html || ''; }
-$('#render-song').onclick = () => {
+const segOf = (key, value, opts) => `<span class="seg-btn">${opts.map(([v, label, tip]) => `<button type="button" class="small${String(v) === String(value) ? ' on' : ''}" data-ro="${key}" data-v="${v}"${tip ? ` title="${esc(tip)}"` : ''}>${label}</button>`).join('')}</span>`;
+function renderForm() {
+  const o = ro(), n = song.tracks.filter((t, ti) => t.out === M.COMPUTER && M.audible(song, ti)).length;
+  if (!n) { renderBar(`<span>Nothing to render: only computer sounds can be rendered (hardware: Print stems in Recent playing).</span> <button class="ghost small" data-render="cancel">OK</button>`); return; }
+  const secOpts = sel => song.song.map((_, si) => `<option value="${si}" ${si === sel ? 'selected' : ''}>${si + 1}. ${esc(secName(si))}</option>`).join('');
+  const whole = renderRange.from === 0 && renderRange.to === song.song.length;
+  const tgt = song.master?.target;
+  renderBar(`<div class="ro-rows">
+    <div class="ro-row"><span class="ro-l">Sections</span>
+      <select data-ro-range="from" title="The first section to render">${secOpts(renderRange.from)}</select> to
+      <select data-ro-range="to" title="The last section to render">${secOpts(renderRange.to - 1)}</select>
+      ${whole ? '<span class="hint">the whole song</span>' : `<button type="button" class="ghost small" data-render="whole">Whole song</button>`}
+      ${loopSec !== null && !(renderRange.from === loopSec && renderRange.to === loopSec + 1) ? `<button type="button" class="ghost small" data-render="looped">⟳ ${esc(secName(loopSec))}</button>` : ''}</div>
+    <div class="ro-row"><span class="ro-l">Files</span>${segOf('stems', o.stems, [[false, 'Mix'], [true, `Mix + stems (${n})`, 'Also one file per computer track, each with its own sends and ducking']])}
+      ${o.stems && song.buses?.length ? segOf('stemsBy', o.stemsBy, [['track', 'A stem per track'], ['bus', 'A stem per bus', 'One file per bus (its tracks together), and one for the tracks on no bus']]) : ''}
+      ${o.stems ? segOf('stemsMaster', o.stems && o.stemsMaster, [[true, 'Stems as heard', 'Each stem through the master effects and the limiter, as in the mix. They won\'t add up to the mix exactly.'], [false, 'Before the master', 'No master effects, limiter or loudness change: added together they are exactly what goes into the master. They may peak over full scale, so all of them are turned down together if needed.']]) : ''}</div>
+    <div class="ro-row"><span class="ro-l">Ending</span>${segOf('ending', o.ending, [['ring', 'Ring out', 'Keep going until the last echo dies away'], ['cut', 'Cut at the end', 'Stop exactly at the end of the last section (a short fade)'], ['loop', 'Loop', 'Exactly as long as the sections, with what rings on after the end added back in at the start: the file repeats seamlessly, like the section looping']])}</div>
+    <div class="ro-row"><span class="ro-l">Format</span>${segOf('format', o.format, [['wav24', 'WAV 24-bit', 'Into your recordings'], ['wav16', 'WAV 16-bit', 'Into your recordings; CD quality, with dither'], ...(m4aOk ? [['m4a', '.m4a', 'Downloaded (AAC 256 kbit/s): small, for a phone or sending']] : [])])}
+      ${segOf('rate', o.rate, [[48000, '48 kHz'], [44100, '44.1 kHz']])}</div>
+    <div class="ro-row"><span class="ro-l">Loudness</span><span class="hint">${tgt == null ? 'as mixed' : `brought to ${fmtDb(tgt, 0)} LUFS`} (set in the Mixer's Output strip)</span></div>
+    <div class="ro-row"><button type="button" class="small" data-render="go">Render</button><button type="button" class="ghost small" data-render="cancel">Cancel</button></div>
+  </div>`);
+}
+$('#render-song').onclick = async () => {
   if (rendering) return;
-  const n = song.tracks.filter((t, ti) => t.out === M.COMPUTER && M.audible(song, ti)).length;
-  renderBar(n ? `<span>Render "${esc(song.name)}" once through its sections:</span>
-    <button class="small" data-render="mix">Mix</button>
-    <button class="small" data-render="stems">Mix + stems (${n} track${n === 1 ? '' : 's'})</button>
-    <button class="ghost small" data-render="cancel">Cancel</button>`
-    : `<span>Nothing to render: only computer sounds can be rendered (hardware: Print stems in Recent playing).</span> <button class="ghost small" data-render="cancel">OK</button>`);
+  if (!$('#render-bar').hidden && $('#render-bar .ro-rows')) { renderBar(''); return; }
+  Object.assign(renderRange, loopSec !== null ? { from: loopSec, to: loopSec + 1 } : { from: 0, to: song.song.length });
+  if (m4aOk === null) m4aOk = await m4aSupported(48000) && await m4aSupported(44100);
+  renderForm();
 };
+$('#render-bar').addEventListener('change', e => {
+  const k = e.target.dataset.roRange;
+  if (!k) return;
+  const v = +e.target.value;
+  if (k === 'from') { renderRange.from = v; renderRange.to = Math.max(renderRange.to, v + 1); } else { renderRange.to = v + 1; renderRange.from = Math.min(renderRange.from, v); }
+  renderForm();
+});
 $('#render-bar').addEventListener('click', async e => {
+  const opt = e.target.closest('[data-ro]');
+  if (opt) {
+    const raw = opt.dataset.v, v = raw === 'true' ? true : raw === 'false' ? false : /^\d+$/.test(raw) ? +raw : raw;
+    prefs.render = { ...ro(), [opt.dataset.ro]: v };
+    savePrefs();
+    renderForm();
+    return;
+  }
   const k = e.target.closest('[data-render]')?.dataset.render;
   if (!k) return;
   if (k === 'cancel') { renderBar(''); return; }
+  if (k === 'whole') { Object.assign(renderRange, { from: 0, to: song.song.length }); renderForm(); return; }
+  if (k === 'looped') { Object.assign(renderRange, { from: loopSec, to: loopSec + 1 }); renderForm(); return; }
+  if (k !== 'go') return;
+  const o = ro();
   rendering = true;
-  const t0 = performance.now(), base = `${stemOf(song.name)} ${stamp(Date.now())}`;
+  const t0 = performance.now(), whole = renderRange.from === 0 && renderRange.to === song.song.length;
+  const part = whole ? '' : renderRange.to - renderRange.from === 1 ? ` ${secName(renderRange.from)}` : ` ${secName(renderRange.from)} to ${secName(renderRange.to - 1)}`;
+  const base = `${stemOf(song.name)}${stemOf(part) ? ` ${stemOf(part)}` : ''} ${stamp(Date.now())}`;
   try {
-    const r = await renderSongAudio(song, { stems: k === 'stems', onProgress: what => renderBar(`<span>Rendering ${esc(what)}…</span>`) });
+    const r = await renderSongAudio(song, { stems: o.stems, stemsBy: song.buses?.length ? o.stemsBy : 'track', stemsMaster: o.stemsMaster, ending: o.ending, sampleRate: o.rate, from: renderRange.from, to: renderRange.to,
+      onProgress: what => renderBar(`<span>Rendering ${esc(what)}…</span>`) });
     renderBar('<span>Saving…</span>');
     const saved = [];
-    const len = r.mix && soundLength(r.mix, r.sampleRate); // stems the mix's length, so they line up
-    const save = async (chans, name) => { saved.push(await storage.save('audio', encodeWav(finishRender(chans, r.sampleRate, len || undefined), r.sampleRate), name)); };
+    // Stems the mix's length, so they line up; a loop exactly its sections, with no fade.
+    const len = r.length ?? (r.mix && soundLength(r.mix, r.sampleRate)) ?? undefined;
+    // Stems before the master may go over full scale: all of them down by the same amount.
+    let stemScale = null;
+    if (o.stems && !o.stemsMaster) {
+      let pk = 0;
+      for (const st of r.stems) for (const d of st.chans) for (const x of d) pk = Math.max(pk, Math.abs(x));
+      stemScale = pk > 0.99 ? 0.99 / pk : 1;
+    }
+    const save = async (chans, name, scale = null) => {
+      const c = finishRender(chans, r.sampleRate, len || undefined, { fade: o.ending !== 'loop', scale });
+      if (o.format === 'm4a') { download(await encodeM4a(c, r.sampleRate), `${name}.m4a`, 'audio/mp4'); saved.push(`${name}.m4a`); }
+      else saved.push(await storage.save('audio', encodeWav(c, r.sampleRate, o.format === 'wav16' ? 16 : 24), name));
+    };
     if (r.mix) await save(r.mix, `${base} (mix)`);
-    for (const st of r.stems) await save(st.chans, `${base} (${stemOf(st.name)})`);
-    soundChannel?.postMessage({ type: 'recordings-changed' });
+    for (const st of r.stems) await save(st.chans, `${base} (${stemOf(st.name)})`, stemScale);
+    if (o.format !== 'm4a') soundChannel?.postMessage({ type: 'recordings-changed' });
     const secs = ((performance.now() - t0) / 1000).toFixed(1);
-    renderBar(`<span>Saved ${saved.length} file${saved.length === 1 ? '' : 's'} to your recordings in the Library (${Math.round(r.seconds)} s of song in ${secs} s).${
+    const lo = r.loud, level = !lo || !Number.isFinite(lo.to) ? ''
+      : ` The mix is ${fmtDb(lo.to)} LUFS, peak ${fmtDb(lo.truePeak)} dBTP${lo.target != null && Math.abs(lo.moved) >= 0.05 ? ` (as mixed ${fmtDb(lo.from)} LUFS: ${lo.moved > 0 ? 'raised' : 'lowered'} ${fmtDb(Math.abs(lo.moved))} dB for the ${fmtDb(lo.target, 0)} target${lo.target - lo.to > 0.5 ? '; the limiter held it back from getting all the way there' : ''})` : ''}.`;
+    const where = o.format === 'm4a' ? 'downloaded' : 'saved to your recordings in the Library';
+    const scaled = stemScale !== null && stemScale < 1 ? ` The stems peaked over full scale, so all of them were turned down ${fmtDb(-20 * Math.log10(stemScale))} dB together.` : '';
+    renderBar(`<span>${saved.length} file${saved.length === 1 ? '' : 's'} ${where} (${Math.round(len ? len / r.sampleRate : r.seconds)} s, made in ${secs} s).${level}${scaled}${
       r.missing.length ? ` Not included (hardware): ${esc(r.missing.join(', '))}; Print stems in Recent playing records those.` : ''}</span>
       <button class="ghost small" data-render="cancel">OK</button>`);
   } catch (err) {
@@ -1369,11 +1788,12 @@ $('#render-bar').addEventListener('click', async e => {
 });
 // Meters: peak level in dB (-48 … 0), about 20 times a second while the mixer is open. (A timer, not
 // animation frames: frames started while this tab's frame was hidden never came.)
-let meterTimer = null;
+let meterTimer = null, meterTick = 0;
 function startMeters() {
   if (meterTimer) return;
   meterTimer = setInterval(() => {
     if (!prefs.mixOpen) { clearInterval(meterTimer); meterTimer = null; return; }
+    if (++meterTick % 2 === 0 && onScreen()) paintOutput();
     if (!mixer || !onScreen()) return; // (no mixer until the first computer note)
     for (const [ti, pk] of mixer.levels()) {
       const i = document.querySelector(`#mixer [data-meter="${ti}"]`);
@@ -1381,6 +1801,10 @@ function startMeters() {
       const db = pk > 0 ? 20 * Math.log10(pk) : -99;
       i.style.width = `${Math.max(0, Math.min(100, (db + 48) / 48 * 100))}%`;
       i.classList.toggle('hot', db > -1);
+    }
+    for (const ti of stripOpen) {
+      const el = document.querySelector(`#mixer [data-squeezed="${ti}"]`), r = mixer.squeezed(ti);
+      if (el) el.textContent = r == null ? '' : `squeezing ${Math.abs(r).toFixed(1)} dB`;
     }
   }, 50);
 }
@@ -1442,17 +1866,12 @@ function renderSong() {
     const cs = prog[b % prog.length].map(c => (c ? c.name : 'N.C.'));
     return `<div class="tl-chord${starts.includes(b) ? ' first' : ''}" style="grid-column:${col(b)}" title="Bar ${b + 1}: ${esc(cs.join(' '))}">${esc(cs.join(' '))}</div>`;
   }).join('') : '';
-  const trackRows = song.tracks.map((t, ti) => tlRowHTML(ti) + song.song.map((x, i) => {
-    const p = x.play[ti], pat = p && t.patterns[p];
-    const f = x.fill?.[ti], open = edSec === i && sel.t === ti && insp === 'track';
-    return `<button class="tl-cell${p ? '' : ' rest'}${f ? ' has-fill' : ''}${open ? ' open' : ''}" data-act="cell" data-sec="${i}" data-t="${ti}" style="grid-column:${col(starts[i])} / span ${x.bars};--c:${COLORS[ti]}"
-      title="${esc(t.name)} in ${esc(x.name || `section ${i + 1}`)}: ${p ? `pattern ${p}` : 'silent'}${f ? `, then fill ${f} in the last bar` : ''}. Click to open it in the editor">${p || f ? cellNotesSVG(ti, i) : ''}<span>${p || '–'}</span>${f ? `<b class="tl-fill" style="left:${((x.bars - 1) / x.bars) * 100}%">${f} fill</b>` : ''}</button>`;
-  }).join('')).join('');
+  const trackRows = song.tracks.map((t, ti) => tlRowHTML(ti) + song.song.map((x, i) => cellHTML(ti, i, col(starts[i]))).join('')).join('');
   const loopBand = loopSec !== null && song.song[loopSec] ? `<div class="tl-loop" style="left:${TL_LABEL + starts[loopSec] * bw}px;width:${song.song[loopSec].bars * bw}px" title="Looping ${esc(secName(loopSec))}"></div>` : '';
   const html = `<div class="timeline-wrap"><div class="timeline" style="grid-template-columns:${TL_LABEL}px repeat(${total}, ${bw}px);--bw:${bw}px">
       <div class="tl-label">Sections</div>${secRow}<div class="tl-label hint">Bar</div>${barRow}${chordRow}${trackRows}${autoHTML(total, bw)}
       ${loopBand}<div class="tl-head" id="tl-head" hidden></div></div></div>
-    <div class="hint tip">Click a track's box to open it in the editor below (– = silent there), or a section's name for its settings. Patterns shorter than their section repeat within it. A bar is ${barWords(song.meter)}${song.song.some(x => x.meter) ? ', or as its section says' : ''}. The song repeats from the top.</div>`;
+    <div class="hint tip">Click a track's box to open it in the editor below (– = silent there), or a section's name for its settings. Patterns shorter than their section repeat within it (⟳ where each pass starts). Drag a box's ends to crop it and its middle to move it, within its section. A bar is ${barWords(song.meter)}${song.song.some(x => x.meter) ? ', or as its section says' : ''}. The song repeats from the top.</div>`;
   // Only when something changed: tracks redraw while playing (page turns), and a redraw would close
   // a menu open in the timeline and reset its scroll.
   if (html !== el._html) {
@@ -1466,6 +1885,32 @@ function renderSong() {
   const dup = $('#tl-dup-sec');
   if (dup) { dup.textContent = `Duplicate “${secName(songSel)}”`; dup.disabled = song.song.length >= M.MAX_SECTIONS; }
   if (insp === 'section') renderInspector();
+}
+
+// A track's box in a section: the part of the section it's heard in (`.tl-box`, its edges dragged
+// to crop it, its middle to move it; M.clipOf), the notes drawn small, a mark (⟳) where the pattern
+// starts again, and the fill in the last bar.
+function cellHTML(ti, i, column) {
+  const t = song.tracks[ti], x = song.song[i], p = x.play[ti], f = x.fill?.[ti], open = edSec === i && sel.t === ti && insp === 'track';
+  const len = x.bars * M.barTicks(M.meterAt(song, i)), c = p ? M.clipOf(x, ti, len) : null, from = c?.from ?? 0, to = c?.to ?? len, shift = c?.shift ?? 0;
+  const pct = v => `${Math.round(v / len * 10000) / 100}%`;
+  const pat = p && t.patterns[p], span = pat && pat.length ? M.spanOf(pat, M.RATES[t.rate]) : 0;
+  let reps = '';
+  if (span && span < to - from) {
+    for (let a = shift + Math.ceil((from - shift) / span) * span; a < to && reps.length < 20000; a += span) if (a > from) reps += `<i class="tl-rep" style="left:${pct(a)}"></i>`;
+  }
+  const where = c ? `, heard from bar ${barPos(from, i)} to ${barPos(to, i)}${shift ? `, its notes moved ${barLen(shift, i)} ${shift > 0 ? 'later' : 'earlier'}` : ''}` : '';
+  return `<button class="tl-cell${p ? ' has-box' : ' rest'}${c ? ' clipped' : ''}${f ? ' has-fill' : ''}${open ? ' open' : ''}" data-act="cell" data-sec="${i}" data-t="${ti}" style="grid-column:${column} / span ${x.bars};--c:${COLORS[ti]}"
+    title="${esc(t.name)} in ${esc(x.name || `section ${i + 1}`)}: ${p ? `pattern ${p}${where}` : 'silent'}${f ? `, then fill ${f} in the last bar` : ''}. Click to open it in the editor${p ? '; drag its ends to crop it, its middle to move it (⌥ = no snapping)' : ''}">${p ? `<div class="tl-box" style="left:${pct(from)};width:${pct(to - from)}"><b class="tl-h l"></b><b class="tl-h r"></b></div>` : ''}${p || f ? cellNotesSVG(ti, i) : ''}${reps}<span style="${p ? `margin-left:${pct(from)}` : ''}">${p || '–'}</span>${f ? `<b class="tl-fill" style="left:${((x.bars - 1) / x.bars) * 100}%">${f} fill</b>` : ''}</button>`;
+}
+// A position in a section (ticks) as a bar number with beats ("3", "2.3"), and a length in words.
+function barPos(tk, si) {
+  const bar = M.barTicks(M.meterAt(song, si)), beat = bar / +M.meterAt(song, si).split('/')[0], b = Math.floor(tk / bar), r = tk - b * bar;
+  return r ? `${b + 1}.${Math.round(r / beat * 100) / 100 + 1}` : `${b + 1}`;
+}
+function barLen(tk, si) {
+  const bar = M.barTicks(M.meterAt(song, si)), beat = bar / +M.meterAt(song, si).split('/')[0], a = Math.abs(tk);
+  return a % bar === 0 ? `${a / bar} bar${a / bar > 1 ? 's' : ''}` : a % beat === 0 ? `${a / beat} beat${a / beat > 1 ? 's' : ''}` : `${a} ticks`;
 }
 
 // A track's row on the timeline: its name and sound (click: open it in the editor; the sound: choose
@@ -1490,13 +1935,13 @@ function tlRowHTML(ti) {
 function cellNotesSVG(ti, si) {
   const t = song.tracks[ti], x = song.song[si], bar = M.barTicks(M.meterAt(song, si)), len = x.bars * bar;
   const f = x.fill?.[ti] && t.patterns[x.fill[ti]], body = f ? len - bar : len, parts = [];
-  const draw = (pat, from, to) => {
+  const draw = (pat, from, to, base = from) => {
     const span = pat && M.spanOf(pat, M.RATES[t.rate]);
     if (!span || !pat.length) return;
     const st = span / pat.length;
     const notes = t.mode === 'pool' ? pat.steps.filter(s => s.i < pat.length).map(s => ({ i: s.i, len: s.len || 1, note: null, off: s.off }))
       : M.rollNotes(pat);
-    for (let k = from; k < to && parts.length < 3000; k += span) {
+    for (let k = base + Math.floor((from - base) / span) * span; k < to && parts.length < 3000; k += span) {
       for (const n of notes) {
         const a = k + (n.i + (n.off || 0)) * st;
         if (a >= to || a < from) continue;
@@ -1504,7 +1949,8 @@ function cellNotesSVG(ti, si) {
       }
     }
   };
-  draw(x.play[ti] && t.patterns[x.play[ti]], 0, body);
+  const c = x.play[ti] ? M.clipOf(x, ti, len) : null;
+  draw(x.play[ti] && t.patterns[x.play[ti]], c ? c.from : 0, Math.min(body, c ? c.to : len), c ? c.shift : 0);
   if (f) draw(f, body, len);
   if (!parts.length) return '';
   const pitched = parts.filter(q => q.note !== null).map(q => q.note);
@@ -1558,11 +2004,29 @@ function edHeadHTML(ti) {
       ${options([['', 'silent'], ...names.map(n => [n, `pattern ${n}`]), ['__new', '+ New pattern'], ...(p ? [['__copy', `+ Copy of ${p}`]] : [])], p || '')}</select></label>
     ${fill ? `<span class="seg-btn" title="This section plays another pattern in its last bar"><button data-act="ed-fill" data-f="0" class="${edFill ? '' : 'on'}"${p ? '' : ' disabled'}>${p ? `Pattern ${p}` : 'silent'}</button><button data-act="ed-fill" data-f="1" class="${edFill ? 'on' : ''}">Fill ${fill}</button></span>` : ''}
     ${others && !edFill ? `<button class="ghost small shared" data-act="ed-own" title="Pattern ${p} also plays in ${esc(others.join(', '))}, so changes here change it there too. Click to give ${esc(secName(si))} its own copy">also in ${esc(others.length > 2 ? `${others.length} sections` : others.join(', '))} · make it this section's own</button>` : ''}
+    ${lengthHTML(ti)}
     <span class="ed-where" id="ed-where">${edWhere()}</span>
     <span class="spacer"></span>
     <label class="field" title="While playing, the editor moves to the section that's playing (and turns long patterns' pages)"><input type="checkbox" data-act="ed-follow"${prefs.follow ? ' checked' : ''}> Follow</label>
     ${edMenusHTML(ti)}
   </div>${takes ? `<div class="ed-takes">${takes}</div>` : ''}`;
+}
+
+// The shown pattern's length, in bars, in the editor's heading (exact steps stay in Pattern ▾).
+// Says when the pattern repeats in the section or is longer than it.
+function lengthHTML(ti) {
+  const t = song.tracks[ti], x = song.song[edSec], p = x && (edFill && x.fill?.[ti] ? x.fill[ti] : x.play[ti]);
+  if (!p || !M.hasPattern(t, p)) return '';
+  const pat = t.patterns[p], spb = M.stepsPerBar(x.meter || song.meter, M.RATES[t.rate]);
+  if (!spb) return '';
+  const secBars = x.bars;
+  const bars = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, secBars].filter((n, k, a) => a.indexOf(n) === k && n * spb <= M.MAX_STEPS).sort((a, b) => a - b);
+  const list = bars.map(n => [n * spb, `${n} bar${n > 1 ? 's' : ''}${n === secBars ? ' (the section)' : ''}`]);
+  if (pat.length % spb) list.push([pat.length, `${pat.length} steps`]);
+  const patBars = pat.length / spb, note = edFill ? ''
+    : patBars < secBars ? `<span class="dim" title="A pattern shorter than its section starts again until the section ends">plays ${Number.isInteger(secBars / patBars) ? `${secBars / patBars}×` : 'again and again'}</span>`
+    : patBars > secBars ? `<span class="warn-text" title="The section ends before the pattern does, so its last part isn't heard here. Make the pattern shorter, or the section longer (click its name on the timeline).">longer than the section: only ${secBars} bar${secBars > 1 ? 's' : ''} heard</span>` : '';
+  return `<label class="field" title="How long pattern ${p} is (Pattern ▾ has the exact number of steps)">Length <select data-act="len">${options(list, pat.length)}</select></label>${note}`;
 }
 
 // The panel's section part: the section picked on the timeline (songSel). Inside #insp-sec, which
@@ -1620,7 +2084,8 @@ function renderInspector() {
 const AUTO_H = 44;
 const autoPick = { ti: 0, target: 'filter', cc: 1 }; // what + Lane adds
 const autoName = l => (l.target === 'cc' ? `CC ${l.cc}` : M.AUTO_TARGETS[l.target]);
-const autoText = (l, v) => (l.target === 'filter' ? `${Math.round(60 * (20000 / 60) ** v)} Hz` : l.target === 'level' ? `${Math.round(v * 100)}%` : String(Math.round(v * 127)));
+const autoText = (l, v) => (l.target === 'filter' ? `${Math.round(60 * (20000 / 60) ** v)} Hz` : l.target === 'pan' ? panText(v * 2 - 1)
+  : ['level', 'reverb', 'delay'].includes(l.target) ? `${Math.round(v * 100)}%` : String(Math.round(v * 127)));
 function autoHTML(total, bw) {
   const w = total * bw, rows = (song.auto || []).map((l, k) => {
     const t = song.tracks[l.ti], y = v => (1 - v) * (AUTO_H - 8) + 4, pts = l.points;
@@ -1637,10 +2102,10 @@ function autoHTML(total, bw) {
   const at = Math.min(song.tracks.length - 1, Math.max(0, autoPick.ti));
   return `${rows}<div class="tl-label">Automation</div><div class="auto-add" style="grid-column:2 / -1">
     <select data-act="auto-ti">${song.tracks.map((t, ti) => `<option value="${ti}" ${ti === at ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select>
-    <select data-act="auto-target">${Object.entries(M.AUTO_TARGETS).filter(([k]) => k !== 'cc' || hw(at)).map(([k, l]) => `<option value="${k}" ${k === autoPick.target ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    <select data-act="auto-target">${Object.entries(M.AUTO_TARGETS).filter(([k]) => M.autoTargetOk(song.tracks[at], k)).map(([k, l]) => `<option value="${k}" ${k === autoPick.target ? 'selected' : ''}>${l}</option>`).join('')}</select>
     ${hw(at) && autoPick.target === 'cc' ? `<label class="field">CC <input type="number" data-act="auto-cc" min="1" max="119" value="${autoPick.cc}"></label>` : ''}
     <button class="small" data-act="auto-add" ${(song.auto || []).length >= M.MAX_AUTO ? 'disabled' : ''}>+ Lane</button>
-    <span class="hint tip">Level rides the track's level; Filter sweeps a low-pass from closed to open (hardware: CC 7, CC 74).</span></div>`;
+    <span class="hint tip">Level rides the track's level; Filter sweeps a low-pass from closed to open; Pan moves it left to right (hardware: CC 7, CC 74, CC 10). Reverb and delay sends are for computer sounds.</span></div>`;
 }
 // Lights the playing section and moves the playhead (also called on every bar).
 function paintSong() {
@@ -1765,7 +2230,7 @@ function trackHTML(ti) {
   if (x) {
     const fill = x.fill?.[ti], p = edFill && fill ? fill : x.play[ti];
     if (edFill && !fill) edFill = false;
-    if (p && M.hasPattern(t, p)) { if (v.pat !== p) { v.pat = p; v.page = 0; } } else silent = true;
+    if (p && M.hasPattern(t, p)) { if (v.pat !== p) { v.pat = p; v.page = 0; v.fitRows = null; if (!v.rows) v.rollTop = null; } } else silent = true;
   }
   return `<section class="track selected${muted ? ' muted' : ''}${armed === ti ? ' armed' : ''}" id="trk-${ti}" data-t="${ti}">
     ${edHeadHTML(ti)}
@@ -1817,7 +2282,6 @@ function trackMenuHTML(ti) {
       <label class="field">Out <select data-act="out" class="${missing ? 'missing' : ''}">${options(outList, t.out)}</select></label>
       ${t.out === M.COMPUTER
         ? `<button class="sound-btn-pick" data-act="pick-sound" title="An Ostinato Synth sound, or a simple test voice">${icon('keys')} ${esc(t.inst ? t.inst.name : `${t.voice} (test voice)`)} ▾</button>`
-        + (t.inst ? `<button class="ghost small" data-act="edit-sound" title="Edit this track's sound in Sounds: the track plays your changes as you make them">✎ Edit</button>` : '')
         : `<label class="field">Ch <select data-act="ch">${options(Array.from({ length: 16 }, (_, c) => [c + 1, c + 1]), t.ch)}</select></label>`}
       ${isXLOut(t.out) ? `<button class="ghost sound-btn${liveSound === ti ? ' live' : ''}" data-act="sound" title="${t.sound
           ? 'This track\'s XL sound, sent to the XL when playback starts. Click to send it now and edit it in the microKORG XL editor; your edits there are remembered.'
@@ -1845,7 +2309,7 @@ function patMenuHTML(ti) {
   const t = song.tracks[ti], v = views[ti], pat = viewPattern(ti), shared = boxShared(ti, edSec);
   return `<div class="ed-menu pat-menu" role="menu" aria-label="Pattern ${v.pat}">
     <div class="insp-group"><h4>Pattern ${v.pat}${shared ? ` <span class="dim">(also plays in ${esc(shared.join(', '))})</span>` : ''}</h4>
-      <label class="field" title="Any length from 1 to ${M.MAX_STEPS} steps${M.stepsPerBar(song.meter, M.RATES[t.rate]) ? ` (one bar of ${song.meter} = ${M.stepsPerBar(song.meter, M.RATES[t.rate])})` : ''}">Length <input type="number" data-act="len" min="1" max="${M.MAX_STEPS}" value="${pat.length}"> steps</label>
+      <label class="field" title="Any length from 1 to ${M.MAX_STEPS} steps${M.stepsPerBar(song.meter, M.RATES[t.rate]) ? ` (one bar of ${song.meter} = ${M.stepsPerBar(song.meter, M.RATES[t.rate])})` : ''}">Exact length <input type="number" data-act="len" min="1" max="${M.MAX_STEPS}" value="${pat.length}"> steps</label>
       <label class="field${pat.beats ? ' fit-on' : ''}" title="Spread the steps evenly over this many beats instead of one ${t.rate} each: 5 steps in 4 beats plays five against the other tracks' four (a polyrhythm); 3 in 2 is a triplet feel">Fit <select data-act="fit">
         <option value="">off</option>${Array.from({ length: 16 }, (_, k) => k + 1).map(b => `<option value="${b}"${pat.beats === b ? ' selected' : ''}>in ${b} beat${b > 1 ? 's' : ''}</option>`).join('')}</select></label>
     </div>
@@ -2077,8 +2541,7 @@ function lanesHTML(ti) {
       return `<div class="${cls}${off ? ' shifted' : ''}" data-act="lane" data-n="${note}" data-s="${i}"${off ? ` style="--off:${off}"` : ''}${tip ? ` title="${tip}"` : ''}>${on && s.rat ? s.rat : ''}${offMark(off)}</div>`;
     }).join('')).join('');
   const shown = lanesOf(ti);
-  const pager = pagerHTML(ti);
-  return `${pager}<div class="lanes" style="grid-template-columns:114px repeat(${PS}, minmax(${PS > 16 ? 12 : 20}px, 1fr))">${numbers}${rows}</div>
+  return `${gridBarHTML(ti)}<div class="lanes" style="grid-template-columns:114px repeat(${PS}, minmax(${PS > 16 ? 12 : 20}px, 1fr))">${numbers}${rows}</div>
     <div class="lane-tools">
       <select data-act="lane-add">${options([['', '+ Add a drum…'], ...KIT.filter(([k]) => !shown.includes(k))], '')}</select>
       ${M.hasOffsets(pat) ? `<button class="small" data-act="quantize" title="Put every hit of this pattern back on the grid (clears the timing offsets)">Quantize timing</button>` : ''}
@@ -2129,8 +2592,7 @@ function gridHTML(ti) {
         <div class="handle" title="Drag to hold the note longer or shorter"></div>` : ''}
     </div>`;
   }
-  const pager = pagerHTML(ti);
-  return `${pager}<div class="steps${PS > 16 ? ' dense' : ''}" style="grid-template-columns:repeat(${PS}, minmax(${PS > 16 ? 18 : 30}px, 1fr))">${cells}${blocks}</div>`;
+  return `${gridBarHTML(ti)}<div class="steps${PS > 16 ? ' dense' : ''}" style="grid-template-columns:repeat(${PS}, minmax(${PS > 16 ? 18 : 30}px, 1fr))">${cells}${blocks}</div>`;
 }
 
 // ---- the piano roll (melodic Steps tracks) ----
@@ -2138,46 +2600,59 @@ function gridHTML(ti) {
 // Click empty space to add a note (drag to draw its length), drag a note to move it, drag its right
 // edge to change its length, right-click or ⌥-click to remove it; the lane below sets velocity.
 // With a note selected: ↑ ↓ move it a semitone (⇧ an octave), ← → a step, Delete removes it.
-const ROLL_ROWS = 25;
+// Rows: the zoom you chose (`v.rows`), else fitted once to the pattern's notes (`v.fitRows`, made
+// again when another pattern is shown or Fit is pressed), 25 at least. Row height follows, so the
+// roll stays about the same height (ROLL_PX).
+const ROLL_MIN = 12, ROLL_MAX = 88, ROLL_PX = 420;
 const hasRoll = ti => { const t = song.tracks[ti]; return t.mode === 'steps' && !isDrums(t); };
-function rollTop(ti) {
+const rollSpan = ti => { const ns = M.rollNotes(viewPattern(ti)).map(x => x.note); return ns.length ? [Math.min(...ns), Math.max(...ns)] : null; };
+function rollRows(ti) {
   const v = views[ti];
+  if (v.rows) return v.rows;
+  if (!v.fitRows) { const r = rollSpan(ti); v.fitRows = Math.max(25, Math.min(61, r ? r[1] - r[0] + 9 : 25)); }
+  return v.fitRows;
+}
+const rollRowPx = ti => Math.max(6, Math.min(24, Math.round(ROLL_PX / rollRows(ti))));
+function rollTop(ti) {
+  const v = views[ti], R = rollRows(ti);
   if (v.rollTop === null) {
-    const ns = M.rollNotes(viewPattern(ti)).map(x => x.note), mid = ns.length ? Math.round((Math.min(...ns) + Math.max(...ns)) / 2) : v.lastNote || 60;
-    v.rollTop = Math.max(ROLL_ROWS - 1, Math.min(127, mid + 12));
+    const r = rollSpan(ti), mid = r ? Math.round((r[0] + r[1]) / 2) : v.lastNote || 60;
+    v.rollTop = Math.max(R - 1, Math.min(127, mid + Math.floor(R / 2)));
   }
-  return v.rollTop;
+  return Math.max(R - 1, v.rollTop);
 }
 function rollHTML(ti) {
   const v = views[ti], pat = viewPattern(ti), PS = pageSize(ti), n = pages(ti), start = v.page * PS, end = start + PS;
-  const top = rollTop(ti), bottom = top - ROLL_ROWS + 1, notes = M.rollNotes(pat);
-  const rows = Array.from({ length: ROLL_ROWS }, (_, k) => top - k), black = m => [1, 3, 6, 8, 10].includes(m % 12);
+  const R = rollRows(ti), rh = rollRowPx(ti), top = rollTop(ti), bottom = top - R + 1, notes = M.rollNotes(pat);
+  const rows = Array.from({ length: R }, (_, k) => top - k), black = m => [1, 3, 6, 8, 10].includes(m % 12);
   const above = notes.filter(x => x.note > top).length, below = notes.filter(x => x.note < bottom).length;
   const pct = x => `${(x / PS) * 100}%`, isSel = x => v.rollSel && v.rollSel.i === x.i && v.rollSel.note === x.note;
   const shown = notes.filter(x => x.i < end && x.i + x.len > start && x.note <= top && x.note >= bottom);
   const keys = rows.map(m => `<div class="rk${black(m) ? ' b' : ''}${M.inScale(m, song.scale) ? '' : ' out'}" data-act="roll-key" data-n="${m}" title="${M.noteName(m)}: click to hear it">${m % 12 === 0 || !black(m) && m === top ? M.noteName(m) : ''}</div>`).join('');
-  const lanes = rows.map((m, k) => `<div class="rrow${black(m) ? ' b' : ''}${M.inScale(m, song.scale) ? '' : ' out'}${m % 12 === 0 ? ' c' : ''}" style="top:${(k / ROLL_ROWS) * 100}%"></div>`).join('');
+  const lanes = rows.map((m, k) => `<div class="rrow${black(m) ? ' b' : ''}${M.inScale(m, song.scale) ? '' : ' out'}${m % 12 === 0 ? ' c' : ''}" style="top:${(k / R) * 100}%"></div>`).join('');
   const t = song.tracks[ti], rt = M.RATES[t.rate], perBar = M.stepsPerBar(song.meter, rt) || 0;
   const perBeat = Number.isInteger((song.meter.endsWith('/8') ? 48 : 96) / rt) ? (song.meter.endsWith('/8') ? 48 : 96) / rt : 0;
   const lineOf = i => (perBar && i % perBar === 0 ? ' rbar' : perBeat && i % perBeat === 0 ? ' rbeat' : '');
-  const ruler = Array.from({ length: PS }, (_, k) => start + k).filter(i => lineOf(i)).map(i =>
-    `<span class="${lineOf(i).trim()}" style="left:${pct(i - start)}">${lineOf(i) === ' rbar' ? Math.floor(i / perBar) + 1 : perBar ? `${Math.floor(i / perBar) + 1}.${Math.floor((i % perBar) / perBeat) + 1}` : ''}</span>`).join('');
+  // Labels only where there's room: beats while up to 24 are shown, bars every 2nd or 4th when many.
+  const beatLabels = perBeat && PS / perBeat <= 24, barEvery = perBar ? (PS / perBar > 32 ? 4 : PS / perBar > 16 ? 2 : 1) : 1;
+  const label = i => (lineOf(i) === ' rbar' ? (Math.floor(i / perBar) % barEvery ? '' : Math.floor(i / perBar) + 1) : perBar && beatLabels ? `${Math.floor(i / perBar) + 1}.${Math.floor((i % perBar) / perBeat) + 1}` : '');
+  const ruler = Array.from({ length: PS }, (_, k) => start + k).filter(i => lineOf(i) && (lineOf(i) === ' rbar' || beatLabels)).map(i =>
+    `<span class="${lineOf(i).trim()}" style="left:${pct(i - start)}">${label(i)}</span>`).join('');
   const cols = Array.from({ length: PS }, (_, k) => start + k).map((i, k) => `<div class="rcol${lineOf(i)}${i >= pat.length ? ' beyond' : ''}${sel.open && sel.t === ti && sel.i === i ? ' cursor' : ''}" data-s="${i}" style="left:${pct(k)};width:${pct(1)}"></div>`).join('');
   const blocks = shown.map(x => {
     const a = Math.max(x.i, start), b = Math.min(x.i + x.len, end, pat.length);
     return `<div class="rn${isSel(x) ? ' sel' : ''}${x.i < start ? ' cont' : ''}" data-i="${x.i}" data-n="${x.note}" title="${M.noteName(x.note)}, step ${x.i + 1}, ${x.len} step${x.len > 1 ? 's' : ''}, velocity ${x.vel}"
-      style="left:${pct(a - start)};width:${pct(b - a)};top:${((top - x.note) / ROLL_ROWS) * 100}%;height:${100 / ROLL_ROWS}%;--v:${Math.round(45 + 55 * x.vel / 127)}%">${b - a >= 2 ? `<span>${M.noteName(x.note)}</span>` : ''}${x.i + x.len <= end ? '<i class="rh"></i>' : ''}</div>`;
+      style="left:${pct(a - start)};width:${pct(b - a)};top:${((top - x.note) / R) * 100}%;height:${100 / R}%;--v:${Math.round(45 + 55 * x.vel / 127)}%">${b - a >= 2 && rh >= 12 && PS <= 64 ? `<span>${M.noteName(x.note)}</span>` : ''}${x.i + x.len <= end ? '<i class="rh"></i>' : ''}</div>`;
   }).join('');
   const vels = notes.filter(x => x.i >= start && x.i < end).sort((a, b) => isSel(a) - isSel(b)).map(x =>
     `<div class="rv${isSel(x) ? ' sel' : ''}" style="left:${pct(x.i - start)};width:${pct(1)};height:${(x.vel / 127) * 100}%"><i></i></div>`).join('');
-  const pager = pagerHTML(ti);
-  return `${pager}<div class="piano-roll" style="--c:${COLORS[ti]}">
-    <div class="roll-side"><button class="ghost small" data-act="roll-scroll" data-d="12" title="Show higher notes (or ⌥-scroll over the roll)">▲${above ? ` ${above}` : ''}</button>
-      <div class="roll-keys" style="--rows:${ROLL_ROWS}">${keys}</div>
-      <button class="ghost small" data-act="roll-scroll" data-d="-12" title="Show lower notes">▼${below ? ` ${below}` : ''}</button></div>
+  return `${gridBarHTML(ti)}<div class="piano-roll${rh < 11 ? ' tight' : ''}" style="--c:${COLORS[ti]};--rh:${rh}px">
+    <div class="roll-side"><button class="ghost small" data-act="roll-scroll" data-d="${Math.max(6, Math.round(R / 2))}" title="Show higher notes (or ⌥-scroll over the roll)">▲${above ? ` ${above}` : ''}</button>
+      <div class="roll-keys" style="--rows:${R}">${keys}</div>
+      <button class="ghost small" data-act="roll-scroll" data-d="-${Math.max(6, Math.round(R / 2))}" title="Show lower notes">▼${below ? ` ${below}` : ''}</button></div>
     <div class="roll-main">
       <div class="roll-ruler" aria-hidden="true">${ruler}</div>
-      <div class="roll-grid" style="--rows:${ROLL_ROWS}">${lanes}${cols}${blocks}</div>
+      <div class="roll-grid" style="--rows:${R}">${lanes}${cols}${blocks}</div>
       <div class="roll-vel" title="Velocity: drag up or down on a note's bar (the selected note, or every note starting there)">${vels}</div>
     </div>
   </div>
@@ -2190,8 +2665,8 @@ onTracks('pointerdown', e => {
   const grid = e.target.closest('.roll-grid');
   if (!grid || e.button !== 0) return;
   e.preventDefault();
-  const ti = +trackEl(e).dataset.t, v = views[ti], pat = viewPattern(ti), PS = pageSize(ti), start = v.page * PS, top = rollTop(ti);
-  const r = grid.getBoundingClientRect(), at = ev => ({ col: Math.floor((ev.clientX - r.left) / (r.width / PS)), row: Math.floor((ev.clientY - r.top) / (r.height / ROLL_ROWS)) });
+  const ti = +trackEl(e).dataset.t, v = views[ti], pat = viewPattern(ti), PS = pageSize(ti), start = v.page * PS, top = rollTop(ti), R = rollRows(ti);
+  const r = grid.getBoundingClientRect(), at = ev => ({ col: Math.floor((ev.clientX - r.left) / (r.width / PS)), row: Math.floor((ev.clientY - r.top) / (r.height / R)) });
   const notes = M.rollNotes(pat), el = e.target.closest('.rn'), p0 = at(e);
   let target = el && notes.find(x => x.i === +el.dataset.i && x.note === +el.dataset.n), mode = target ? (e.target.classList.contains('rh') ? 'resize' : 'move') : 'draw';
   if (target && e.altKey) { notes.splice(notes.indexOf(target), 1); M.setRollNotes(pat, notes); v.rollSel = null; rollCommit(ti); return; }
@@ -2265,12 +2740,20 @@ onTracks('pointerdown', e => {
   addEventListener('pointerup', up);
 });
 onTracks('wheel', e => {
-  // Only with ⌥: a plain scroll over the roll scrolls the page (it used to be caught here).
-  const grid = e.altKey && e.target.closest('.roll-grid, .roll-keys');
-  if (!grid || Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
+  // Only with ⌥ (move up and down) or ⌘/Ctrl (zoom across; a trackpad pinch comes as Ctrl): a plain
+  // scroll over the roll scrolls the page (it used to be caught here).
+  const over = (e.altKey || e.metaKey || e.ctrlKey) && e.target.closest('.roll-grid, .roll-keys, .roll-ruler');
+  if (!over || Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
   e.preventDefault();
   const ti = +trackEl(e).dataset.t, v = views[ti];
-  v.rollTop = Math.max(ROLL_ROWS - 1, Math.min(127, rollTop(ti) + (e.deltaY < 0 ? 2 : -2)));
+  if (e.metaKey || e.ctrlKey) {
+    v.zoomAcc = (v.zoomAcc || 0) + e.deltaY;
+    if (Math.abs(v.zoomAcc) < 40) return;
+    zoomX(ti, v.zoomAcc < 0 ? 1 : -1);
+    v.zoomAcc = 0;
+    return;
+  }
+  v.rollTop = Math.max(rollRows(ti) - 1, Math.min(127, rollTop(ti) + (e.deltaY < 0 ? 2 : -2)));
   refreshGrid(ti);
 }, { passive: false });
 onTracks('change', e => {
@@ -2293,7 +2776,8 @@ function rollKeys(e, ti) {
     v.rollSel = { i, note };
     sel.i = i;
     if (d[1]) preview(ti, note);
-    if (note > rollTop(ti) || note < rollTop(ti) - ROLL_ROWS + 1) v.rollTop = Math.max(ROLL_ROWS - 1, Math.min(127, note + 6));
+    if (note > rollTop(ti) || note < rollTop(ti) - rollRows(ti) + 1) v.rollTop = Math.max(rollRows(ti) - 1, Math.min(127, note + Math.floor(rollRows(ti) / 4)));
+    if (i < v.page * pageSize(ti) || i >= (v.page + 1) * pageSize(ti)) v.page = Math.floor(i / pageSize(ti));
   } else return false;
   e.preventDefault();
   M.setRollNotes(pat, notes);
@@ -3169,8 +3653,8 @@ function onRecorderMessage(m) {
 // ---------------------------------------------------------------------------------------------
 // Files to download
 
-function download(bytes, name) {
-  const url = URL.createObjectURL(new Blob([bytes], { type: 'audio/midi' }));
+function download(bytes, name, type = 'audio/midi') {
+  const url = URL.createObjectURL(new Blob([bytes], { type }));
   const a = Object.assign(document.createElement('a'), { href: url, download: name });
   document.body.append(a);
   a.click();
@@ -3290,7 +3774,10 @@ onTracks('click', e => {
     case 'clear': clearBox(ti, edSec); break;
     case 'mode': if (t.mode !== el.dataset.m) edit(ti, () => { t.mode = el.dataset.m; }); break;
     case 'roll-key': preview(ti, +el.dataset.n); break;
-    case 'roll-scroll': v.rollTop = Math.max(ROLL_ROWS - 1, Math.min(127, rollTop(ti) + +el.dataset.d)); refreshGrid(ti); break;
+    case 'roll-scroll': v.rollTop = Math.max(rollRows(ti) - 1, Math.min(127, rollTop(ti) + +el.dataset.d)); refreshGrid(ti); break;
+    case 'zoom-x': zoomX(ti, +el.dataset.d); break;
+    case 'zoom-y': zoomY(ti, +el.dataset.d); break;
+    case 'zoom-fit': zoomFit(ti); break;
     case 'mute': edit(ti, () => { t.mute = !t.mute; }); break;
     case 'fx-off': if (t.fx) { edit(ti, () => { if (t.fx.off) delete t.fx.off; else t.fx.off = true; }); renderMixer(); } break;
     case 'arm': toggleArm(ti); break;
@@ -3455,7 +3942,7 @@ onTracks('input', e => {
 
 onTracks('change', e => {
   const el = e.target, tEl = trackEl(e);
-  if (!tEl) return;
+  if (!tEl || !el.dataset.act || !/^\d+$/.test(tEl.dataset.t)) return; // (the Mixer's menus have their own handlers)
   const ti = +tEl.dataset.t, t = song.tracks[ti], v = views[ti], pat = viewPattern(ti);
   switch (el.dataset.act) {
     case 'name': t.name = el.value.trim().slice(0, 24) || `Track ${ti + 1}`; changed(); renderSong(); renderTrack(ti); break;
@@ -3466,7 +3953,8 @@ onTracks('change', e => {
       let p = el.value || null;
       if (p === '__new') {
         const unused = n => { const u = M.patternUses(song, ti, n); return !u.sections.length && !u.fills.length && !t.patterns[n].steps.length && !t.patterns[n].loops; };
-        p = M.patternNames(t).find(unused) || M.addPattern(t, { length: pat.length });
+        p = M.patternNames(t).find(unused) || M.addPattern(t, { length: secSteps(ti) || pat.length });
+        if (!t.patterns[p].steps.length && secSteps(ti)) t.patterns[p].length = secSteps(ti);
       } else if (p === '__copy') p = M.addPattern(t, { copy: t.patterns[x.play[ti]] });
       if (p === undefined || p === '__new' || p === '__copy') p = null;
       if (el.value && !p) { toast(`A track has at most ${M.MAX_PATTERNS} patterns.`); renderTrack(ti); break; }
@@ -3616,6 +4104,69 @@ onTracks('pointerdown', e => {
   addEventListener('pointerup', up);
 });
 
+// Boxes on the timeline: drag an end to crop (the notes stay where they are in time), the middle to
+// move the box and its notes; both stay inside the section. Snaps to the Snap menu's grid (⌥ = none);
+// one undo step per drag. While the section plays, the engine takes the change at once.
+let boxDragged = false;
+const SNAPS = { bar: 'bar', beat: 'beat', '1/16': '1/16', off: 'off' };
+function snapTicks(si) {
+  const m = M.meterAt(song, si), bar = M.barTicks(m);
+  return { bar, beat: bar / +m.split('/')[0], '1/16': 24, off: 1 }[prefs.snap || 'beat'] || 1;
+}
+function clipToEngine(si, ti) {
+  const ts = engine.tracks?.[ti];
+  if (!engine.playing || engine.mode !== 'song' || engine.section !== si || !ts || engine.secStart === undefined) return;
+  const x = song.song[si], p = x.play[ti];
+  if (!p || ts.pattern !== p || (ts.clip === null && x.fill?.[ti] && engine.secBar === x.bars - 1)) return;
+  const c = M.clipOf(x, ti, x.bars * M.barTicks(M.meterAt(song, si))) || { from: 0, to: Infinity, shift: 0 };
+  const moved = (ts.clip?.shift ?? 0) !== c.shift;
+  ts.clip = { ...c, at: engine.secStart };
+  if (moved) engine.place(song, ti, ts, ts.next, engine.secStart + c.shift);
+}
+onSong('pointerdown', e => {
+  const box = e.button === 0 && e.target.closest('#song .tl-box');
+  if (!box) return;
+  const cell = box.closest('.tl-cell'), ti = +cell.dataset.t, si = +cell.dataset.sec, x = song.song[si];
+  const len = x.bars * M.barTicks(M.meterAt(song, si)), w = cell.getBoundingClientRect().width, tpx = len / w;
+  const c0 = M.clipOf(x, ti, len) || { from: 0, to: len, shift: 0 };
+  const mode = e.target.closest('.tl-h.l') ? 'l' : e.target.closest('.tl-h.r') ? 'r' : 'move', x0 = e.clientX;
+  let dragging = false;
+  const move = ev => {
+    const dx = ev.clientX - x0;
+    if (!dragging && Math.abs(dx) < 4) return;
+    dragging = true;
+    const unit = ev.altKey ? 1 : snapTicks(si), snap = v => Math.round(v / unit) * unit, d = dx * tpx, min = Math.min(unit, len);
+    let c;
+    if (mode === 'l') c = { ...c0, from: Math.max(0, Math.min(c0.to - min, snap(c0.from + d))) };
+    else if (mode === 'r') c = { ...c0, to: Math.min(len, Math.max(c0.from + min, snap(c0.to + d))) };
+    else {
+      // Moved past the section's edge, the part outside is cropped off (a box filling its section
+      // can still be moved later or earlier).
+      const dd = Math.max(min - c0.to, Math.min(len - min - c0.from, snap(d)));
+      c = { from: Math.max(0, c0.from + dd), to: Math.min(len, c0.to + dd), shift: c0.shift + dd };
+    }
+    M.setClip(song, si, ti, c);
+    const el = document.querySelector(`#song .tl-cell[data-sec="${si}"][data-t="${ti}"]`);
+    if (el) el.outerHTML = cellHTML(ti, si, el.style.gridColumnStart || el.style.gridColumn.split('/')[0].trim());
+    clipToEngine(si, ti);
+  };
+  const up = () => {
+    removeEventListener('pointermove', move);
+    removeEventListener('pointerup', up);
+    if (!dragging) return;
+    boxDragged = true;
+    setTimeout(() => { boxDragged = false; }, 0); // the click comes straight after, if at all
+    changed();
+    edSec = si; songSel = si;
+    renderSong();
+    if (sel.t === ti) renderTrack(ti);
+  };
+  addEventListener('pointermove', move);
+  addEventListener('pointerup', up);
+});
+$('#tl-snap').value = prefs.snap || 'beat';
+$('#tl-snap').onchange = e => { prefs.snap = e.target.value; savePrefs(); };
+
 // Song grid
 onSong('click', e => {
   const el = e.target.closest('[data-act]');
@@ -3623,6 +4174,7 @@ onSong('click', e => {
   const i = +el.dataset.sec, n = song.song.length;
   switch (el.dataset.act) {
     case 'cell': case 'tl-track': {
+      if (el.dataset.act === 'cell' && boxDragged) { boxDragged = false; return; } // the end of a drag
       // A box opens that track in that section in the editor; a track's name opens it in the section
       // already open.
       const ti = +el.dataset.t;
@@ -3652,7 +4204,7 @@ onSong('click', e => {
     case 'sec-play': playFrom(songSel); return;
     case 'sec-loop': toggleLoop(songSel); return;
     case 'auto-add': {
-      const t = song.tracks[autoPick.ti], target = autoPick.target === 'cc' && t.out === M.COMPUTER ? 'filter' : autoPick.target;
+      const t = song.tracks[autoPick.ti], target = M.autoTargetOk(t, autoPick.target) ? autoPick.target : 'filter';
       const lane = { ti: autoPick.ti, target, ...(target === 'cc' ? { cc: autoPick.cc } : {}), points: [] };
       song.auto ||= [];
       if (song.auto.some(l => l.ti === lane.ti && l.target === lane.target && l.cc === lane.cc)) { toast(`${t.name} already has a ${autoName(lane)} lane.`); return; }
@@ -3758,14 +4310,22 @@ onSong('keydown', e => { if (e.target.dataset.act === 'sec-name' && e.key === 'E
 let songResize = null; // bar widths follow the window
 addEventListener('resize', () => { clearTimeout(songResize); songResize = setTimeout(renderSong, 150); });
 // + Add track: pick what it's for (STARTER_TRACKS in putclip.js).
+// Steps in the editor's section at track ti's rate (0 when a bar isn't whole steps).
+function secSteps(ti, si = edSec) {
+  const x = song.song[si], spb = M.stepsPerBar(x?.meter || song.meter, M.RATES[song.tracks[ti].rate]);
+  return x && spb ? Math.min(M.MAX_STEPS, x.bars * spb) : 0;
+}
 function addTrackOf(role) {
   const s = STARTER_TRACKS[role], t = addStarterTrack(song, role);
   if (!t) { toast(`Up to ${M.MAX_TRACKS} tracks.`); return; }
   syncViews();
-  sel = { t: song.tracks.length - 1, i: 0, open: false };
+  // Its patterns as long as the section in the editor, so what you see is what plays there.
+  const ti = song.tracks.length - 1, len = secSteps(ti);
+  if (len) for (const n of M.patternNames(t)) t.patterns[n].length = len;
+  sel = { t: ti, i: 0, open: false };
   changed();
   renderSong(); renderTracks();
-  toast(`Added ${t.name}, playing ${s.sound} on the computer. It's open in the editor.`);
+  toast(`Added ${t.name}, playing ${s.sound} on the computer${len ? `, ${song.song[edSec].bars} bar${song.song[edSec].bars > 1 ? 's' : ''} long like ${secName(edSec)}` : ''}. It's open in the editor.`);
 }
 $('#add-track-menu').innerHTML = Object.entries(STARTER_TRACKS).map(([role, s]) =>
   `<button role="menuitem" data-role="${role}"><b>${esc(M.ROLES[role])}</b><span>${esc(s.blurb)} · starts with ${esc(s.sound)}</span></button>`).join('');
@@ -4186,6 +4746,7 @@ $('#song').addEventListener('contextmenu', e => {
       { label: clipboard ? `Paste ${clipFrom}` : 'Paste', key: '⌘V', disabled: !clipboard, run: () => pasteBox(ti, si) },
       shared && { label: `Make it this section's own (it's shared with ${shared.length > 2 ? `${shared.length} sections` : shared.join(', ')})`, run: () => ownBox(ti, si) },
       p && { label: 'Clear the notes', run: () => clearBox(ti, si) },
+      x.clip?.[ti] && { label: 'The whole section again (uncrop)', run: () => { M.setClip(song, si, ti, null); clipToEngine(si, ti); changed(); renderSong(); } },
       '-',
       { label: 'Duplicate section', key: '⌘D', run: () => dupSection(si) },
       { label: 'New empty section after', key: '⇧⌘D', run: () => addSection(si) },

@@ -323,6 +323,24 @@ const snd = name => ({ kind: 'lab', name, patch: { name } });
   assert.ok(tight);
   assert.deepEqual(back.tracks[0].patterns[back.song[0].play[0]].steps.map(x => x.off), [undefined, undefined, undefined, undefined]);
 }
+// A section's set loop length (the Jam view's Length): exact, never grown, kept by + Section and a round trip.
+{
+  const L = await import('../js/seq/loops.js'), M = await import('../js/seq/model.js');
+  const n = (pos, note) => ({ pos, len: 20, note, vel: 100 });
+  const song = M.newSong();
+  song.tracks = [M.newTrack(0, { name: 'Bass', role: 'bass' })];
+  song.song = [{ bars: 4, play: [null], fit: true }];
+  L.setLoopLength(song, 0, 2);
+  assert.deepEqual([song.song[0].bars, song.song[0].fixed, song.song[0].fit], [2, true, undefined]);
+  const r = L.addLoop(song, 0, 0, { offset: 0, length: BAR * 4, notes: [n(0, 36)] });
+  assert.equal(r.grew, 0);
+  assert.equal(song.song[0].bars, 2, 'a set length never grows');
+  const si = L.newSectionFrom(song, 0);
+  assert.deepEqual([song.song[si].bars, song.song[si].fixed, song.song[si].fit], [2, true, undefined], '+ Section keeps it');
+  assert.equal(M.normalizeSong(JSON.parse(JSON.stringify(song))).song[0].fixed, true);
+  L.setLoopLength(song, 0, 0);
+  assert.deepEqual([song.song[0].fixed, song.song[0].fit, song.song[0].bars], [undefined, true, 4], 'Free fits it to its patterns again');
+}
 // Takes: one pass's notes, a take as a loop, and putting one in a section of set length.
 {
   const L = await import('../js/seq/loops.js'), M = await import('../js/seq/model.js'), TK = await import('../js/seq/takes.js');

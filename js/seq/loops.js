@@ -154,6 +154,18 @@ function freePattern(song, ti) {
 // The loops a track plays in a section ([] when it's silent or plays an ordinary pattern).
 export const loopsAt = (song, si, ti) => { const n = song.song[si]?.play[ti]; return song.tracks[ti]?.patterns[n]?.loops || []; };
 
+// A section's set loop length (the Jam view's Length): bars, or 0 when free. Fixed: exactly that
+// long, never fitted or grown. → the section.
+export function setLoopLength(song, si, bars) {
+  const sec = song.song[si];
+  if (!sec) return null;
+  if (!bars) { delete sec.fixed; sec.fit = true; fitSections(song); return sec; }
+  delete sec.fit;
+  sec.fixed = true;
+  sec.bars = Math.max(1, Math.min(M.MAX_SECTION_BARS, bars));
+  return sec;
+}
+
 // Bars of every section set to follow its patterns: the longest pattern playing in it, whole bars.
 export function fitSections(song) {
   song.song.forEach((sec, si) => {
@@ -191,7 +203,7 @@ export function addLoop(song, si, ti, loop) {
   // loop longer than it only ever played its first bars (never shrunk back: you set that length).
   const sec = song.song[si];
   let grew = 0;
-  if (!sec.fit) {
+  if (!sec.fit && !sec.fixed) { // a section with a set loop length (the Jam view's Length) never grows
     const bar = M.barTicks(M.meterAt(song, si)), need = Math.min(M.MAX_SECTION_BARS, Math.ceil(M.spanOf(t.patterns[here.name], M.RATES[t.rate]) / bar));
     if (need > sec.bars) {
       said.push(`${sec.name || `Section ${si + 1}`} is ${need} bars now (it was ${sec.bars}), so all of the loop plays.`);
@@ -254,7 +266,7 @@ export function newSectionFrom(song, si) {
   const sec = song.song[si];
   if (!sec || song.song.length >= M.MAX_SECTIONS) return -1;
   const { name, ...rest } = copy(sec);
-  song.song.splice(si + 1, 0, { ...rest, fit: true });
+  song.song.splice(si + 1, 0, rest.fixed ? rest : { ...rest, fit: true }); // a section of set loop length keeps it
   return si + 1;
 }
 

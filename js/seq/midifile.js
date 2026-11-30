@@ -1,7 +1,7 @@
 // Standard MIDI Files (.mid), for taking songs and captured playing into a DAW such as Ableton Live.
 // No DOM here. Times are in ticks at 96 per beat, the sequencer's own resolution, so the file's
 // division is 96 and nothing needs scaling.
-import { TICKS_PER_BEAT, barTicks, meterAt, meterParts, songTicks } from './model.js';
+import { TICKS_PER_BEAT, barTicks, meterAt, meterParts, songTicks, autoCC } from './model.js';
 import { Engine } from './engine.js';
 
 // Writes a type-1 file: a tempo track, then one track per entry in `tracks`.
@@ -73,8 +73,8 @@ export function renderSong(song, { seed = 1 } = {}) {
       auto(ti, lane, v, at) {
         const tick = Math.round((at - t0) / tickMs);
         autos.push({ ti, target: lane.target, v, tick });
-        const cc = lane.target === 'level' ? 7 : lane.target === 'filter' ? 74 : lane.cc;
-        ccs[ti].push({ tick, cc, v: lane.target === 'level' ? Math.round(Math.min(127, copy.tracks[ti].vol) * v) : Math.round(v * 127) });
+        const cc = autoCC(lane);
+        if (cc != null) ccs[ti].push({ tick, cc, v: lane.target === 'level' ? Math.round(Math.min(127, copy.tracks[ti].vol) * v) : Math.round(v * 127) });
       },
     },
   });

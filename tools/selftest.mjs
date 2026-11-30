@@ -145,6 +145,8 @@ await import('./labtest.mjs');
 await import('./rectest.mjs');
 await import('./jamtest.mjs');
 await import('./spectest.mjs');
+await import('./loudtest.mjs');
+await import('./rendertest.mjs');
 // One way of undoing across documents (core/history.js): edits, a switch away from unsaved work, and back.
 {
   const H = await import('../js/core/history.js');

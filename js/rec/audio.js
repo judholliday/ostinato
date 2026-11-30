@@ -174,16 +174,25 @@ export function cut(rec, fromFrame, length) {
   });
 }
 
-// 24-bit PCM WAV.
-export function encodeWav(chans, sampleRate) {
-  const n = chans[0].length, nch = chans.length, bytes = 3, block = nch * bytes;
+// PCM WAV, 24-bit, or 16-bit with TPDF dither (±1 step of triangular noise, so quiet fades and
+// tails turn into a little hiss instead of distortion when the extra bits are dropped).
+export function encodeWav(chans, sampleRate, bits = 24) {
+  const n = chans[0].length, nch = chans.length, bytes = bits / 8, block = nch * bytes;
   const buf = new ArrayBuffer(44 + n * block), v = new DataView(buf);
   const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
   str(0, 'RIFF'); v.setUint32(4, 36 + n * block, true); str(8, 'WAVE');
   str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, nch, true);
-  v.setUint32(24, sampleRate, true); v.setUint32(28, sampleRate * block, true); v.setUint16(32, block, true); v.setUint16(34, 24, true);
+  v.setUint32(24, sampleRate, true); v.setUint32(28, sampleRate * block, true); v.setUint16(32, block, true); v.setUint16(34, bits, true);
   str(36, 'data'); v.setUint32(40, n * block, true);
   let o = 44;
+  if (bits === 16) {
+    for (let i = 0; i < n; i++) for (let k = 0; k < nch; k++) {
+      const x = chans[k][i] * 32767 + Math.random() - Math.random();
+      v.setInt16(o, Math.max(-32768, Math.min(32767, Math.round(x))), true);
+      o += 2;
+    }
+    return new Uint8Array(buf);
+  }
   for (let i = 0; i < n; i++) {
     for (let k = 0; k < nch; k++) {
       const x = Math.max(-1, Math.min(1, chans[k][i])), s = Math.round(x < 0 ? x * 0x800000 : x * 0x7fffff);

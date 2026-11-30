@@ -82,6 +82,7 @@
       <span class="add-track-wrap"><button class="ghost small" id="add-track" aria-haspopup="true">+ Add track</button>
         <div class="add-track-menu" id="add-track-menu" hidden role="menu"></div></span>
       <button class="ghost small" id="tl-add-sec" title="A new, empty section at the end of the song (⇧⌘D: right after the selected one)">+ Section</button>
+      <label class="field" title="What a box's ends and middle snap to when you drag them (hold ⌥ while dragging for no snapping)">Snap <select id="tl-snap"><option value="bar">bar</option><option value="beat">beat</option><option value="1/16">1/16</option><option value="off">off</option></select></label>
       <button class="ghost small" id="tl-dup-sec" title="A copy of the selected section, right after it (⌘D)">Duplicate section</button>
       <span class="hint tip">Right-click a box, a section or a track for more.</span>
     </div>
@@ -103,7 +104,7 @@
     <h2 class="section-head">
       <button class="ghost collapse" id="mix-col" title="Show or hide the mixer">▸</button> Mixer
       <span class="hint plain" id="mix-sum"></span>
-      <button class="ghost small plain" id="render-song" title="Render the whole song (once through its sections) to an audio file in your recordings (Library), as one mix or one file per track (stems). Computer sounds only.">⤓ Render song…</button>
+      <button class="ghost small plain" id="render-song" title="Render the song, or some of its sections, to audio: one mix or one file per track (stems), WAV into your recordings (Library) or a downloaded .m4a. Computer sounds only.">⤓ Render song…</button>
     </h2>
     <div class="render-bar" id="render-bar" hidden></div>
     <div class="mixer" id="mixer" hidden></div>
@@ -127,12 +128,14 @@
       <div class="jam-fit">
         <span class="jam-h" title="How new loops are made">New loops</span>
         <span class="seg-btn" id="jam-fit"><button data-fit="longest" title="A new loop is as long as the longest pattern already playing in this section, and what you play comes back exactly where it fell against it. Play for longer and it's twice as long">Sit in the longest</button><button data-fit="played" title="A new loop is as long as you played: from the bar you started in to the bar where you pressed Loop">As long as played</button></span>
+        <span class="jam-len-wrap"><span class="jam-h" title="How long loops are in the section you're in">Length</span>
+        <span class="seg-btn" id="jam-len" title="Free: loops are as long as you play them (and the section grows to hold them). A number of bars: this section is that long, and Loop takes the last pass you played over it, exactly that long, cut on its bar lines. Build on it with more loops on other tracks, then + Section for a variation"><button data-len="0">Free</button><button data-len="1">1</button><button data-len="2">2</button><button data-len="4">4</button><button data-len="8">8 bars</button></span></span>
         <button id="jam-quant" class="small click-key" title="Timing help for new loops. On: notes close to a sixteenth go onto it, others stay as played. Off: exactly as played. Either way you can change a loop's timing afterwards: click the loop"><i class="led"></i> Timing help</button>
       </div>
       <div class="jam-moments">
         <span class="jam-h" title="The song's sections. The one lit is where you are, and what you loop goes into it. With Repeat section on it repeats until you go to another (on the next bar); off, the song plays on through them">Sections</span>
         <div id="jam-sections" class="moment-keys"></div>
-        <button id="jam-section-add" class="small" title="A new section after this one that starts as a copy of it, to build on (on the next bar while playing)">+ Section</button>
+        <button id="jam-section-add" class="small" title="A new section after this one that starts as a copy of it (same length), to make a variation: change one track and the others stay shared (on the next bar while playing)">+ Section</button>
         <button id="jam-section-del" class="small ghost" title="Take the section you're in (the one lit) out of the song. Undo brings it back">Remove</button>
         <button id="jam-repeat" class="small click-key" title="On: the section you're in plays over and over. Off: the song plays through its sections and you jam over all of it; Loop puts what you played into the section that's playing"><i class="led"></i> Repeat section</button>
         <button id="jam-section-prev" class="small ghost" title="The section before (←)">◀</button>

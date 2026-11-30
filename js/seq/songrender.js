@@ -11,24 +11,26 @@ import { Mixer } from './mixer.js';
 import { renderVoice } from './testsynth.js';
 import { LabSynth, FxChain } from '../lab/engine.js';
 import { ensureFx } from '../lab/fxworklet.js';
+import { loudness, LimiterCore } from '../core/loudness.js';
+import { fullestSection } from './balance.js';
 
 const LEAD = 0.05; // seconds of silence before bar 1
 
-// Renders `tis` (track indexes) of the song with the full mix; returns [left, right] at sampleRate.
-async function renderTracks(song, notes, tis, { seconds, sampleRate, heard, autos }) {
+// Renders `tis` (track indexes) of the song with the full mix up to the limiter; returns [left,
+// right] at sampleRate. limit() then does what the master limiter does.
+async function renderTracks(song, notes, tis, { seconds, sampleRate, heard, autos, master: withMaster = true }) {
   const ctx = new OfflineAudioContext(2, Math.ceil(seconds * sampleRate), sampleRate);
   await ensureFx(ctx);
   const master = ctx.createGain();
   master.gain.value = 0.9; // as testsynth.js
-  const limiter = ctx.createDynamicsCompressor();
-  limiter.threshold.value = -3; limiter.knee.value = 0; limiter.ratio.value = 20; limiter.attack.value = 0.002; limiter.release.value = 0.1;
   const mfx = new FxChain(ctx);
   mfx.tempo = song.bpm;
-  mfx.set(song.masterFx);
+  mfx.set(withMaster ? song.masterFx : null); // stems "before the master": no master rack
   master.connect(mfx.input);
-  mfx.output.connect(limiter).connect(ctx.destination);
+  mfx.output.connect(ctx.destination);
   const mixer = new Mixer(ctx, master);
   mixer.setMix(song.mix, song.bpm);
+  mixer.setBuses(song.buses, song.bpm);
   const tickS = 60 / (song.bpm * M.TICKS_PER_BEAT), at = tick => LEAD + tick * tickS;
   const synths = [];
   for (const ti of tis) {
@@ -60,23 +62,123 @@ async function renderTracks(song, notes, tis, { seconds, sampleRate, heard, auto
   return [buf.getChannelData(0), buf.getChannelData(1)];
 }
 
+// Where sections start and end, in ticks: { fromTick, toTick } for sections from … to−1.
+export function rangeTicks(song, from = 0, to = song.song.length) {
+  let tick = 0, fromTick = 0, toTick = 0;
+  song.song.forEach((sec, si) => {
+    if (si === from) fromTick = tick;
+    tick += sec.bars * M.barTicks(M.meterAt(song, si));
+    if (si === to - 1) toTick = tick;
+  });
+  return { fromTick, toTick: Math.max(fromTick, toTick) };
+}
+// The notes (or controller moves) of [fromTick, toTick), moved to start at 0. Notes started earlier
+// aren't heard: a render of part of a song starts clean (no echoes or long notes from before).
+export const sliceNotes = (notes, fromTick, toTick) => notes.filter(n => n.tick >= fromTick && n.tick < toTick).map(n => ({ ...n, tick: n.tick - fromTick }));
+// Automation in the range, with each lane's value at the start (its last move before it) at 0.
+export function sliceAutos(autos, fromTick, toTick) {
+  const before = new Map();
+  for (const a of autos) if (a.tick <= fromTick) before.set(`${a.ti}:${a.target}`, a);
+  return [...[...before.values()].map(a => ({ ...a, tick: 0 })), ...sliceNotes(autos.filter(a => a.tick > fromTick), fromTick, toTick)];
+}
+// Ending 'loop': `len` frames from `start`, with what rings on after them added back in at the
+// beginning, so the file repeats seamlessly (as the section does when it's looped).
+export function wrapTail(chans, start, len) {
+  return chans.map(d => {
+    const out = d.slice(start, start + len);
+    for (let i = start + len, j = 0; i < d.length; i++, j = (j + 1) % len) out[j] += d[i];
+    return out;
+  });
+}
+
 // The song as audio: { mix: [L, R] | null, stems: [{ ti, name, chans }], missing: [track names],
-// sampleRate, seconds }. Muted tracks are left out (solo works as when playing).
-export async function renderSongAudio(song, { mix = true, stems = false, sampleRate = 48000, tail = 4, onProgress } = {}) {
-  const { tracks, autos } = renderSong(song);
-  const notes = tracks.map(t => t.notes);
+// sampleRate, seconds, length, loud }. Muted tracks are left out (solo works as when playing).
+// from / to: sections [from, to) (default the whole song). ending: 'ring' (until silent, cut by
+// finish() later: `length` null), 'cut' (exactly at the end of the last section) or 'loop' (that
+// long, the tail wrapped onto the start); cut and loop start exactly on the first beat, ring 50 ms
+// before it (as it always has). stemsMaster: false = stems before the master (no master rack, no
+// limiter, no loudness gain: they add up to what goes into the master; may peak over full scale).
+// `target` (LUFS, default the song's master.target): see below.
+// loud = { from (LUFS as mixed), to (as rendered), moved (dB), truePeak (dBTP), target }.
+export async function renderSongAudio(song, { mix = true, stems = false, sampleRate = 48000, tail = 4, onProgress, target = song.master?.target ?? null,
+  from = 0, to = song.song.length, ending = 'ring', stemsMaster = true, stemsBy = 'track' } = {}) {
+  const { tracks, autos: allAutos } = renderSong(song);
+  const { fromTick, toTick } = rangeTicks(song, from, to);
+  const notes = tracks.map(t => sliceNotes(t.notes, fromTick, toTick)), autos = sliceAutos(allAutos, fromTick, toTick);
   const heard = song.tracks.map((_, ti) => M.audible(song, ti));
   const computer = song.tracks.map((t, ti) => ti).filter(ti => heard[ti] && song.tracks[ti].out === M.COMPUTER && notes[ti].length);
   const missing = song.tracks.filter((t, ti) => heard[ti] && t.out !== M.COMPUTER && notes[ti].length).map(t => t.name);
-  const seconds = LEAD + M.songTicks(song) * 60 / (song.bpm * M.TICKS_PER_BEAT) + tail;
-  const out = { mix: null, stems: [], missing, sampleRate, seconds };
+  const span = (toTick - fromTick) * 60 / (song.bpm * M.TICKS_PER_BEAT);
+  const seconds = LEAD + span + (ending === 'cut' ? 0.1 : tail);
+  const lead = Math.round(LEAD * sampleRate), len = Math.round(span * sampleRate);
+  const out = { mix: null, stems: [], missing, sampleRate, seconds, length: ending === 'ring' ? null : len };
   if (!computer.length) return out;
-  if (mix) { onProgress?.('the mix'); out.mix = await renderTracks(song, notes, computer, { seconds, sampleRate, heard, autos }); }
-  if (stems) for (const ti of computer) {
-    onProgress?.(song.tracks[ti].name);
-    out.stems.push({ ti, name: song.tracks[ti].name, chans: await renderTracks(song, notes, [ti], { seconds, sampleRate, heard, autos }) });
+  const shape = chans => (ending === 'loop' ? wrapTail(chans, lead, len) : ending === 'cut' ? chans.map(d => d.slice(lead, lead + len)) : chans);
+  const opts = { seconds, sampleRate, heard, autos };
+  // The mix is rendered once up to the limiter; bringing it to a target is then only gain into the
+  // limiter (core/loudness.js LimiterCore, the same code the live limiter runs), tried until it's
+  // within 0.3 LU (the limiter holds the loudest moments back as it gets louder).
+  let moved = 0;
+  if (mix || target != null) {
+    onProgress?.('the mix');
+    const pre = shape(await renderTracks(song, notes, computer, opts));
+    out.mix = limit(pre, 1, sampleRate);
+    let L = loudness(out.mix, sampleRate);
+    const first = L.integrated;
+    if (target != null && Number.isFinite(first)) {
+      for (let n = 0; n < 4 && Math.abs(L.integrated - target) > 0.3; n++) {
+        moved = Math.max(-30, Math.min(24, moved + target - L.integrated));
+        out.mix = limit(pre, 10 ** (moved / 20), sampleRate);
+        L = loudness(out.mix, sampleRate);
+      }
+    }
+    out.loud = { from: first, to: L.integrated, moved, truePeak: L.truePeak, target };
+    if (!mix) out.mix = null;
+  }
+  // Stems: one per track, or (stemsBy 'bus') one per bus with its tracks and one for the tracks on
+  // no bus ("Other tracks"); `ti` is the track, or null for a bus stem.
+  const groups = stemsBy === 'bus'
+    ? [...(song.buses || []).map(b => ({ name: b.name, tis: computer.filter(ti => song.tracks[ti].bus === b.name) })), { name: 'Other tracks', tis: computer.filter(ti => !song.tracks[ti].bus) }].filter(g => g.tis.length)
+    : computer.map(ti => ({ ti, name: song.tracks[ti].name, tis: [ti] }));
+  if (stems) for (const g of groups) {
+    onProgress?.(g.name);
+    const pre = shape(await renderTracks(song, notes, g.tis, { ...opts, master: stemsMaster }));
+    out.stems.push({ ti: g.ti ?? null, name: g.name, chans: stemsMaster ? limit(pre, 10 ** (moved / 20), sampleRate) : pre });
   }
   return out;
+}
+
+// For the Mixer's Balance…: each audible computer track with notes there, rendered alone over the
+// fullest section (its first `bars` bars at most; with its effects, strip, sends and bus, without the
+// master rack or limiter), and its loudness (integrated LUFS). Returns { si, bars, measured: [{ti,
+// lufs}], missing: names of hardware tracks (not measured) }.
+export async function measureBalance(song, { bars = 8, sampleRate = 48000, onProgress } = {}) {
+  const { tracks, autos: allAutos } = renderSong(song);
+  const si = fullestSection(song, tracks.map(t => t.notes));
+  const { fromTick } = rangeTicks(song, si, si + 1);
+  const n = Math.min(bars, song.song[si].bars), toTick = fromTick + n * M.barTicks(M.meterAt(song, si));
+  const notes = tracks.map(t => sliceNotes(t.notes, fromTick, toTick)), autos = sliceAutos(allAutos, fromTick, toTick);
+  const heard = song.tracks.map((_, ti) => M.audible(song, ti));
+  const tis = song.tracks.map((t, ti) => ti).filter(ti => heard[ti] && notes[ti].length);
+  const seconds = LEAD + (toTick - fromTick) * 60 / (song.bpm * M.TICKS_PER_BEAT) + 1;
+  const measured = [], missing = [];
+  for (const ti of tis) {
+    const t = song.tracks[ti];
+    if (t.out !== M.COMPUTER) { missing.push(t.name); continue; }
+    onProgress?.(t.name);
+    const chans = await renderTracks(song, notes, [ti], { seconds, sampleRate, heard, autos, master: false });
+    measured.push({ ti, lufs: loudness(chans, sampleRate).integrated });
+  }
+  return { si, bars: n, measured, missing };
+}
+
+// The master limiter on a rendered mix, after `gain`, without its delay (so bar 1 stays at LEAD).
+export function limit(chans, gain, sampleRate) {
+  const lim = new LimiterCore(sampleRate), n = chans[0].length, d = lim.latency;
+  const src = chans.map(c => { const x = new Float32Array(n + d); for (let i = 0; i < n; i++) x[i] = c[i] * gain; return x; });
+  const dst = [new Float32Array(n + d), new Float32Array(n + d)];
+  for (let i = 0; i < n + d; i += 128) lim.process(src.map(x => x.subarray(i, i + 128)), dst.map(y => y.subarray(i, i + 128)));
+  return dst.map(y => y.slice(d));
 }
 
 // The length that keeps everything up to the last sound, plus 50 ms.
@@ -85,15 +187,15 @@ export function soundLength(chans, sampleRate) {
   for (const d of chans) for (let i = d.length - 1; i > end; i--) if (Math.abs(d[i]) > 1e-4) { end = i; break; }
   return Math.min(chans[0].length, end + Math.round(0.05 * sampleRate));
 }
-// Cuts to `len` frames (stems all get the mix's length, so they line up), fades the last 20 ms and
-// scales peaks under 0.99.
-export function finish(chans, sampleRate, len = soundLength(chans, sampleRate)) {
+// Cuts to `len` frames (stems all get the mix's length, so they line up), fades the last 20 ms
+// (not for a loop) and scales by `scale`, else so peaks stay under 0.99.
+export function finish(chans, sampleRate, len = soundLength(chans, sampleRate), { fade: fades = true, scale = null } = {}) {
   len = Math.min(len, chans[0].length);
-  const fade = Math.min(len, Math.round(0.02 * sampleRate));
+  const fade = fades ? Math.min(len, Math.round(0.02 * sampleRate)) : 0;
   const out = chans.map(d => d.slice(0, len));
   let peak = 0;
   for (const d of out) for (const x of d) peak = Math.max(peak, Math.abs(x));
-  const k = peak > 0.99 ? 0.99 / peak : 1;
+  const k = scale ?? (peak > 0.99 ? 0.99 / peak : 1);
   for (const d of out) { for (let i = 0; i < len; i++) d[i] *= k; for (let i = 0; i < fade; i++) d[len - 1 - i] *= i / fade; }
   return out;
 }

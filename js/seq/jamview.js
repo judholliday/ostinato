@@ -6,6 +6,7 @@
 // sounds, undo and Save through `api` (seq/ui.js), so there's one of each.
 import * as J from '../jam/model.js';
 import * as L from './loops.js';
+import { passNotes, takeLoop } from './takes.js';
 import * as M from './model.js';
 import { MACROS, macrosOf, macroValue, setMacro } from '../lab/patch.js';
 import { knobMap, setKnob, macroForCC, panelForCC, knobCC } from '../core/knobs.js';
@@ -96,7 +97,23 @@ export function attachJamView(api) {
     // With nothing to play along to (stopped, or playing a section where nothing makes a sound and
     // there's no click) the first hit is the one, as for a first loop, and the section starts from it.
     const empty = songEmpty(), heard = engine.playing && heardIn(si);
-    if (heard) {
+    // A section with a set length (Length): loops are exactly that long.
+    const fixed = s.song[si].fixed ? s.song[si].bars * M.barTicks(M.meterAt(s, si)) : 0;
+    if (heard && fixed) {
+      // The pass you just played: the one ending at the pass line nearest the press (pressed early in
+      // a pass, the one before; late in it, this one), cut on the section's bar lines; a note played
+      // just ahead of the downbeat belongs to the pass it starts.
+      const tk = m => engine.tickAt(m - api.latencyMs());
+      const all = p.map(r => ({ t: tk(r.ms), off: r.off === null ? null : tk(r.off), note: r.note, vel: r.vel }));
+      const press = tk(ms), sec0 = engine.secStart ?? 0, end = sec0 + Math.round((press - sec0) / fixed) * fixed;
+      let start = end - fixed, notes = passNotes(all, start, fixed);
+      if (!notes.length && press > end) { start = end; notes = passNotes(all, start, fixed); } // pressed straight after starting a pass
+      if (!notes.length) { toast(`Nothing was played on ${t.name} in the last ${J.loopBars({ length: fixed })}. Play over a whole pass, then press Loop.`); return; }
+      loop = takeLoop({ length: fixed, notes }, { mode: opts.quantize ? 'light' : 'off', grid: J.STEP });
+      const pat = s.song[si].play[ti] && !engine.tracks?.[ti]?.silent && t.patterns[s.song[si].play[ti]];
+      anchor = pat ? baseOf(ti) : sec0;
+      loop.offset = mod(start - anchor, fixed);
+    } else if (heard) {
       // You play to what you hear, which comes out a little after the clock: times move back by that.
       const tk = m => engine.tickAt(m - api.latencyMs());
       const all = p.map(r => ({ t: tk(r.ms), off: r.off === null ? null : tk(r.off), note: r.note, vel: r.vel }));
@@ -122,7 +139,16 @@ export function attachJamView(api) {
       const dur = opts.quantize ? J.fitFirst(q.map(r => r.ms - first), ms - first) : ms - first;
       if (dur < 400) { toast('That was too short to loop. Play a phrase, then press Loop where it should start again.'); return; }
       let length, per;
-      if (empty) {
+      if (fixed) {
+        // As long as the section, what was played fitted into it (or, more than 15% out, at the
+        // tempo: notes past the end are left out). With nothing else recorded it sets the tempo.
+        length = fixed;
+        per = dur / length;
+        const bpm = Math.round(600000 / (per * J.TPB)) / 10;
+        if (empty) { if (bpm >= 40 && bpm <= 240) { api.setBpm(bpm); said = ` at ${bpm} BPM`; } else per = msPerTick(); }
+        else if (Math.abs(bpm / song().bpm - 1) > 0.15) per = msPerTick();
+        else if (Math.abs(bpm / song().bpm - 1) > 0.03) said = ` (you played at about ${Math.round(bpm)} BPM; it's fitted to the song's ${song().bpm})`;
+      } else if (empty) {
         const f = J.fitTempo(dur); // nothing to keep time with: this loop sets the tempo
         api.setBpm(f.bpm);
         length = f.beats * J.TPB;
@@ -244,7 +270,7 @@ export function attachJamView(api) {
     const s = song(), at = cur(), next = engine.playing ? engine.jumpTo : null;
     shown = at; shownNext = next;
     $('#jam-sections').innerHTML = s.song.map((x, i) => `<button class="moment${i === at ? ' on' : ''}${i === next && i !== at ? ' next' : ''}" data-m="${i}"
-      title="${esc(x.name || `Section ${i + 1}`)}${i < 9 ? ` (⇧${i + 1})` : ''}, ${x.bars} bar${x.bars === 1 ? '' : 's'}. Click to go to it${engine.playing ? ' on the next bar' : ''}; double-click to name it">${i + 1}${x.name ? `<span class="moment-name">${esc(x.name)}</span>` : ''}</button>`).join('');
+      title="${esc(x.name || `Section ${i + 1}`)}${i < 9 ? ` (⇧${i + 1})` : ''}, ${x.bars} bar${x.bars === 1 ? '' : 's'}${x.fixed ? ', loops exactly that long' : ''}. Click to go to it${engine.playing ? ' on the next bar' : ''}; double-click to name it">${i + 1}${x.name ? `<span class="moment-name">${esc(x.name)}</span>` : ''}</button>`).join('');
     $('#jam-section-del').disabled = s.song.length <= 1;
     $('#jam-meter').hidden = s.meter === '4/4' && !s.song.some(x => x.meter && x.meter !== '4/4');
   }
@@ -315,6 +341,21 @@ export function attachJamView(api) {
     $('#jam-quant').classList.toggle('on', opts.quantize);
     document.querySelectorAll('#jam-fit button').forEach(b => b.classList.toggle('on', b.dataset.fit === opts.fit));
     $('#jam-repeat').classList.toggle('on', opts.repeat);
+    const sec = song().song[cur()], len = sec?.fixed ? sec.bars : sec?.fit ? 0 : -1;
+    document.querySelectorAll('#jam-len button').forEach(b => b.classList.toggle('on', +b.dataset.len === len));
+    // A set length decides a loop's length, so the New loops choice doesn't apply there.
+    document.querySelectorAll('#jam-fit button').forEach(b => { b.disabled = len > 0; });
+  }
+  // Length: this section's loops free, or exactly so many bars (one undo step).
+  function setLength(bars) {
+    const s = song(), si = cur(), sec = s.song[si];
+    if (!sec || (bars ? sec.fixed && sec.bars === bars : sec.fit)) return;
+    L.setLoopLength(s, si, bars);
+    api.changed();
+    api.renderArrange();
+    render();
+    const name = sec.name || `Section ${si + 1}`;
+    toast(bars ? `${name} is ${bars} bar${bars > 1 ? 's' : ''}: Loop takes the last ${bars === 1 ? 'bar' : `${bars} bars`} you played, cut on its bar lines.${engine.playing ? '' : ' Press Play (with the click on, or over a track already looping) and play over it.'}` : `${name}: loops are as long as you play them again.`, 'ok');
   }
   function render() {
     if (!on) return;
@@ -350,6 +391,7 @@ export function attachJamView(api) {
   };
   $('#jam-fit').onclick = e => { const v = e.target.closest('[data-fit]')?.dataset.fit; if (v) { opts.fit = v; saveOpts(); renderOpts(); } };
   $('#jam-section-add').onclick = addSection;
+  $('#jam-len').onclick = e => { const b = e.target.closest('[data-len]'); if (b) setLength(+b.dataset.len); };
   $('#jam-section-del').onclick = removeSectionNow;
   $('#jam-section-prev').onclick = () => stepSection(-1);
   $('#jam-section-next').onclick = () => stepSection(1);

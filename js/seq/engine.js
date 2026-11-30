@@ -11,7 +11,7 @@
 // and calls pump() every ~25 ms while playing. gridMs is when the note's step falls on the grid
 // (before swing, its timing offset and feel), e.g. to leave out notes past the end of a render.
 import { chordAt, chordPool, moveNote, fitNotes, referenceRoot } from './chords.js';
-import { autoValue, barTicks, meterAt, CLOCK_TICKS, RATES, SWUNG_RATES, stepAt, noteSteps, poolOrder, audible, laneValue, velOf, spanOf, stepGroups, feelNote, offOf, earliest } from './model.js';
+import { autoValue, clipOf, barTicks, meterAt, CLOCK_TICKS, RATES, SWUNG_RATES, stepAt, noteSteps, poolOrder, audible, laneValue, velOf, spanOf, stepGroups, feelNote, offOf, earliest } from './model.js';
 
 export const LOOKAHEAD_MS = 120;
 const START_DELAY_MS = 40; // so the first notes aren't already late when they're sent
@@ -156,7 +156,7 @@ export class Engine {
       const sec = song.song[this.section];
       if (sec.fill && this.secBar === sec.bars - 1) this.tracks.forEach((ts, ti) => {
         const f = sec.fill[ti];
-        if (f) Object.assign(ts, { pattern: f, pos: 0, next: tick, silent: false, poolIdx: -1, count: -1 });
+        if (f) Object.assign(ts, { pattern: f, pos: 0, next: tick, silent: false, poolIdx: -1, count: -1, clip: null });
       });
     } else {
       for (const [ti, pattern] of this.queued) {
@@ -165,7 +165,7 @@ export class Engine {
       }
       this.queued.clear();
       // Coming back from song mode, un-silence tracks.
-      this.tracks.forEach((ts, ti) => { if (ts.silent) Object.assign(ts, { silent: false, pattern: song.tracks[ti].pattern, pos: 0, next: tick, count: -1 }); });
+      this.tracks.forEach((ts, ti) => { ts.clip = null; if (ts.silent) Object.assign(ts, { silent: false, pattern: song.tracks[ti].pattern, pos: 0, next: tick, count: -1 }); });
     }
     // Kept for a while: the chord track is asked about notes up to a lookahead ahead of now.
     this.bars.push({ tick, len: this.barLength(song), n });
@@ -178,9 +178,12 @@ export class Engine {
     this.section = index;
     this.secBar = 0;
     this.secStart = tick;
-    const sec = song.song[index];
+    const sec = song.song[index], len = sec.bars * barTicks(meterAt(song, index));
     this.tracks.forEach((ts, ti) => {
-      const p = sec.play[ti];
+      const p = sec.play[ti], clip = p ? clipOf(sec, ti, len) : null;
+      ts.clip = clip ? { ...clip, at: tick } : null;
+      // A box cropped or moved on the timeline: its pattern's passes start at the box's shift.
+      if (clip) { ts.pattern = p; ts.silent = false; this.place(song, ti, ts, tick, tick + clip.shift); return; }
       // A pattern both sections play carries on where it was (a shared groove never jumps); the
       // same section again starts from the top, so a section repeats as it is.
       if (other && p && p === ts.pattern && !ts.silent && ts.pos >= 0) return;
@@ -189,6 +192,17 @@ export class Engine {
     });
   }
 
+  // Plays the track's pattern from `tick` as if its passes had started at `base` (before or after).
+  place(song, ti, ts, tick, base) {
+    const track = song.tracks[ti], pat = track.patterns[ts.pattern];
+    const span = spanOf(pat, RATES[track.rate]), stepT = span / pat.length;
+    const k = Math.ceil((tick - base) / stepT - 1e-9), wrap = Math.floor(k / pat.length);
+    ts.loopStart = base + wrap * span;
+    ts.pos = k - wrap * pat.length;
+    ts.next = base + Math.round(k * stepT);
+    ts.poolIdx = -1;
+    ts.count = -1;
+  }
   // A track's pattern in the section playing was changed or replaced while playing (the Jam view's
   // Loop and Clear): it plays `name` from now. A copy of what it was playing carries on where that
   // was; a pattern that's new here (the track was silent) joins in step with the section's start,
@@ -291,9 +305,13 @@ export class Engine {
     if (!pat.beats && !pat.loops && SWUNG_RATES.has(track.rate) && Math.floor(ts.next / rate) % 2 === 1) at += (song.swing / 100 - 0.5) * 2 * stepMs;
 
     // Following the chord track (chords.js): note-pool tracks play the chord, others move or fit to it.
+    // A cropped box: heard only inside it (the pattern still runs, so it stays in place), and notes
+    // end at its end.
+    const c = ts.clip, rel = c ? ts.next - c.at : 0, hush = !!c && (rel < c.from || rel >= c.to);
+    const endMs = c ? this.tickTime(c.at + c.to) : Infinity;
     const ch = track.follow && !ts.silent ? this.chordFor(song, ts.next) : null, chord = ch?.chord;
     let played = [];
-    for (const g of ts.silent ? [] : stepGroups(pat, ts.pos, ts.count)) {
+    for (const g of ts.silent || hush ? [] : stepGroups(pat, ts.pos, ts.count)) {
       const s = g.s;
       // A step with a chance below 100% plays only that often.
       if (s.prob && this.rng() * 100 >= s.prob) continue;
@@ -316,7 +334,7 @@ export class Engine {
         const feel = track.feel, play = (n, t, dur) => {
           const f = feelNote(feel, n, velOf(s, n), this.rng), off = offOf(s, n);
           if (off) t = Math.max(this.startMs, t + off * stepMs);
-          this.sink.note?.(ti, to ? to.get(n) : n, f.vel, t + f.dt, dur, grid);
+          this.sink.note?.(ti, to ? to.get(n) : n, f.vel, t + f.dt, Math.max(5, Math.min(dur, endMs - t - f.dt - 2)), grid);
         };
         if (rat === 1) {
           for (const n of notes) play(n, at, Math.max(5, noteSteps(s, pat.length, n) * stepMs - 2));
@@ -328,8 +346,8 @@ export class Engine {
         }
       }
     }
-    if (pat.cc && !ts.silent && audible(song, ti)) this.lanes(ti, ts, pat, at, stepMs);
-    this.sink.step?.(ti, ts.pos, ts.pattern, at, ts.silent, played);
+    if (pat.cc && !ts.silent && !hush && audible(song, ti)) this.lanes(ti, ts, pat, at, stepMs);
+    this.sink.step?.(ti, ts.pos, ts.pattern, at, ts.silent || hush, played);
     const k = ts.pos + 1;
     ts.pos = k % pat.length;
     ts.next = Math.max(ts.next + 1, ts.loopStart + Math.round(k * span / pat.length));
