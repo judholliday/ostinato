@@ -59,7 +59,7 @@ export const keepLanes = (old, fresh) => {
 // bars, gave, added } or { error }.
 const BACKING_CHUNK_BARS = 4;
 
-export function putClip(song, { items, fromBar = 0, ti, newRole = null, name = null, pattern = null, sound = null, xlOut = null }) {
+export function putClip(song, { items, fromBar = 0, ti, newRole = null, name = null, pattern = null, sound = null, xlOut = null, meter = null }) {
   let t, added = false;
   if (newRole) {
     if (!STARTER_TRACKS[newRole] || newRole === 'arp') return { error: 'Choose what the new track is for.' };
@@ -73,17 +73,27 @@ export function putClip(song, { items, fromBar = 0, ti, newRole = null, name = n
     if (!t) return { error: 'That track isn\'t in the song any more.' };
     if (t.mode === 'pool') return { error: `${t.name} is a note-pool track; choose a Steps track.` };
   }
-  const pat = C.takeToPattern(items, M.RATES[t.rate], { fromBar });
+  const pname = M.hasPattern(t, pattern) ? pattern : pattern === '__new' ? M.addPattern(t) || t.pattern : t.pattern;
+  // Bars are counted as the section the pattern plays in counts them; notes keep their ticks, so a
+  // clip in another meter goes in as played (not stretched) and its bar lines fall elsewhere.
+  const target = patternMeter(song, ti, pname), from = meter || target;
+  const pat = C.takeToPattern(items, M.RATES[t.rate], { fromBar, meter: target });
   if (!pat.steps.length) {
     if (added) M.removeTrack(song, ti);
     return { error: 'No notes in those bars.' };
   }
-  const pname = M.hasPattern(t, pattern) ? pattern : pattern === '__new' ? M.addPattern(t) || t.pattern : t.pattern;
   t.patterns[pname] = keepLanes(t.patterns[pname], pat);
   if (added) t.pattern = pname;
   const gave = giveSound(t, sound, added);
-  const bars = pat.length / (M.TICKS_PER_BAR / M.RATES[t.rate]);
-  return { ti, track: t, pattern: pname, bars, gave, added };
+  const bars = Math.round(pat.length * M.RATES[t.rate] / M.barTicks(target) * 100) / 100;
+  const asPlayed = from !== target;
+  return { ti, track: t, pattern: pname, bars, gave, added, meter: target, asPlayed,
+    note: asPlayed ? ` It was played in ${from} and the section is in ${target}, so the notes went in as played, not stretched.` : '' };
+}
+// The meter a track's pattern is heard in: that of the first section playing it, else the song's.
+export function patternMeter(song, ti, name) {
+  const si = song.song.findIndex(sec => sec.play?.[ti] === name);
+  return si >= 0 ? M.meterAt(song, si) : song.meter || '4/4';
 }
 
 // Gives a track the sound when it fits; says what it plays (for messages).
@@ -103,6 +113,7 @@ export function songWithClip(songName, bpm, opts) {
   song.bpm = Math.max(20, Math.min(300, Math.round(bpm || 120)));
   song.tracks = [];
   song.song = [{ bars: 4, play: [] }];
+  if (opts.meter && M.METERS.includes(opts.meter)) song.meter = opts.meter; // the clip's meter
   const r = putClip(song, opts);
   if (r.error) return r;
   song.song[0].bars = Math.max(1, Math.min(64, Math.ceil(r.bars)));
@@ -208,12 +219,15 @@ export function backingToPlay(b, msPerTick, from = 0, to = Infinity) {
 // steps, so long stretches are cut into chunks; chunks that repeat share a pattern, so a backing
 // that loops needs few. A track with more than MAX_PATTERNS different chunks continues on extra tracks
 // ("Bass 2"…) with the same sound; `lost` lists what still didn't fit (the 8-track limit).
-export function songFromBacking(backing, { name, bpm, length, items, newRole, trackName = null, sound = null, xlOut = null }) {
+export function songFromBacking(backing, { name, bpm, length, items, newRole, trackName = null, sound = null, xlOut = null, meter = null }) {
   const src = backing.song;
   const song = M.normalizeSong({ ...JSON.parse(JSON.stringify(src)), tracks: [], song: [] });
   song.tracks = []; song.song = [];
   song.name = String(name || '').trim().slice(0, 60) || 'Untitled';
   song.bpm = Math.max(20, Math.min(300, Math.round(bpm || song.bpm)));
+  // Counted in the meter the take was played in (the song's where it started), all sections alike.
+  const mt = M.METERS.includes(meter) ? meter : src.song?.length ? M.meterAt(src, 0) : M.METERS.includes(src.meter) ? src.meter : '4/4';
+  song.meter = mt;
   // One part per original track: its first version's settings, all versions' notes.
   const parts = [], byPart = new Map(), soundChanges = [];
   src.tracks.forEach((t, ti) => {
@@ -241,9 +255,9 @@ export function songFromBacking(backing, { name, bpm, length, items, newRole, tr
   Object.assign(mine, { mode: 'steps', pattern: 'A' });
   const all = [...played, { track: mine, items, mine: true }];
 
-  const TPB = M.TICKS_PER_BAR, total = Math.max(TPB, Math.ceil(length / TPB) * TPB), bars = total / TPB;
+  const TPB = M.barTicks(mt), total = Math.max(TPB, Math.ceil(length / TPB) * TPB), bars = total / TPB;
   // Chunks of 4 bars (fewer if a pattern can't hold that at a track's rate), so repeats share a pattern.
-  const chunk = Math.max(1, Math.min(BACKING_CHUNK_BARS, ...all.map(p => C.barsPerPattern(M.RATES[p.track.rate]))));
+  const chunk = Math.max(1, Math.min(BACKING_CHUNK_BARS, ...all.map(p => C.barsPerPattern(M.RATES[p.track.rate], mt))));
   const n = Math.min(M.MAX_SECTIONS, Math.ceil(bars / chunk)), lost = [];
   // Each part becomes a track with a pattern per different chunk (A, B … up to MAX_PATTERNS; past
   // that it carries on on another track, a "lane"). plays[lane track][chunk] = the pattern it plays there (or null).
@@ -265,7 +279,7 @@ export function songFromBacking(backing, { name, bpm, length, items, newRole, tr
       const from = k * chunk * TPB, to = Math.min(total, from + chunk * TPB);
       const inChunk = p.items.filter(x => x.pos >= from && x.pos < to).map(x => ({ ...x, pos: x.pos - from, len: Math.min(x.len, to - x.pos) }));
       if (!inChunk.length) continue;
-      const pat = M.cleanPattern({ ...C.takeToPattern(inChunk, rate), length: Math.round((to - from) / rate) });
+      const pat = M.cleanPattern({ ...C.takeToPattern(inChunk, rate, { meter: mt }), length: Math.round((to - from) / rate) });
       if (!pat.steps.length) continue;
       const key = JSON.stringify(pat);
       if (!letters.has(key)) letters.set(key, letters.size);

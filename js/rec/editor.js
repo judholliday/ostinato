@@ -4,11 +4,11 @@
 // sequencer track. The sequencer does the playing (audition-take); this page makes no sound.
 //
 // A clip (data/clips/<name>.json):
-//   { format: 'mkxl-clip', version: 1, name, bpm, length, notes: [{ pos, len, note, vel }],
+//   { format: 'mkxl-clip', version: 1, name, bpm, meter, length, notes: [{ pos, len, note, vel }],
 //     sound, source: { take }, created, modified }
 // pos/len in ticks (96 a beat) from the clip's start; sound as in core/sounding.js (or null).
 import * as C from '../seq/capture.js';
-import { TICKS_PER_BEAT, TICKS_PER_BAR, PATTERNS, MAX_PATTERNS, RATES, ROLES, normalizeSong, patternNames } from '../seq/model.js';
+import { TICKS_PER_BEAT, PATTERNS, MAX_PATTERNS, RATES, ROLES, METERS, barTicks, meterParts, normalizeSong, patternNames } from '../seq/model.js';
 import { putClip, songWithClip, soundFits, outKind, guessClipRole, roleName, backingSlice, backingTracks, backingToPlay, songFromBacking, trackSound } from '../seq/putclip.js';
 import { DEVICES } from '../core/devices.js';
 import { writeMidi } from '../seq/midifile.js';
@@ -18,11 +18,13 @@ import { openSoundPicker, closeSoundPicker } from '../core/soundpicker.js';
 const $ = sel => document.querySelector(sel);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const NOTE_NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
-const SNAPS = { bar: TICKS_PER_BAR, beat: TICKS_PER_BEAT, '1/16': TICKS_PER_BEAT / 4, off: 1 };
+// What selections snap to; a bar and a beat are the open take's (a beat is an eighth in x/8).
+const SNAPS = { bar: () => barLen(), beat: () => beatLen(), '1/16': () => TICKS_PER_BEAT / 4, off: () => 1 };
 const ROW_H = 8, RULER_H = 20;
 const r2 = v => Math.round(v * 100) / 100;
 
-// env (from ui.js): { channel, toast, seq(), outputs(), takeBpm(take), setTakeBpm(id, bpm),
+// env (from ui.js): { channel, toast, seq(), outputs(), takeBpm(take), setTakeBpm(id, bpm), takeMeter(take),
+//   setTakeMeter(id, meter, lead), takeItems(take),
 //   takeSound(take), takeBacking(take), exportAudio(spec), download(bytes, name), clipsChanged() }
 let env = null;
 let ed = null; // what's open (see openTake / openClip)
@@ -32,17 +34,18 @@ export function initEditor(e) { env = e; }
 // ---- opening and closing ----
 
 export function openTake(take) {
-  const bpm = env.takeBpm(take);
+  const bpm = env.takeBpm(take), f = env.takeMeter(take);
   const d = new Date(take.start), p = n => String(n).padStart(2, '0');
   start({
     src: { kind: 'take', id: take.id }, name: `Take ${p(d.getHours())}${p(d.getMinutes())}`, bpm,
-    free: !take.synced, notes: C.takeTicks(take, bpm).map(x => ({ ...x })), sound: env.takeSound(take), backing: env.takeBacking(take),
+    meter: f.meter, lead: f.lead || 0, meterGuessed: f.guessed,
+    free: !take.synced, notes: env.takeItems(take).map(x => ({ ...x })), sound: env.takeSound(take), backing: env.takeBacking(take),
     about: take.synced ? `played along at ${bpm} BPM` : 'played in free time',
   });
 }
 export function openClip(clip) {
   start({
-    src: { kind: 'clip', file: clip.file }, name: clip.name, bpm: clip.bpm || 120, free: false,
+    src: { kind: 'clip', file: clip.file }, name: clip.name, bpm: clip.bpm || 120, meter: METERS.includes(clip.meter) ? clip.meter : '4/4', free: false,
     notes: clip.notes.map(n => ({ ...n })), sound: clip.sound || null, length: clip.length,
     source: clip.source, created: clip.created, about: 'saved clip', backing: clip.backing || null,
   });
@@ -69,13 +72,14 @@ export function closeEditor() {
 
 // ---- the parts of it ----
 
-const total = () => Math.max(TICKS_PER_BAR, Math.ceil(Math.max(ed.length || 0, ...ed.notes.map(n => n.pos + n.len)) / TICKS_PER_BAR) * TICKS_PER_BAR);
+const barLen = () => barTicks(ed.meter), beatLen = () => TICKS_PER_BEAT * 4 / meterParts(ed.meter).d;
+const total = () => { const B = barLen(); return Math.max(B, Math.ceil(Math.max(ed.length || 0, ...ed.notes.map(n => n.pos + n.len)) / B) * B); };
 const range = () => (ed.sel ? [ed.sel.a, ed.sel.b] : [0, total()]);
 const inRange = ([a, b]) => ed.notes.filter(n => n.pos >= a && n.pos < b);
 const msPerTick = () => 60000 / (ed.bpm * TICKS_PER_BEAT);
-const barsText = ticks => { const bars = ticks / TICKS_PER_BAR; return `${r2(bars)} bar${bars === 1 ? '' : 's'}`; };
+const barsText = ticks => { const bars = ticks / barLen(); return `${r2(bars)} bar${bars === 1 ? '' : 's'}`; };
 const describeRange = ([a, b]) => {
-  const B = TICKS_PER_BAR, at = t => `${Math.floor(t / B) + 1}.${Math.floor((t % B) / TICKS_PER_BEAT) + 1}${t % TICKS_PER_BEAT ? `+${t % TICKS_PER_BEAT}` : ''}`;
+  const B = barLen(), b1 = beatLen(), at = t => `${Math.floor(t / B) + 1}.${Math.floor((t % B) / b1) + 1}${t % b1 ? `+${r2(t % b1)}` : ''}`;
   if (a % B === 0 && b % B === 0) return b - a === B ? `bar ${a / B + 1}` : `bars ${a / B + 1}–${b / B}`;
   return `from ${at(a)} to ${at(b)} (bar.beat)`;
 };
@@ -121,7 +125,7 @@ function render() {
   el.innerHTML = `
     <div class="ed-head">
       <input id="ed-name" value="${esc(ed.name)}" maxlength="60" spellcheck="false" aria-label="Name" title="The name it's saved under">
-      <span class="hint">${esc(ed.about)} · ${ed.notes.length} notes · ${barsText(total())}</span>
+      <span class="hint">${esc(ed.about)} · ${ed.notes.length} notes · ${barsText(total())} of ${ed.meter}</span>
       <span class="spacer"></span>
       <button class="ghost small" data-ed="close" title="Close the editor">✕ Close</button>
     </div>
@@ -133,7 +137,9 @@ function render() {
       <label class="field" title="${ed.free ? 'A guess from your playing. Changing it moves the bar lines, not the notes.' : ed.src.kind === 'take' ? 'The sequencer\'s tempo when you played it' : 'The clip\'s tempo'}">Tempo
         <input type="number" id="ed-bpm" min="40" max="240" value="${ed.bpm}" ${ed.src.kind === 'take' && !ed.free ? 'disabled' : ''}></label>
       ${song && song.bpm !== ed.bpm ? `<button class="ghost small" data-ed="tempo" title="Set the song's tempo to ${ed.bpm} BPM">Song to ${ed.bpm}</button>` : ''}
-      <label class="field" title="What selections snap to">Snap <select id="ed-snap">${Object.keys(SNAPS).map(k => `<option ${k === ed.snap ? 'selected' : ''}>${k}</option>`).join('')}</select></label>
+      <label class="field" title="${ed.meterGuessed ? 'A guess from your playing' : ed.src.kind === 'take' && !ed.free ? 'The song\'s meter where you played it' : ed.src.kind === 'clip' ? 'The clip\'s meter' : 'The meter you chose'}. Changing it moves the bar lines, not the notes; a clip saved from it keeps it.">Meter
+        <select id="ed-meter">${METERS.map(m => `<option ${m === ed.meter ? 'selected' : ''}>${m}</option>`).join('')}</select>${ed.meterGuessed ? '<span class="hint" title="A guess from your playing">?</span>' : ''}</label>
+      <label class="field" title="What selections snap to (a beat is an eighth in x/8)">Snap <select id="ed-snap">${Object.keys(SNAPS).map(k => `<option ${k === ed.snap ? 'selected' : ''}>${k}</option>`).join('')}</select></label>
       <span class="spacer"></span>
       <span class="zoom"><button class="ghost small" data-ed="zoom-out" title="Zoom out">−</button><button class="ghost small" data-ed="fit" title="Fit it all in">Fit</button><button class="ghost small" data-ed="zoom-in" title="Zoom in">+</button></span>
     </div>
@@ -212,7 +218,7 @@ function putForm([a, b]) {
   const rate = isNew ? '1/16' : t.rate;
   const pats = isNew ? PATTERNS : t.patterns || PATTERNS; // the track's patterns (A-D and any more), or "+ New pattern"
   if (!pats.includes(ed.putPat) && ed.putPat !== '__new') ed.putPat = isNew ? 'A' : t.pattern;
-  const s = chosenSound(), fits = C.barsPerPattern(RATES[rate] || 24), bars = Math.ceil((b - a) / TICKS_PER_BAR);
+  const s = chosenSound(), fits = C.barsPerPattern(RATES[rate] || 24, ed.meter), bars = Math.ceil((b - a) / barLen());
   // A new track takes an XL sound only if the XL is connected (it plays on the XL's port).
   const ok = isNew ? !!s && (s.kind === 'xl' ? !!seq?.xlOut : soundFits(s, 'computer'))
     : !!s && ((s.kind === 'xl' && t.out === 'xl') || ((s.kind === 'lab' || s.kind === 'voice') && t.out === 'computer'));
@@ -253,10 +259,11 @@ function renderRoll() {
     if (n % 12 === 0) parts.push(`<line class="cline" x1="0" x2="${W}" y1="${y(n) + ROW_H}" y2="${y(n) + ROW_H}"/>`);
   }
   const fine = TICKS_PER_BEAT / 4 * px >= 7;
-  for (let t = 0; t <= T; t += fine ? TICKS_PER_BEAT / 4 : TICKS_PER_BEAT) {
-    const x = Math.round(t * px) + 0.5, cls = t % TICKS_PER_BAR === 0 ? 'barline' : t % TICKS_PER_BEAT === 0 ? 'beatline' : 'sixline';
+  const B = barLen(), b1 = beatLen(), six = TICKS_PER_BEAT / 4;
+  for (let t = 0; t <= T; t += fine ? six : b1) {
+    const x = Math.round(t * px) + 0.5, cls = t % B === 0 ? 'barline' : t % b1 === 0 ? 'beatline' : 'sixline';
     parts.push(`<line class="${cls}" x1="${x}" x2="${x}" y1="${cls === 'barline' ? 0 : RULER_H}" y2="${H}"/>`);
-    if (t % TICKS_PER_BAR === 0 && t < T) parts.push(`<text class="barnum" x="${x + 4}" y="14">${t / TICKS_PER_BAR + 1}</text>`);
+    if (t % B === 0 && t < T) parts.push(`<text class="barnum" x="${x + 4}" y="14">${t / B + 1}</text>`);
   }
   if (ed.sel) parts.push(`<rect class="selection" x="${ed.sel.a * px}" y="0" width="${(ed.sel.b - ed.sel.a) * px}" height="${H}"/>`);
   ed.notes.forEach((n, i) => {
@@ -364,7 +371,7 @@ function undo() {
 function clipOf([a, b], name) {
   const notes = inRange([a, b]).map(n => ({ pos: r2(n.pos - a), len: r2(Math.min(n.len, b - n.pos)), note: n.note, vel: n.vel }));
   const sound = chosenSound();
-  return { format: 'mkxl-clip', version: 1, name, bpm: ed.bpm, length: b - a, notes, sound: sound?.kind === 'track' ? null : sound,
+  return { format: 'mkxl-clip', version: 1, name, bpm: ed.bpm, meter: ed.meter, length: b - a, notes, sound: sound?.kind === 'track' ? null : sound,
     source: ed.src.kind === 'take' ? { take: ed.src.id } : ed.source || null, ...(ed.created ? { created: ed.created } : {}),
     ...(ed.backing ? { backing: backingSlice(ed.backing, a, b) } : {}) };
 }
@@ -391,7 +398,7 @@ async function putIn() {
   const isNew = ed.putTi === 'new' || ed.putTo === '__backing', clipName = $('#ed-name')?.value.trim() || ed.name;
   const opts = { items, ti: isNew ? undefined : ed.putTi, newRole: isNew ? ed.putRole : null, pattern: ed.putPat,
     name: isNew && !/^Take \d+$/.test(clipName) ? clipName.slice(0, 24) : null,
-    sound: ed.giveSound ? chosenSound() : null, xlOut: env.seq()?.xlOut || null };
+    sound: ed.giveSound ? chosenSound() : null, xlOut: env.seq()?.xlOut || null, meter: ed.meter };
   if (!ed.putTo) {
     // The song open in the Sequencer: it does the change (one undo step) and answers with take-result.
     env.channel.postMessage({ type: 'take-to-track', ...opts, fromBar: 0, bpm: ed.bpm, synced: false });
@@ -409,7 +416,7 @@ async function putIn() {
     if (ed.putTo === '__backing') {
       const b = backingSlice(ed.backing, a, bEnd);
       if (!b) { env.toast('The song played nothing in that stretch.', 'err'); return; }
-      r = songFromBacking(b, { name, bpm: ed.bpm, length: bEnd - a, items, newRole: ed.putRole, trackName: opts.name, sound: opts.sound, xlOut: opts.xlOut });
+      r = songFromBacking(b, { name, bpm: ed.bpm, meter: ed.meter, length: bEnd - a, items, newRole: ed.putRole, trackName: opts.name, sound: opts.sound, xlOut: opts.xlOut });
       if (!r.error) r.text = `Made the song "${name}": ${r.backingTracks} track${r.backingTracks === 1 ? '' : 's'} from the backing plus yours on ${r.track.name}${r.gave}.`
         + (r.lost.length ? ` Didn't fit (8 tracks at most): ${r.lost.join(', ')}.` : '')
         + (r.soundChanges.length ? ` ${r.soundChanges.join(', ')} changed sound while playing; the song keeps the sound each had at the start.` : '');
@@ -423,7 +430,7 @@ async function putIn() {
   try {
     const file = await storage.save('sequences', song);
     const bpmNote = !fresh && song.bpm !== ed.bpm ? ` It was played at ${ed.bpm} BPM; that song is at ${song.bpm}.` : '';
-    const text = r.text ? `${r.text} (${placeOf('sequences', file)})` : `Put ${r.bars} bar${r.bars > 1 ? 's' : ''} into ${r.added ? 'a new track, ' : ''}${r.track.name} pattern ${r.pattern}${r.gave}, in ${fresh ? 'the new song' : 'the saved song'} "${song.name}" (${placeOf('sequences', file)}).${bpmNote}`;
+    const text = r.text ? `${r.text} (${placeOf('sequences', file)})` : `Put ${r.bars} bar${r.bars > 1 ? 's' : ''} into ${r.added ? 'a new track, ' : ''}${r.track.name} pattern ${r.pattern}${r.gave}, in ${fresh ? 'the new song' : 'the saved song'} "${song.name}" (${placeOf('sequences', file)}).${bpmNote}${r.note || ''}`;
     env.toast(text, 'ok');
     ed.put = false;
     ed.putDone = { text, file };
@@ -516,6 +523,15 @@ export function wireEditor() {
     const t = e.target;
     if (t.id === 'ed-name') ed.name = t.value.trim().slice(0, 60) || ed.name;
     else if (t.id === 'ed-snap') { ed.snap = t.value; render(); }
+    else if (t.id === 'ed-meter') {
+      // Only the bar lines move; the notes stay where they are. Kept with the take (and any clip saved).
+      ed.meter = t.value;
+      ed.meterGuessed = false;
+      ed.sel = null;
+      if (ed.src.kind === 'take') env.setTakeMeter(ed.src.id, ed.meter, ed.lead || 0);
+      render();
+      restart();
+    }
     else if (t.id === 'ed-bpm') {
       const v = Math.round(+t.value);
       if (!(v >= 40 && v <= 240) || v === ed.bpm) { render(); return; }
@@ -523,8 +539,10 @@ export function wireEditor() {
         // Played in free time: the notes stay where they were in time; the bar lines move.
         const k = v / ed.bpm;
         for (const n of new Set([...ed.notes, ...ed.undo.flat()])) { n.pos *= k; n.len *= k; }
+        ed.lead = (ed.lead || 0) * k;
         ed.sel = null;
         if (ed.src.kind === 'take') env.setTakeBpm(ed.src.id, v);
+        if (ed.src.kind === 'take' && !ed.meterGuessed) env.setTakeMeter(ed.src.id, ed.meter, ed.lead);
       }
       ed.bpm = v;
       render();
@@ -543,7 +561,7 @@ export function wireEditor() {
     if (!svg || !ed || e.button !== 0) return;
     const px = +svg.dataset.px, box = svg.getBoundingClientRect(), T = total();
     const tickAt = x => Math.max(0, Math.min(T, (x - box.left) / px));
-    const unit = SNAPS[ed.snap];
+    const unit = SNAPS[ed.snap]();
     const snap = t => Math.max(0, Math.min(T, Math.round(t / unit) * unit));
     const noteEl = e.target.closest('[data-i]');
     if (noteEl) {
@@ -569,7 +587,7 @@ export function wireEditor() {
       removeEventListener('pointermove', move);
       removeEventListener('pointerup', up);
       if (!moved) {
-        if (onRuler) { const bar = Math.floor(t0 / TICKS_PER_BAR) * TICKS_PER_BAR; ed.sel = { a: bar, b: Math.min(T, bar + TICKS_PER_BAR) }; }
+        if (onRuler) { const B = barLen(), bar = Math.floor(t0 / B) * B; ed.sel = { a: bar, b: Math.min(T, bar + B) }; }
         else { ed.sel = null; ed.picked.clear(); }
       }
       render();

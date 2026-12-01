@@ -869,7 +869,7 @@ def save_clip(req):
     c = req.get('clip')
     if not isinstance(c, dict) or not isinstance(c.get('notes'), list) or len(json.dumps(c)) > 8_000_000:
         raise ValueError('not a clip')
-    keep = ('format', 'version', 'name', 'bpm', 'length', 'notes', 'sound', 'source', 'created', 'backing')
+    keep = ('format', 'version', 'name', 'bpm', 'meter', 'length', 'notes', 'sound', 'source', 'created', 'backing')
     file = str(c.get('file') or '')
     c = {k: c[k] for k in keep if k in c}
     c['name'] = str(c.get('name') or 'Clip')[:60]

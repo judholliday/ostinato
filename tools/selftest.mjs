@@ -144,6 +144,7 @@ await import('./seqtest.mjs');
 await import('./labtest.mjs');
 await import('./rectest.mjs');
 await import('./jamtest.mjs');
+await import('./metertest.mjs');
 await import('./spectest.mjs');
 await import('./loudtest.mjs');
 await import('./rendertest.mjs');

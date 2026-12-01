@@ -242,7 +242,7 @@ export function normalizeSong(raw) {
     name: String(raw.name ?? 'Untitled').slice(0, 60) || 'Untitled',
     bpm: raw.bpm != null && raw.bpm !== '' && Number.isFinite(+raw.bpm) ? Math.min(300, Math.max(20, Math.round(+raw.bpm * 10) / 10)) : 120, // tenths: a first loop in the Jam view sets it from your playing
     swing: clamp(raw.swing, 50, 75, 50),
-    scale, meter: METERS.includes(raw.meter) ? raw.meter : '4/4', chords: cleanChords(raw.chords), tracks, song, auto: cleanAuto(raw.auto, tracks.length),
+    scale, meter: METERS.includes(raw.meter) ? raw.meter : '4/4', chords: cleanChords(raw.chords), ...(cleanChords(raw.written) ? { written: cleanChords(raw.written) } : {}), tracks, song, auto: cleanAuto(raw.auto, tracks.length),
     masterFx: cleanFx(raw.masterFx), mix: cleanMix(raw.mix), ...busesOf(raw.buses, tracks),
     ...(LOUD_TARGETS.includes(raw.master?.target) ? { master: { target: raw.master.target } } : {}),
     ...cleanShared(raw), // shared versions (docs/sharing.md)
@@ -384,7 +384,7 @@ export function setClip(song, si, ti, c) {
 
 // A chord progression's text (chords.js parses it), tidied: one line, at most 400 characters.
 export const cleanChords = c => (typeof c === 'string' ? c.replace(/\s+/g, ' ').trim().slice(0, 400) : '');
-export const FOLLOWS = ['move', 'fit'];
+export const FOLLOWS = ['move', 'fit', 'keep']; // 'keep': written over song `written` (chords.js rechord)
 
 // Only one track can be the side-chain source: the first that says so.
 const oneSidechain = tracks => { let seen = false; for (const t of tracks) { if (t.sidechain && seen) t.sidechain = false; seen ||= t.sidechain; } return tracks; };
@@ -670,6 +670,11 @@ export function rollNotes(pat) {
 // drawn. A note of the same pitch starting under a held one cuts it short. Steps without notes stay.
 export function setRollNotes(pat, list) {
   const keep = new Map(pat.steps.map(s => [s.i, s]));
+  // A new note takes the gate most of the pattern's notes have (100 in an empty pattern): a fixed 100
+  // made a re-added note run into the next one among detached ones, which the roll doesn't show.
+  const gates = new Map();
+  for (const s of pat.steps) if (s.notes.length) gates.set(s.gate, (gates.get(s.gate) || 0) + 1);
+  const usual = [...gates].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0]?.[0] ?? 100;
   const byKey = new Map();
   for (const x of list) {
     const i = Math.round(x.i), note = Math.round(x.note);
@@ -686,7 +691,7 @@ export function setRollNotes(pat, list) {
     const g = groups.get(i);
     if (!g) return keep.get(i);
     const old = keep.get(i), gap = (starts[k + 1] ?? pat.length) - i, vel = Math.max(...g.map(x => x.vel)), len = Math.min(g[0].len, gap);
-    const s = { i, notes: g.map(x => x.note), vel, gate: old?.notes.length ? old.gate : 100, len };
+    const s = { i, notes: g.map(x => x.note), vel, gate: old?.notes.length ? old.gate : usual, len };
     if (old?.prob) s.prob = old.prob;
     if (old?.rat) s.rat = old.rat;
     const nv = Object.fromEntries(g.filter(x => x.vel !== vel).map(x => [x.note, x.vel]));

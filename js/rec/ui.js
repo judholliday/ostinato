@@ -12,7 +12,7 @@
 //                        print-stem { ti, tail }  (answered by stem { state: 'start' | 'end', wall, ms })
 import { icon } from '../core/icons.js';
 import * as C from '../seq/capture.js';
-import { TICKS_PER_BEAT, TICKS_PER_BAR } from '../seq/model.js';
+import { TICKS_PER_BEAT, barTicks, meterAt } from '../seq/model.js';
 import { runBacking, backingTracks, backingToPlay, trackSound } from '../seq/putclip.js';
 import { renderComputer, mixInto, trimTail } from './bounce.js';
 import { trackGain } from '../seq/model.js';
@@ -101,7 +101,7 @@ channel.onmessage = e => {
 // Capture: every note, pedal and the times they happened (see seq/capture.js)
 
 const MAX_EVENTS = 200000; // a guard: takes are kept by count (prefs.keepTakes), not by age
-const cap = { events: [], ranges: [], bpm: new Map(), est: new Map(), auditioning: null, loaded: false,
+const cap = { events: [], ranges: [], bpm: new Map(), est: new Map(), meter: new Map(), estMeter: new Map(), auditioning: null, loaded: false,
   // What the sequencer played in each playback run (its backing), by run id, as putclip.js runBacking()
   // reads it: { run, base, parts: { tid: [{ pos, track }] }, order, notes: [{ tid, pos (= the run's
   // tick), note, vel, len }], ccs }. Each run is stored under its own key.
@@ -144,7 +144,7 @@ const LEGACY = ['mkxl.rec.capture', 'mkxl.rec.ranges', 'mkxl.rec.sounds', 'mkxl.
 function onRun(m) {
   if (!m.run) return;
   let r = cap.runs.get(m.run);
-  if (!r) { r = { run: m.run, base: null, parts: {}, order: [], notes: [], ccs: [] }; cap.runs.set(m.run, r); }
+  if (!r) { r = { run: m.run, base: null, parts: {}, order: [], notes: [], ccs: [], meters: [] }; cap.runs.set(m.run, r); }
   if (m.song) {
     const { tracks, ...base } = m.song;
     r.base = base;
@@ -154,6 +154,7 @@ function onRun(m) {
   if (m.type === 'run-track' && r.parts[m.tid]) r.parts[m.tid].push({ pos: m.tick, track: m.track });
   for (const n of m.notes || []) r.notes.push({ tid: n.tid, pos: n.tick, note: n.note, vel: n.vel, len: n.len });
   for (const c of m.ccs || []) r.ccs.push({ tid: c.tid, pos: c.tick, cc: c.cc, v: c.v });
+  for (const x of m.meters || []) (r.meters ||= []).push({ tick: x.tick, meter: x.meter });
   cap.dirtyRuns.add(m.run);
   saveSoon();
 }
@@ -170,10 +171,34 @@ function takeBacking(take) {
   if (!take.synced) return null;
   const r = cap.runs.get(take.notes[0].run);
   if (!r?.base || !r.notes.length) return null;
-  const bar0 = Math.floor(take.notes[0].tick / TICKS_PER_BAR) * TICKS_PER_BAR;
-  const items = C.takeTicks(take, take.bpm), end = Math.ceil(Math.max(...items.map(x => x.pos + x.len)) / TICKS_PER_BAR) * TICKS_PER_BAR;
-  return runBacking(r, bar0, bar0 + Math.max(end, TICKS_PER_BAR));
+  const f = takeFrame(take), bar = barTicks(f.meter), items = C.takeTicks(take, take.bpm, f);
+  const end = Math.ceil(Math.max(...items.map(x => x.pos + x.len)) / bar) * bar;
+  return runBacking(r, f.bar0, f.bar0 + Math.max(end, bar));
 }
+
+// A take's meter and where its bar 1 starts. Played along with the song: the song's meter where the
+// take started (the bar lines the run logged; runs from before that count the song's first meter
+// from the run's start); in free time: a guess from the playing (C.guessMeter), which may find bar 1
+// after the first note (`lead` = how far into bar 1 the first note comes). A meter chosen in the
+// take editor (cap.meter) wins either way. Returns { meter, bar0 (synced), lead (free), guessed, confidence }.
+function takeFrame(take) {
+  const own = cap.meter.get(take.id);
+  if (take.synced) {
+    const r = cap.runs.get(take.notes[0].run);
+    const meters = r?.meters?.length ? r.meters : [{ tick: 0, meter: r?.base?.song?.length ? meterAt(r.base, 0) : r?.base?.meter || '4/4' }];
+    const at = C.barAt(meters, take.notes[0].tick);
+    return { meter: own?.meter || at.meter, bar0: at.start, lead: 0, guessed: false, confidence: 1 };
+  }
+  if (own) return { ...own, guessed: false, confidence: 1 };
+  const bpm = takeBpm(take), key = `${take.id}:${bpm}`;
+  if (!take.live && cap.estMeter.has(key)) return cap.estMeter.get(key);
+  const g = C.guessMeter(C.takeTicks(take, bpm));
+  const f = { meter: g.meter, lead: g.phase ? barTicks(g.meter) - g.phase : 0, guessed: true, confidence: g.confidence };
+  if (!take.live) cap.estMeter.set(key, f);
+  return f;
+}
+// A take's notes in ticks from its bar 1, at its tempo and in its meter.
+const takeItems = take => C.takeTicks(take, takeBpm(take), takeFrame(take));
 
 // Forgets the oldest takes beyond prefs.keepTakes.
 function prune() {
@@ -339,7 +364,7 @@ function renderTakes() {
   }
   const shown = showAllTakes ? takes : takes.slice(0, SHOW_TAKES);
   el.innerHTML = shown.map(take => {
-    const bpm = takeBpm(take), bars = C.takeBars(C.takeTicks(take, bpm)), sound = takeSound(take), clip = clipOfTake(take);
+    const bpm = takeBpm(take), frame = takeFrame(take), bars = C.takeBars(takeItems(take), frame.meter), sound = takeSound(take), clip = clipOfTake(take);
     const auditioning = cap.auditioning?.id === take.id;
     return `<div class="take row${take.live ? ' live' : ''}${take.kind ? ' perf' : ''}${picked.has(take.id) ? ' picked' : ''}" data-id="${take.id}">
       <input type="checkbox" data-act="pick" ${picked.has(take.id) ? 'checked' : ''} ${take.live ? 'disabled' : ''} aria-label="Select this take" title="Select it (then Keep or Forget several at once)">
@@ -347,7 +372,7 @@ function renderTakes() {
       <span class="roll-open" data-act="open" title="Open it in the editor">${rollSVG(take)}</span>
       <div class="take-info"><b>${take.live ? (take.kind ? 'Recording…' : 'Playing now…') : ago(take.end)}</b>
         · ${clock(take.end - take.start)} · ${take.notes.length} note${take.notes.length > 1 ? 's' : ''}
-        · <span class="hint">${take.kind ? 'performance, ' : ''}${take.synced ? `with the sequencer at ${bpm} BPM` : 'free time'} · ${bars} bar${bars > 1 ? 's' : ''}</span>
+        · <span class="hint">${take.kind ? 'performance, ' : ''}${take.synced ? `with the sequencer at ${bpm} BPM` : 'free time'} · ${bars} bar${bars > 1 ? 's' : ''} of <span title="${frame.guessed ? 'A guess from your playing; Open it to change it' : take.synced ? 'The song\'s meter where you played it' : 'The meter you chose'}">${frame.meter}${frame.guessed && frame.meter !== '4/4' ? '?' : ''}</span></span>
         ${take.synced && cap.runs.get(take.notes[0].run)?.notes.length ? '<span class="backing-tag" title="What the song was playing was recorded too: Open it to hear them together, Keep keeps both">+ backing</span>' : ''}
         <div class="take-sound hint" title="The sound it was played on">🔊 ${sound ? esc(soundName(sound)) : 'sound not known'}${clip ? ` · <span class="kept" title="A clip was saved from it">★ ${esc(clip.name)}</span>` : ''}</div></div>
       <div class="take-actions">
@@ -399,12 +424,12 @@ async function keepTakes(takes) {
   let n = 0;
   for (const take of takes) {
     const bpm = takeBpm(take), r2 = v => Math.round(v * 100) / 100;
-    const notes = C.takeTicks(take, bpm).map(x => ({ pos: r2(x.pos), len: r2(x.len), note: x.note, vel: x.vel }));
-    const bar = TICKS_PER_BEAT * 4, length = Math.max(bar, Math.ceil(Math.max(...notes.map(x => x.pos + x.len)) / bar) * bar);
+    const notes = takeItems(take).map(x => ({ pos: r2(x.pos), len: r2(x.len), note: x.note, vel: x.vel }));
+    const meter = takeFrame(take).meter, bar = barTicks(meter), length = Math.max(bar, Math.ceil(Math.max(...notes.map(x => x.pos + x.len)) / bar) * bar);
     const sound = takeSound(take);
     try {
       const backing = takeBacking(take);
-      await storage.save('clips', { format: 'mkxl-clip', version: 1, name: takeName(take), bpm, length, notes, sound: sound || null, source: { take: take.id }, ...(backing ? { backing } : {}) });
+      await storage.save('clips', { format: 'mkxl-clip', version: 1, name: takeName(take), bpm, meter, length, notes, sound: sound || null, source: { take: take.id }, ...(backing ? { backing } : {}) });
       n++;
     } catch (err) { toast(`Couldn't save ${takeName(take)}: ${err.message}`, 'err'); }
   }
@@ -476,7 +501,7 @@ $('#takes').addEventListener('click', e => {
     case 'open': if (!take.live) openTake(take); break;
     case 'keep': if (!take.live) keepTakes([take]); return;
     case 'mid':
-      download(writeMidi({ name: 'Captured take', bpm, tracks: [{ name: 'Take', ch: seq?.track?.ch || 1, notes: C.takeMidiNotes(take, bpm) }] }), `Take ${stamp(take.start)}.mid`);
+      download(writeMidi({ name: 'Captured take', bpm, meters: [{ tick: 0, meter: takeFrame(take).meter }], tracks: [{ name: 'Take', ch: seq?.track?.ch || 1, notes: takeItems(take).map(x => ({ tick: x.pos, dur: x.len, note: x.note, vel: x.vel })) }] }), `Take ${stamp(take.start)}.mid`);
       break;
     case 'del': forget([take]); return;
   }
@@ -982,6 +1007,7 @@ initEditor({
   seq: () => seq,
   outputs: () => (midi ? [...midi.outputs.values()] : []),
   takeBpm, setTakeBpm: (id, bpm) => { cap.bpm.set(id, bpm); renderTakes(); },
+  takeMeter: takeFrame, setTakeMeter: (id, meter, lead) => { cap.meter.set(id, { meter, lead }); renderTakes(); }, takeItems,
   takeSound, takeBacking, exportAudio,
   clipsChanged: () => { refreshClips(); channel.postMessage({ type: 'clips-changed' }); },
 });

@@ -16,7 +16,8 @@ import { mutate, cross } from './breed.js';
 import { writeMidi, renderSong as songToMidi } from './midifile.js';
 import * as C from './capture.js';
 import * as CH from './chords.js';
-import { STARTER_TRACKS, addStarterTrack, keepLanes, putClip, guessClipRole, trackSound } from './putclip.js';
+import * as CT from './chordtools.js';
+import { STARTER_TRACKS, addStarterTrack, keepLanes, putClip, patternMeter, guessClipRole, trackSound } from './putclip.js';
 import { Mixer, stripFilters } from './mixer.js';
 import { renderSongAudio, finish as finishRender, soundLength, measureBalance } from './songrender.js';
 import { proposeLevels } from './balance.js';
@@ -236,7 +237,7 @@ function restore(entry) {
     // they stay, but Original (what was there before a pick) belongs to before the undo: Undo
     // itself is now the way back.
     if (shape !== `${song.tracks.length}/${song.song.length}`) forgetTakes();
-    else for (const e of takes.values()) { e.before = null; e.using = null; }
+    else for (const e of takes.values()) { e.before = e.after = e.using = null; }
     if (armed !== null && armed >= song.tracks.length) armed = null;
     if (liveSound !== null && liveSound >= song.tracks.length) liveSound = null;
   }
@@ -371,6 +372,8 @@ const sink = {
     const meter = engine.meterNow(song);
     pulses = 0;
     barMeter = meter;
+    // For Capture: where the meter changes (see "Backing" below).
+    if (run && meter !== backing.meter) { backing.meter = meter; backing.meters.push({ tick: Math.round(engine.tickAt(at)), meter }); }
     const seq = ++barSeq;
     later(at, () => {
       const r = relabelled?.seq === seq ? relabelled : { section, bar };
@@ -390,9 +393,11 @@ const r1 = v => Math.round(v * 10) / 10;
 //   run-song { run, song, tids }        tracks added or removed while playing
 //   run-track { run, tid, tick, track } a track's sound, effects or volume changed while playing
 //   run-notes { run, notes: [{ tid, tick, note, vel, len }], ccs: [{ tid, tick, cc, v }] }  every second
+//            meters: [{ tick, meter }]: the bar lines where the meter changed (the first bar too), so
+//            Capture counts a take's bars as the song did where it was played
 // Notes are what the engine actually played (after mute, chance, pools, feel, live edits); ticks are
 // on the same timeline as `transport`. XL tracks carry the sound they play.
-const backing = { notes: [], ccs: [], timer: null, tids: [], names: [], keys: [], nextTid: 1 };
+const backing = { notes: [], ccs: [], meters: [], meter: null, timer: null, tids: [], names: [], keys: [], nextTid: 1 };
 function trackCopy(ti) {
   const t = JSON.parse(JSON.stringify(song.tracks[ti]));
   if (isXLOut(t.out) && !t.sound) { const x = soundOfTrack(ti); if (x) t.sound = { name: x.name, data: x.data }; }
@@ -413,7 +418,7 @@ function logBacking(kind, e) {
   if (e.tid) backing[kind].push(e);
 }
 function startBacking() {
-  backing.notes = []; backing.ccs = [];
+  backing.notes = []; backing.ccs = []; backing.meters = []; backing.meter = null;
   backing.tids = song.tracks.map(() => backing.nextTid++);
   backing.names = song.tracks.map(t => t.name);
   backing.keys = song.tracks.map((_, ti) => soundKey(ti));
@@ -449,9 +454,9 @@ function checkSounds() {
 }
 function flushBacking() {
   checkSounds();
-  if (!backing.notes.length && !backing.ccs.length) return;
-  soundChannel?.postMessage({ type: 'run-notes', run, notes: backing.notes, ccs: backing.ccs });
-  backing.notes = []; backing.ccs = [];
+  if (!backing.notes.length && !backing.ccs.length && !backing.meters.length) return;
+  soundChannel?.postMessage({ type: 'run-notes', run, notes: backing.notes, ccs: backing.ccs, meters: backing.meters });
+  backing.notes = []; backing.ccs = []; backing.meters = [];
 }
 function endBacking() { clearInterval(backing.timer); backing.timer = null; flushBacking(); }
 
@@ -874,21 +879,17 @@ function keyUp(key, at) {
 }
 
 
-// ---- takes: while a section repeats in Arrange (⟳ Loop it) and the selected track is armed, each
-// pass you play over is kept as a take (js/seq/takes.js); the panel beside Arrange lists them, and
-// picking one puts it in that section (Original puts back what was there). Kept for this session.
-const takes = new Map(); // `${si}:${ti}` -> { list: [{ n, notes, length }], count, before, using }
+// ---- takes: while Arrange plays and a track is armed, each pass of a section you play over is kept
+// as a take of that section (js/seq/takes.js): looping one section gives a take per time round,
+// playing the song through a take per section. They show as lanes under the track on the timeline;
+// clicking one puts it in that section (Original puts back what was there). Kept for this session.
+const takes = new Map(); // `${si}:${ti}` -> { list: [{ n, notes, length }], count, before, after, using }
 let taking = null; // the pass being played: { si, ti, start, length, played: [{ t, off, note, vel }], open: Map }
 const takeKey = (si, ti) => `${si}:${ti}`;
-const takeOn = () => engine.playing && engine.mode === 'song' && !jv?.on && loopSec !== null && engine.section === loopSec
+const takeOn = () => engine.playing && engine.mode === 'song' && !jv?.on
   && armed !== null && armed === sel.t && !rec.on && !perf && !stem && song.tracks[armed]?.mode === 'steps';
 const heardTick = (ms = performance.now()) => engine.tickAt(ms - latencyMs());
-// The pass of the repeating section heard at tick h (the engine enters the next one a little ahead).
-function passAt(h) {
-  if (engine.secStart === undefined || !song.song[loopSec]) return null;
-  const length = song.song[loopSec].bars * M.barTicks(M.meterAt(song, loopSec));
-  return { start: h >= engine.secStart ? engine.secStart : engine.secStart - length, length };
-}
+const secTicks = si => song.song[si].bars * M.barTicks(M.meterAt(song, si)); // in the section's own meter
 function takeDown(n, vel, at) {
   if (!takeOn()) return false;
   if (!taking) takeTick();
@@ -896,11 +897,12 @@ function takeDown(n, vel, at) {
   const p = { t: heardTick(at), off: null, note: n, vel };
   taking.played.push(p);
   taking.open.set(n, p);
+  renderSong(); // the live lane
   return true;
 }
 function takeUp(n, at) {
   const p = taking?.open.get(n);
-  if (p) { p.off = heardTick(at); taking.open.delete(n); }
+  if (p) { p.off = heardTick(at); taking.open.delete(n); renderSong(); }
 }
 function closePass(start, length, partial = false) {
   const tk = taking, notes = TK.passNotes(tk.played, start, length);
@@ -910,52 +912,77 @@ function closePass(start, length, partial = false) {
   takes.set(key, e);
   e.count++;
   TK.keepTake(e.list, { n: e.count, notes, length, partial }, e.using);
-  if (e.count === 1) toast(`Take 1 of ${secName(tk.si)} on ${song.tracks[tk.ti].name} kept. Play it again for another; pick one beside the song to put it in.`);
-  renderInspector();
+  if (!takeHinted) { takeHinted = true; toast(`Take ${e.count} of ${secName(tk.si)} kept, in the lanes under ${song.tracks[tk.ti].name} on the timeline. Click a take to put it in the song; Original puts back what was there.`); }
+  renderSong();
 }
+let takeHinted = false;
 function endTaking() {
   const tk = taking;
   if (tk && tk.played.some(p => p.t >= tk.start - TK.EARLY)) closePass(tk.start, tk.length, true);
   taking = null;
-  renderInspector();
+  renderSong();
 }
+// A pass ends once the next section (or the same one again) has been heard for EARLY ticks: the
+// engine enters it up to 120 ms ahead of what you hear.
 function takeTick() {
   if (!takeOn()) { if (taking) endTaking(); return; }
-  const h = heardTick(), p = passAt(h);
-  if (!p) return;
-  if (!taking || taking.si !== loopSec || taking.ti !== armed) {
-    if (taking) endTaking();
-    taking = { si: loopSec, ti: armed, start: p.start, length: p.length, played: [], open: new Map() };
-    renderInspector();
+  const h = heardTick(), si = engine.section, start = engine.secStart;
+  if (start === undefined || !song.song[si]) return;
+  if (taking && taking.ti !== armed) endTaking();
+  if (!taking) {
+    if (h < start) return; // the section before is still being heard
+    taking = { si, ti: armed, start, length: secTicks(si), played: [], open: new Map() };
+    renderSong();
     return;
   }
-  if (p.start > taking.start && h >= p.start + TK.EARLY) {
-    closePass(taking.start, taking.length);
-    Object.assign(taking, { start: p.start, length: p.length });
+  if (start > taking.start && h >= start + TK.EARLY) {
+    const got = start - taking.start; // shorter when a jump left the section early
+    closePass(taking.start, Math.min(taking.length, got), got < taking.length);
+    Object.assign(taking, { si, start, length: secTicks(si) });
+    renderSong();
   }
 }
 setInterval(takeTick, 50);
 const secName = si => song.song[si]?.name || `Section ${si + 1}`;
 // Picking a take: it becomes what the track plays in the section (one undo step). The first pick
-// keeps what was there, which Original puts back; Keep forgets that.
+// keeps what was there (`before`), and each pick what it left (`after`), so Original puts back only
+// what picking changed and you haven't changed since. Keep forgets `before`.
+const takeSnap = (si, ti) => JSON.parse(JSON.stringify({ play: song.song[si].play[ti] ?? null, patterns: song.tracks[ti].patterns,
+  rate: song.tracks[ti].rate, pattern: song.tracks[ti].pattern, bars: song.song.map(x => x.bars),
+  plays: song.song.map(x => [x.play[ti] ?? null, x.fill?.[ti] ?? null]) }));
+const sameJSON = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 function useTake(si, ti, n) {
   const e = takes.get(takeKey(si, ti)), take = e?.list.find(x => x.n === n), t = song.tracks[ti];
   if (!take || !t || !song.song[si]) return;
-  if (e.before === null) e.before = JSON.stringify({ play: song.song[si].play[ti], patterns: t.patterns, rate: t.rate, pattern: t.pattern, bars: song.song.map(x => x.bars) });
+  const was = takeSnap(si, ti);
   if (!LP.setLoops(song, si, ti, [TK.takeLoop(take)])) { toast(`${t.name} has ${M.MAX_PATTERNS} patterns already.`, 'err'); return; }
+  if (!e.before) e.before = was;
+  e.after = takeSnap(si, ti);
   e.using = n;
   takeChanged(si, ti);
 }
 function originalTake(si, ti) {
   const e = takes.get(takeKey(si, ti)), t = song.tracks[ti];
-  if (!e?.before || !t) return;
-  const b = JSON.parse(e.before);
-  song.song[si].play[ti] = b.play;
-  Object.assign(t, { patterns: b.patterns, rate: b.rate, pattern: b.pattern });
-  b.bars.forEach((n, i) => { if (song.song[i]) song.song[i].bars = n; });
-  e.before = null;
-  e.using = null;
+  if (!e?.before || !e.after || !t || !song.song[si]) return;
+  const b = e.before, a = e.after, now = takeSnap(si, ti);
+  let kept = 0;
+  const back = (key, set) => { if (sameJSON(now[key], a[key])) set(b[key]); else if (!sameJSON(a[key], b[key])) kept++; };
+  back('play', v => { song.song[si].play[ti] = v; });
+  back('rate', v => { t.rate = v; });
+  back('pattern', v => { t.pattern = v; });
+  if (b.bars.length === song.song.length) b.bars.forEach((v, i) => {
+    if (now.bars[i] === a.bars[i]) song.song[i].bars = v; else if (a.bars[i] !== v) kept++;
+  });
+  for (const name of new Set([...Object.keys(a.patterns), ...Object.keys(b.patterns)])) {
+    // A pattern changed since, or now played somewhere else too, is left as it is.
+    const elsewhere = sn => sn.plays.filter((pf, i) => i !== si && pf.includes(name)).length;
+    if (!sameJSON(now.patterns[name], a.patterns[name]) || elsewhere(now) !== elsewhere(a)) { if (!sameJSON(a.patterns[name], b.patterns[name])) kept++; continue; }
+    if (b.patterns[name]) t.patterns[name] = b.patterns[name];
+    else { const u = M.patternUses(song, ti, name); if (!u.sections.length && !u.fills.length) M.removePattern(song, ti, name); }
+  }
+  e.before = e.after = e.using = null;
   takeChanged(si, ti);
+  if (kept) toast('Original put back what the take replaced; changes you made since were kept.');
 }
 function takeChanged(si, ti) {
   changed();
@@ -965,29 +992,55 @@ function takeChanged(si, ti) {
   renderSong();
 }
 function forgetTakes() { takes.clear(); taking = null; }
-// The takes of section si on track ti, for the panel (track and section).
-function takesHTML(si, ti, { title = true } = {}) {
-  const e = takes.get(takeKey(si, ti)), t = song.tracks[ti], here = taking && taking.si === si && taking.ti === ti;
-  if (!e?.list.length && armed !== ti) return '';
-  const hint = here ? `<p class="hint take-live">● Taking: each time ${esc(secName(si))} comes round, what you play is kept as a take.</p>`
-    : armed !== ti ? ''
-    : loopSec !== null ? `<p class="hint tip">Press Play and play over ⟳ ${esc(secName(loopSec))}: each time it comes round is a take, and you pick the one you want here.</p>`
-    : `<p class="hint tip">To play takes: ⟳ Loop it on a section and play over it. Each time it comes round is a take, and you pick the one you want here.</p>`;
-  const btns = (e?.list || []).map(x => `<button class="take${e.using === x.n ? ' on' : ''}" data-take="use" data-si="${si}" data-ti="${ti}" data-n="${x.n}"
-    title="Take ${x.n}${x.partial ? ' (stopped part-way)' : ''}: ${x.notes.length} note${x.notes.length === 1 ? '' : 's'}. Click to play it in ${esc(secName(si))}">${x.n}${x.partial ? '…' : ''}</button>`).join('');
-  return `<div class="insp-group takes">${title ? `<h4>Takes · ${esc(secName(si))}</h4>` : `<h4>${esc(t.name)}</h4>`}
-    ${btns ? `<span class="insp-row take-row">${btns}</span>` : ''}
-    ${e?.before ? `<span class="insp-row"><button class="ghost small" data-take="original" data-si="${si}" data-ti="${ti}" title="Put back what ${esc(t.name)} played here before you picked a take">Original</button>
-      <button class="ghost small" data-take="keep" data-si="${si}" data-ti="${ti}" title="Keep take ${e.using} (Original then has nothing to go back to; Undo still does)">Keep</button></span>` : ''}
-    ${hint}</div>`;
+// The take lanes under a track on the timeline: one row per track that has takes or is armed, a cell
+// per section holding a lane per take (its notes drawn small; the one in use lit), the pass being
+// played as a red lane, and Original once a take is in.
+function takesRowHTML(ti, col, starts) {
+  const t = song.tracks[ti];
+  if (!t || t.mode !== 'steps') return '';
+  const any = taking?.ti === ti || song.song.some((x, si) => takes.get(takeKey(si, ti))?.list.length);
+  if (!any && armed !== ti) return '';
+  const label = `<div class="tl-label tl-takes-label" title="Takes: what you played over each section while ${esc(t.name)} was armed"><span class="dot" style="background:${COLORS[ti]}"></span>Takes</div>`;
+  if (!any) return `${label}<div class="tl-takes-hint hint" style="grid-column:2 / -1">Press Play and play along: each section you play over becomes a take here (loop a section to play it several times).</div>`;
+  return label + song.song.map((x, si) => takesCellHTML(ti, si, col(starts[si]))).join('');
 }
+function takesCellHTML(ti, si, column) {
+  const e = takes.get(takeKey(si, ti)), len = secTicks(si), t = song.tracks[ti];
+  const lanes = (e?.list || []).map(x => `<button class="tl-take${e.using === x.n ? ' on' : ''}" data-take="use" data-si="${si}" data-ti="${ti}" data-n="${x.n}"
+    title="Take ${x.n}${x.partial ? ' (stopped part-way)' : ''}: ${x.notes.length} note${x.notes.length === 1 ? '' : 's'}. Click to play it in ${esc(secName(si))}; right-click for more"><b>${x.n}${x.partial ? '…' : ''}</b>${takeNotesSVG(x.notes, len)}</button>`);
+  if (taking && taking.ti === ti && taking.si === si) {
+    const h = heardTick(), notes = taking.played.filter(p => p.t >= taking.start - TK.EARLY)
+      .map(p => ({ raw: p.t - taking.start, len: Math.max(6, (p.off ?? h) - p.t), note: p.note }));
+    lanes.push(`<div class="tl-take live" title="Being played: kept as take ${(e?.count || 0) + 1} when ${esc(secName(si))} ends"><b>●</b>${takeNotesSVG(notes, len)}</div>`);
+  }
+  const orig = e?.before ? `<button class="tl-take-orig" data-take="original" data-si="${si}" data-ti="${ti}" title="Put back what ${esc(t.name)} played here before you picked a take">↺ Original</button>` : '';
+  return `<div class="tl-takes" style="grid-column:${column} / span ${song.song[si].bars};--c:${COLORS[ti]}">${lanes.join('')}${orig}</div>`;
+}
+function takeNotesSVG(notes, len) {
+  if (!notes.length) return '';
+  const ps = notes.map(n => n.note);
+  let lo = Math.min(...ps), hi = Math.max(...ps);
+  if (hi - lo < 12) { const m = (lo + hi) / 2; lo = m - 6; hi = m + 6; }
+  const r = v => Math.round(v * 10) / 10;
+  return `<svg viewBox="0 0 ${len} 100" preserveAspectRatio="none" aria-hidden="true">${notes.map(n => `<rect x="${r(Math.max(0, n.raw))}" y="${r(6 + (hi - n.note) / (hi - lo) * 70)}" width="${r(Math.max(len / 200, Math.min(n.len, len - n.raw)))}" height="18"/>`).join('')}</svg>`;
+}
+document.addEventListener('contextmenu', e => {
+  const b = e.target.closest('.tl-take[data-n]');
+  if (!b) return;
+  const si = +b.dataset.si, ti = +b.dataset.ti, n = +b.dataset.n, x = takes.get(takeKey(si, ti));
+  ctxMenu(e, `Take ${n} · ${secName(si)}`, [
+    { label: `Play take ${n} here`, run: () => useTake(si, ti, n) },
+    ...(x?.before ? [{ label: 'Original (what was here before)', run: () => originalTake(si, ti) },
+      { label: 'Keep this (forget what was here)', run: () => { x.before = x.after = null; renderSong(); } }] : []),
+    { label: `Forget these takes`, run: () => { takes.delete(takeKey(si, ti)); renderSong(); } },
+  ]);
+});
 document.addEventListener('click', e => {
   const b = e.target.closest('[data-take]');
   if (!b) return;
   const si = +b.dataset.si, ti = +b.dataset.ti;
   if (b.dataset.take === 'use') useTake(si, ti, +b.dataset.n);
   else if (b.dataset.take === 'original') originalTake(si, ti);
-  else if (b.dataset.take === 'keep') { const x = takes.get(takeKey(si, ti)); if (x) x.before = null; renderInspector(); }
 });
 
 // ---- recording: while playing with Rec on, keys played go into the selected track ----
@@ -1151,7 +1204,7 @@ function renderAll() {
 // ---- the chord track (chords.js does the music) ----
 // The song's progression, typed or picked from common ones in the song's key, shown bar by bar
 // (the chord playing now lit), and how each track follows it. Nothing follows until you say so.
-const FOLLOW_OPTS = [['', 'Plays as written'], ['move', 'Moves with the chords'], ['fit', 'Fits to the chords']];
+const FOLLOW_OPTS = [['', 'Plays as written'], ['move', 'Moves with the chords'], ['fit', 'Fits to the chords'], ['keep', 'Keeps its line']];
 const POOL_FOLLOW = [['', 'Plays its pool'], ['move', 'Plays the chords']];
 const followText = t => (t.mode === 'pool' ? 'plays the chords' : t.follow === 'fit' ? 'fits to the chords' : 'moves with the chords');
 function chordBarsHTML(text = song.chords) {
@@ -1164,6 +1217,9 @@ function chordBarsHTML(text = song.chords) {
     : '<p class="hint">No chords yet. Type a progression, or pick a common one.</p>')
     + (errors.length ? `<p class="hint warn">Not chords: ${errors.map(esc).join(', ')} (skipped). Try names like Am, F#m7, Bbmaj7, Csus4, D/F#.</p>` : '');
 }
+// The Chords panel: the progression (typed, or picked from ideas), finding the chords the song's
+// notes outline, and how each track follows. `chordUI` holds what's open in it (not saved).
+const chordUI = { ideas: null, seed: 1, found: null, hear: [] };
 function renderChords() {
   const el = $('#chords'), following = song.tracks.filter(t => t.follow && !isDrums(t));
   el.hidden = !prefs.chordsOpen;
@@ -1172,20 +1228,75 @@ function renderChords() {
   if (!prefs.chordsOpen) return;
   if (document.activeElement?.id === 'chord-text') return; // don't replace the box being typed in
   const key = song.scale ? M.scaleLabel(song.scale) : 'C major', ref = M.NOTE_NAMES[CH.referenceRoot(song, song.chords)];
+  const opts = t => (t.mode === 'pool' ? POOL_FOLLOW : FOLLOW_OPTS.filter(([v]) => v !== 'keep' || song.written || t.follow === 'keep'));
   const tracks = song.tracks.map((t, ti) => isDrums(t) ? '' : `<label class="cfollow"><span class="dot" style="background:${COLORS[ti]}"></span>${esc(t.name)}
-    <select data-act="follow" data-t="${ti}">${(t.mode === 'pool' ? POOL_FOLLOW : FOLLOW_OPTS).map(([v, l]) => `<option value="${v}" ${(t.mode === 'pool' ? (t.follow ? 'move' : '') : t.follow || '') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>`).join('');
-  el.innerHTML = `<div class="chord-edit">
+    <select data-act="follow" data-t="${ti}">${opts(t).map(([v, l]) => `<option value="${v}" ${(t.mode === 'pool' ? (t.follow ? 'move' : '') : t.follow || '') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>`).join('');
+  const hearBtn = (text, label = '▶') => `<button class="ghost small" data-act="ch-hear" data-text="${esc(text)}" title="Hear it, a chord a bar at the song's tempo">${label}</button>`;
+  // Ideas: the common progressions in the key and some made up, best fit to what's written first.
+  const ideas = chordUI.ideas ? `<div class="chord-ideas"><div class="ch-head"><b>Ideas in ${esc(key)}</b>${chordUI.ideas.some(p => p.fit !== null) ? `<span class="hint">those that fit ${esc(song.tracks.filter(t => !isDrums(t) && (!t.follow || t.follow === 'keep')).map(t => t.name).join(', '))} best first (tracks that follow fit any)</span>` : ''}
+      <span class="spacer"></span><button class="ghost small" data-act="ch-more">More ideas</button><button class="ghost small" data-act="ch-close" title="Close the ideas">✕</button></div>
+      ${chordUI.ideas.map(p => `<div class="csug">${hearBtn(p.text)}<span class="ctext">${esc(p.text)}</span>
+        <span class="dim">${esc(p.numerals)}${p.name ? ` · ${esc(p.name)}` : ''}${p.feel ? ` · ${esc(p.feel)}` : ''}</span>
+        ${p.fit !== null ? `<span class="cfit" title="How well it fits the notes already in the song">${fitWords(p.fit)}</span>` : ''}
+        <button class="small" data-act="ch-use" data-text="${esc(p.text)}">Use</button></div>`).join('')}</div>` : '';
+  const f = chordUI.found;
+  const found = !f ? '' : !f.text ? `<div class="chord-found"><p class="hint">No notes to find chords in: only drum tracks have notes. <button class="ghost small" data-act="ch-found-close">OK</button></p></div>`
+    : `<div class="chord-found"><div class="ch-head"><b>Found in ${esc(f.used.map(ti => song.tracks[ti]?.name).filter(Boolean).join(', '))}</b>
+        <span class="hint">${f.period < f.bars.length ? `repeats every ${f.period} bar${f.period > 1 ? 's' : ''}` : `${f.bars.length} bars`} · ${fitWords(f.sure)} fit</span>
+        <span class="spacer"></span><button class="ghost small" data-act="ch-found-close" title="Close">✕</button></div>
+      <div class="csug">${hearBtn(f.text)}<span class="ctext">${esc(f.text)}</span></div>
+      <div class="insp-row"><button class="small" data-act="ch-found-use" title="Set these as the song's chords and let ${esc(f.used.filter(ti => !song.tracks[ti]?.follow).map(ti => song.tracks[ti]?.name).join(', ') || 'the tracks')} keep their lines when you change them">Use these, and let the parts follow</button>
+        <button class="ghost small" data-act="ch-found-show" title="Set these as the song's chords; no track changes how it plays">Just show them</button></div></div>`;
+  const written = song.written ? `<div class="chord-written"><span>Your parts are written over <b>${esc(song.written)}</b>.${song.written === song.chords ? ' Change the chords above, and tracks that keep their lines move with them.' : ' Tracks that keep their lines move from these to the chords above.'}</span>
+      ${song.written !== song.chords ? `<button class="ghost small" data-act="ch-back" title="Make the song's chords these again">Back to these</button>` : ''}
+      <button class="ghost small" data-act="ch-forget" title="Forget which chords the parts were written over (tracks that kept their lines play as written)">Forget</button></div>` : '';
+  el.innerHTML = `<p class="hint tip">The chords under the song, a bar each, round and round. Tracks set to follow change with them, so you can try another progression without rewriting your parts.</p>
+    <div class="chord-edit">
       <input id="chord-text" data-act="chords" spellcheck="false" autocomplete="off" placeholder="e.g. Am | F | C | G  (| between bars)" value="${esc(song.chords)}"
         title="Bars separated by | ; chords in a bar share it (Am F = half a bar each); - holds the chord before; % repeats the bar before; N.C. = no chord">
-      <select data-act="chords-common" title="Common progressions in the song's scale (set it in the top bar)"><option value="">Common in ${esc(key)}${song.scale ? '' : ' (no scale set)'}…</option>${
-        CH.commonProgressions(song.scale).map(p => `<option value="${esc(p.text)}">${esc(p.name)}: ${esc(p.text.replaceAll(' | ', ' '))} · ${esc(p.numerals)}</option>`).join('')}</select>
-      ${song.chords ? '<button class="ghost small" data-act="chords-clear">Clear</button>' : ''}
+      <button class="small" data-act="ch-ideas" title="Progressions in ${esc(key)} to hear and pick from">Ideas…</button>
+      <button class="small" data-act="ch-find" title="Work out the chords the notes in the song outline">Find in the song</button>
+      ${song.chords ? `${hearBtn(song.chords, '▶ Hear')}<button class="ghost small" data-act="chords-clear">Clear</button>` : ''}
     </div>
     <div class="chord-show">${chordBarsHTML()}</div>
+    ${found}${ideas}${written}
     <div class="chord-follow"><b>Tracks</b>${tracks || '<span class="hint">Only drum tracks: they never follow chords.</span>'}</div>
-    <p class="hint"><b>Moves</b>: write the pattern in ${esc(ref)}; it follows each chord's root (basslines, riffs). <b>Fits</b>: notes go to the nearest chord note (chords, pads, melodies).${
+    <p class="hint"><b>Moves</b>: written in ${esc(ref)}, it follows each chord's root (basslines, riffs). <b>Fits</b>: its notes go to the nearest chord note (chords, pads).${song.written ? ' <b>Keeps its line</b>: written over your own chords; chord notes go to the same notes of the new chord and the rest move with it (melodies, parts already written).' : ''}${
       song.chords && !following.length ? ' <b>No track follows yet.</b>' : ''}</p>`;
   paintChords();
+}
+const fitWords = v => (v >= 0.75 ? 'close' : v >= 0.5 ? 'good' : v >= 0.25 ? 'loose' : 'poor');
+// The ideas list: common progressions in the key, then made-up ones, ranked by fit when anything's written.
+function chordIdeas() {
+  const common = CH.commonProgressions(song.scale);
+  const made = CH.suggestProgressions(song.scale, { count: 8, seed: chordUI.seed, avoid: common.map(p => p.text) });
+  const list = chordUI.seed === 1 ? [...common, ...made] : made;
+  chordUI.ideas = CT.rankByFit(song, list).slice(0, 10);
+}
+// Plays a progression once, a chord a bar, on the selected track (or the first that isn't drums).
+function hearProgression(text) {
+  const playing = chordUI.hear.length;
+  stopHearing();
+  if (playing) return; // the same button again stops it
+  const ti = !isDrums(song.tracks[sel.t]) ? sel.t : song.tracks.findIndex(t => !isDrums(t));
+  if (ti < 0) { toast('Chords need a track that isn\'t drums to play them on.'); return; }
+  const slots = CH.parseProgression(text).bars.flatMap(b => b.map(c => ({ c, len: 1 / b.length })));
+  const barMs = 60000 / song.bpm * M.meterParts(song.meter).n * (4 / M.meterParts(song.meter).d);
+  let at = 0;
+  for (const { c, len } of slots) {
+    const ms = len * barMs;
+    if (c) chordUI.hear.push(setTimeout(() => { const stops = CH.chordPool(c, [55]).map(n => noteNow(ti, n, 85)); chordUI.hear.push(setTimeout(() => stops.forEach(f => f?.()), ms * 0.92)); }, at));
+    at += ms;
+  }
+  chordUI.hear.push(setTimeout(stopHearing, at + 50));
+}
+function stopHearing() { chordUI.hear.forEach(clearTimeout); chordUI.hear = []; }
+function setChords(text, said) {
+  song.chords = M.cleanChords(text);
+  changed();
+  renderChords();
+  renderSong();
+  if (said) toast(said);
 }
 // Lights the chord playing now (about four times a second).
 function paintChords() {
@@ -1205,14 +1316,35 @@ $('#chords-col').onclick = () => { prefs.chordsOpen = !prefs.chordsOpen; savePre
 $('#chords').addEventListener('change', e => {
   const act = e.target.dataset.act;
   if (act === 'chords') { song.chords = M.cleanChords(e.target.value); changed(); e.target.blur(); renderChords(); renderSong(); }
-  else if (act === 'chords-common' && e.target.value) { song.chords = e.target.value; changed(); renderChords(); renderSong(); }
   else if (act === 'follow') { const ti = +e.target.dataset.t; if (!song.tracks[ti]) { renderChords(); return; } song.tracks[ti].follow = e.target.value || null; changed(); renderChords(); renderTrack(ti); }
 });
 $('#chords').addEventListener('keydown', e => { if (e.target.id === 'chord-text' && e.key === 'Enter') e.target.blur(); });
 // While typing, the bars show what you've typed (the song changes when you press Enter or leave the box).
 $('#chords').addEventListener('input', e => { if (e.target.id === 'chord-text') $('#chords .chord-show').innerHTML = chordBarsHTML(M.cleanChords(e.target.value)); });
 $('#chords').addEventListener('click', e => {
-  if (e.target.closest('[data-act="chords-clear"]')) { song.chords = ''; changed(); renderChords(); renderSong(); return; }
+  const act = e.target.closest('[data-act]')?.dataset.act, text = e.target.closest('[data-text]')?.dataset.text;
+  if (act === 'chords-clear') { setChords(''); return; }
+  if (act === 'ch-hear') { hearProgression(text); return; }
+  if (act === 'ch-ideas' || act === 'ch-more') { if (act === 'ch-more') chordUI.seed++; chordIdeas(); renderChords(); return; }
+  if (act === 'ch-close') { chordUI.ideas = null; chordUI.seed = 1; renderChords(); return; }
+  if (act === 'ch-use') { stopHearing(); setChords(text, song.tracks.some(t => t.follow && !isDrums(t)) ? '' : 'Chords set. No track follows them yet: choose how each one follows under Tracks.'); return; }
+  if (act === 'ch-find') { chordUI.found = CT.findSongChords(song); renderChords(); return; }
+  if (act === 'ch-found-close') { chordUI.found = null; renderChords(); return; }
+  if (act === 'ch-found-use' || act === 'ch-found-show') {
+    const f = chordUI.found;
+    if (!f?.text) return;
+    let keep = [];
+    if (act === 'ch-found-use') {
+      song.written = f.text;
+      keep = f.used.filter(ti => song.tracks[ti] && !song.tracks[ti].follow && song.tracks[ti].mode === 'steps');
+      keep.forEach(ti => { song.tracks[ti].follow = 'keep'; });
+    }
+    chordUI.found = null;
+    setChords(f.text, keep.length ? `Chords set. ${keep.map(ti => song.tracks[ti].name).join(', ')} keep${keep.length === 1 ? 's' : ''} its line: change the chords and ${keep.length === 1 ? 'it moves' : 'they move'} with them.` : '');
+    return;
+  }
+  if (act === 'ch-back') { setChords(song.written); return; }
+  if (act === 'ch-forget') { delete song.written; song.tracks.forEach(t => { if (t.follow === 'keep') t.follow = null; }); setChords(song.chords); return; }
   const b = e.target.closest('button.chord');
   if (b) hearChord(CH.parseProgression(song.chords).bars[+b.dataset.bar]?.[+b.dataset.slot]);
 });
@@ -1878,7 +2010,7 @@ function renderSong() {
     const cs = prog[b % prog.length].map(c => (c ? c.name : 'N.C.'));
     return `<div class="tl-chord${starts.includes(b) ? ' first' : ''}" style="grid-column:${col(b)}" title="Bar ${b + 1}: ${esc(cs.join(' '))}">${esc(cs.join(' '))}</div>`;
   }).join('') : '';
-  const trackRows = song.tracks.map((t, ti) => tlRowHTML(ti) + song.song.map((x, i) => cellHTML(ti, i, col(starts[i]))).join('')).join('');
+  const trackRows = song.tracks.map((t, ti) => tlRowHTML(ti) + song.song.map((x, i) => cellHTML(ti, i, col(starts[i]))).join('') + takesRowHTML(ti, col, starts)).join('');
   const loopBand = loopSec !== null && song.song[loopSec] ? `<div class="tl-loop" style="left:${TL_LABEL + starts[loopSec] * bw}px;width:${song.song[loopSec].bars * bw}px" title="Looping ${esc(secName(loopSec))}"></div>` : '';
   const html = `<div class="timeline-wrap"><div class="timeline" style="grid-template-columns:${TL_LABEL}px repeat(${total}, ${bw}px);--bw:${bw}px">
       <div class="tl-label">Sections</div>${secRow}<div class="tl-label hint">Bar</div>${barRow}${chordRow}${trackRows}${autoHTML(total, bw)}
@@ -1936,7 +2068,7 @@ function tlRowHTML(ti) {
     <span class="tl-id"><button class="tl-nm" data-act="tl-track" data-t="${ti}" title="Open ${esc(t.name)} in the editor"><span class="dot" style="background:${COLORS[ti]}"></span>${esc(t.name)}</button>
       <button class="tl-snd${missing ? ' missing' : ''}" data-act="tl-sound" data-t="${ti}" data-tsound="${ti}" title="${esc(t.name)} plays ${esc(snd)}. Click to choose another sound">${esc(snd)}</button></span>
     <span class="ms">
-      <button data-act="tl-arm" data-t="${ti}" class="${armed === ti ? 'arm-on' : ''}" title="${armed === ti ? 'Armed: notes you play go into this track. Click to disarm.' : 'Arm: notes you play on your keyboard go into this track (steps when stopped, the note pool when latched, takes over a looped section)'}">${icon('arm')}</button>
+      <button data-act="tl-arm" data-t="${ti}" class="${armed === ti ? 'arm-on' : ''}" title="${armed === ti ? 'Armed: notes you play go into this track. Click to disarm.' : 'Arm: notes you play on your keyboard go into this track (steps when stopped, the note pool when latched, takes of each section while playing)'}">${icon('arm')}</button>
       <button data-act="tl-mute" data-t="${ti}" class="${t.mute ? 'm-on' : ''}" title="Mute: silence this track">M</button>
       <button data-act="tl-solo" data-t="${ti}" class="${t.solo ? 's-on' : ''}" title="Solo: hear only soloed tracks">S</button>
     </span></div>`;
@@ -2007,7 +2139,6 @@ function boxShared(ti, si) {
 function edHeadHTML(ti) {
   const t = song.tracks[ti];
   const who = `<span class="dot" style="background:${COLORS[ti]}"></span><b>${esc(t.name)}</b>`;
-  const takes = t.mode === 'steps' ? takesHTML(loopSec ?? songSel, ti) : '';
   const si = edSec, x = song.song[si], p = x.play[ti], fill = x.fill?.[ti];
   const others = boxShared(ti, si);
   const names = M.patternNames(t);
@@ -2023,7 +2154,7 @@ function edHeadHTML(ti) {
     <span class="spacer"></span>
     <label class="field" title="While playing, the editor moves to the section that's playing (and turns long patterns' pages)"><input type="checkbox" data-act="ed-follow"${prefs.follow ? ' checked' : ''}> Follow</label>
     ${edMenusHTML(ti)}
-  </div>${takes ? `<div class="ed-takes">${takes}</div>` : ''}`;
+  </div>`;
 }
 
 // The shown pattern's length, in bars, in the editor's heading (exact steps stay in Pattern ▾).
@@ -2064,7 +2195,6 @@ function secPanelHTML() {
         ${song.tracks.map((t, ti) => `<label class="field"><span class="dot" style="background:${COLORS[ti]}"></span>${esc(t.name)} <select data-act="sec-play-pat" data-t="${ti}">${options([['', 'silent'], ...M.patternNames(t).map(p => [p, p])], sec.play[ti] || '')}</select></label>`).join('')}</div>
       <div class="sec-fills"><span class="hl" title="A track can play another pattern in this section's last bar, e.g. a drum fill into the next section (also when it's silent in the section)">Fill in the last bar</span>
         ${song.tracks.map((t, ti) => `<label class="field"><span class="dot" style="background:${COLORS[ti]}"></span>${esc(t.name)} <select data-act="sec-fill" data-t="${ti}">${options([['', '—'], ...M.patternNames(t).map(p => [p, p])], sec.fill?.[ti] || '')}</select></label>`).join('')}</div>
-      ${(() => { const h = song.tracks.map((t, ti) => (t.mode === 'steps' ? takesHTML(songSel, ti, { title: false }) : '')).join(''); return h ? `<div class="sec-takes"><span class="hl">Takes</span>${h}</div>` : ''; })()}
     </div>`;
 }
 
@@ -2167,8 +2297,7 @@ onSong('pointerdown', e => {
   if (!p) { p = pos(e); l.points.push(p); l.points.sort((a, b) => a.at - b.at); renderSong(); }
   const move = ev => { Object.assign(p, pos(ev)); l.points.sort((a, b) => a.at - b.at); renderSong(); };
   const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); changed(); renderSong(); };
-  addEventListener('pointermove', move);
-  addEventListener('pointerup', up);
+  dragUntilUp(move, up);
 });
 onSong('contextmenu', e => {
   const hit = e.target.closest('.tl-auto .ap');
@@ -2644,7 +2773,7 @@ function rollHTML(ti) {
   const R = rollRows(ti), rh = rollRowPx(ti), top = rollTop(ti), bottom = top - R + 1, notes = M.rollNotes(pat);
   const rows = Array.from({ length: R }, (_, k) => top - k), black = m => [1, 3, 6, 8, 10].includes(m % 12);
   const above = notes.filter(x => x.note > top).length, below = notes.filter(x => x.note < bottom).length;
-  const pct = x => `${(x / PS) * 100}%`, isSel = x => v.rollSel && v.rollSel.i === x.i && v.rollSel.note === x.note;
+  const pct = x => `${(x / PS) * 100}%`, picked = new Set(picksOf(v).map(noteKey)), isSel = x => picked.has(noteKey(x));
   const shown = notes.filter(x => x.i < end && x.i + x.len > start && x.note <= top && x.note >= bottom);
   const keys = rows.map(m => `<div class="rk${black(m) ? ' b' : ''}${M.inScale(m, song.scale) ? '' : ' out'}" data-act="roll-key" data-n="${m}" title="${M.noteName(m)}: click to hear it">${m % 12 === 0 || !black(m) && m === top ? M.noteName(m) : ''}</div>`).join('');
   const lanes = rows.map((m, k) => `<div class="rrow${black(m) ? ' b' : ''}${M.inScale(m, song.scale) ? '' : ' out'}${m % 12 === 0 ? ' c' : ''}" style="top:${(k / R) * 100}%"></div>`).join('');
@@ -2659,7 +2788,8 @@ function rollHTML(ti) {
   const cols = Array.from({ length: PS }, (_, k) => start + k).map((i, k) => `<div class="rcol${lineOf(i)}${i >= pat.length ? ' beyond' : ''}${sel.open && sel.t === ti && sel.i === i ? ' cursor' : ''}" data-s="${i}" style="left:${pct(k)};width:${pct(1)}"></div>`).join('');
   const blocks = shown.map(x => {
     const a = Math.max(x.i, start), b = Math.min(x.i + x.len, end, pat.length);
-    return `<div class="rn${isSel(x) ? ' sel' : ''}${x.i < start ? ' cont' : ''}" data-i="${x.i}" data-n="${x.note}" title="${M.noteName(x.note)}, step ${x.i + 1}, ${x.len} step${x.len > 1 ? 's' : ''}, velocity ${x.vel}"
+    const gate = pat.steps.find(st => st.i === x.i)?.gate ?? 100;
+    return `<div class="rn${isSel(x) ? ' sel' : ''}${x.i < start ? ' cont' : ''}" data-i="${x.i}" data-n="${x.note}" title="${M.noteName(x.note)}, step ${x.i + 1}, ${x.len} step${x.len > 1 ? 's' : ''}, velocity ${x.vel}, gate ${gate}%"
       style="left:${pct(a - start)};width:${pct(b - a)};top:${((top - x.note) / R) * 100}%;height:${100 / R}%;--v:${Math.round(45 + 55 * x.vel / 127)}%">${b - a >= 2 && rh >= 12 && PS <= 64 ? `<span>${M.noteName(x.note)}</span>` : ''}${x.i + x.len <= end ? '<i class="rh"></i>' : ''}</div>`;
   }).join('');
   const vels = notes.filter(x => x.i >= start && x.i < end).sort((a, b) => isSel(a) - isSel(b)).map(x =>
@@ -2671,13 +2801,71 @@ function rollHTML(ti) {
     <div class="roll-main">
       <div class="roll-ruler" aria-hidden="true">${ruler}</div>
       <div class="roll-grid" style="--rows:${R}">${lanes}${cols}${blocks}</div>
-      <div class="roll-vel" title="Velocity: drag up or down on a note's bar (the selected note, or every note starting there)">${vels}</div>
+      <div class="roll-vel" title="How hard each note is played (velocity): drag a stem up or down, or drag across to draw several. White ones are selected notes (click a note above to select it, ⇧-click or ⇧-drag a box for several, Esc to let go): with notes selected, only they change; otherwise every note starting at that step does."><span class="rv-label">Velocity${picked.size > 1 ? ` · ${picked.size} selected notes` : picked.size ? ' · selected note' : ''}</span>${vels}</div>
     </div>
   </div>
   <div class="lane-tools"><label class="field" title="How long a new note is when you click (drag to draw it longer)">New notes <select data-act="roll-len">${options([1, 2, 3, 4, 6, 8, 12, 16].map(k => [k, `${k} step${k > 1 ? 's' : ''}`]), v.rollLen)}</select></label>
-    <span class="hint tip">Click to add a note (drag to draw it longer), drag a note to move it, drag its end to change its length, right-click to remove it. Selected: ↑ ↓ ← → move it, Delete removes it.</span></div>`;
+    ${rollVelHTML(ti, notes)}
+    <span class="hint tip">Click to add a note (drag to draw it longer), drag a note to move it, drag its end to change its length, right-click to remove it. ⇧-click notes or ⇧-drag a box to select several, ⌘A all; selected notes move, change and delete together (↑ ↓ ← →, Delete, Velocity, Gate).</span></div>`;
+}
+// The Velocity and Gate boxes under the roll: for the selected notes, else every note in the pattern
+// (blank with their range when they differ), each with Make even (all to their average) when they
+// differ. Gate is a step's: how much of its last step a note sounds for.
+function rollVelHTML(ti, notes) {
+  if (!notes.length) return '';
+  const v = views[ti], pat = viewPattern(ti), chosen = pickedIn(v, notes), set = chosen.length ? chosen : notes;
+  const who = chosen.length > 1 ? `${chosen.length} selected notes` : chosen.length ? 'selected note' : 'all notes';
+  const box = (act, label, vals, help) => {
+    const lo = Math.min(...vals), hi = Math.max(...vals), avg = Math.round(vals.reduce((x, y) => x + y, 0) / vals.length), unit = act === 'roll-gate' ? '%' : '';
+    return `<label class="field" title="${help}">${label}, ${who} <input type="number" data-act="${act}" min="1" max="${act === 'roll-gate' ? 100 : 127}" value="${lo === hi ? lo : ''}" placeholder="${lo}–${hi}${unit}">${unit}</label>
+      ${lo === hi ? '' : `<button class="ghost small" data-act="${act}-even" data-v="${avg}" title="Set them all to ${avg}${unit}, their average">Make even (${avg}${unit})</button>`}`;
+  };
+  const gateOf = x => pat.steps.find(st => st.i === x.i)?.gate ?? 100;
+  return box('roll-vel', 'Velocity', set.map(x => x.vel), 'How hard the notes are played, 1-127: type a number to set them all (select notes to set only those)')
+    + box('roll-gate', 'Gate', set.map(gateOf), 'How much of its last step each note sounds for, 1-100%: lower is shorter and more detached (select notes to set only those)');
+}
+// Sets the velocity, or the gate, of the selected notes, else of every note in the pattern. One undo step.
+function setRollVel(ti, vel) {
+  vel = Math.max(1, Math.min(127, Math.round(vel)));
+  const v = views[ti], pat = viewPattern(ti), notes = M.rollNotes(pat), chosen = pickedIn(v, notes);
+  for (const x of chosen.length ? chosen : notes) x.vel = vel;
+  M.setRollNotes(pat, notes);
+  rollCommit(ti);
+}
+function setRollGate(ti, gate) {
+  gate = Math.max(1, Math.min(100, Math.round(gate)));
+  const v = views[ti], pat = viewPattern(ti), chosen = pickedIn(v, M.rollNotes(pat)), at = new Set(chosen.map(x => x.i));
+  for (const st of pat.steps) if (st.notes.length && (!chosen.length || at.has(st.i))) st.gate = gate;
+  rollCommit(ti);
 }
 // A finished piano-roll gesture: one undo step, and redraw.
+// The piano roll's selection: v.rollPick lists every selected note ({i, note}); v.rollSel is the last
+// one picked, whose step the strip above the grid shows. ⇧/⌘-click adds or takes away a note,
+// ⇧-drag on an empty spot selects the notes in a box, ⌘A all of them; moving, arrows, Delete, the
+// velocity lane and the Velocity and Gate boxes act on all selected notes.
+const picksOf = v => (v.rollSel ? (v.rollPick?.length ? v.rollPick : [v.rollSel]) : []); // no rollSel = nothing selected
+const noteKey = x => `${x.i}:${x.note}`;
+function setPicks(ti, list) {
+  const v = views[ti];
+  v.rollPick = list.map(x => ({ i: x.i, note: x.note }));
+  v.rollSel = v.rollPick.at(-1) || null;
+  if (v.rollSel) { sel = { t: ti, i: v.rollSel.i, open: true }; } else sel.open = false;
+}
+// The selected notes among a list from M.rollNotes.
+const pickedIn = (v, notes) => { const k = new Set(picksOf(v).map(noteKey)); return notes.filter(x => k.has(noteKey(x))); };
+// Follows a drag until the button comes up. Listening for pointerup alone missed a button let go
+// outside this frame (over the top bar, another panel, outside the window): the drag went on, and
+// the next time the mouse crossed the piano roll it carried the note along with it (a bass note
+// moved seven steps that way). So a move with no button down, a cancelled pointer or the window
+// losing focus also ends it.
+function dragUntilUp(move, up, kind = 'pointermove') {
+  const end = ev => {
+    removeEventListener(kind, follow); removeEventListener('pointerup', end); removeEventListener('pointercancel', end); removeEventListener('blur', end);
+    up(ev);
+  };
+  const follow = ev => (ev.buttons === 0 ? end(ev) : move(ev));
+  addEventListener(kind, follow); addEventListener('pointerup', end); addEventListener('pointercancel', end); addEventListener('blur', end);
+}
 function rollCommit(ti) { changed(); renderTrack(ti); }
 onTracks('pointerdown', e => {
   const grid = e.target.closest('.roll-grid');
@@ -2685,9 +2873,39 @@ onTracks('pointerdown', e => {
   e.preventDefault();
   const ti = +trackEl(e).dataset.t, v = views[ti], pat = viewPattern(ti), PS = pageSize(ti), start = v.page * PS, top = rollTop(ti), R = rollRows(ti);
   const r = grid.getBoundingClientRect(), at = ev => ({ col: Math.floor((ev.clientX - r.left) / (r.width / PS)), row: Math.floor((ev.clientY - r.top) / (r.height / R)) });
-  const notes = M.rollNotes(pat), el = e.target.closest('.rn'), p0 = at(e);
+  const notes = M.rollNotes(pat), el = e.target.closest('.rn'), p0 = at(e), adding = e.shiftKey || e.metaKey || e.ctrlKey;
   let target = el && notes.find(x => x.i === +el.dataset.i && x.note === +el.dataset.n), mode = target ? (e.target.classList.contains('rh') ? 'resize' : 'move') : 'draw';
   if (target && e.altKey) { notes.splice(notes.indexOf(target), 1); M.setRollNotes(pat, notes); v.rollSel = null; rollCommit(ti); return; }
+  // ⇧/⌘-click a note: in or out of the selection.
+  if (target && adding) {
+    const list = picksOf(v).filter(x => noteKey(x) !== noteKey(target));
+    setPicks(ti, list.length < picksOf(v).length ? list : [...list, target]);
+    if (v.rollSel) preview(ti, target.note);
+    renderTrack(ti);
+    return;
+  }
+  // ⇧/⌘-drag on an empty spot: a box; the notes it touches join the selection.
+  if (!target && adding) {
+    const band = document.createElement('div');
+    band.className = 'roll-band';
+    grid.append(band);
+    const before = picksOf(v);
+    let box = null;
+    const show = ev => {
+      const p = at(ev), c0 = Math.min(p0.col, p.col), c1 = Math.max(p0.col, p.col), r0 = Math.min(p0.row, p.row), r1 = Math.max(p0.row, p.row);
+      box = { i0: start + c0, i1: start + c1, hi: top - r0, lo: top - r1 };
+      Object.assign(band.style, { left: `${(c0 / PS) * 100}%`, width: `${((c1 - c0 + 1) / PS) * 100}%`, top: `${(r0 / R) * 100}%`, height: `${((r1 - r0 + 1) / R) * 100}%` });
+    };
+    show(e);
+    dragUntilUp(show, () => {
+      band.remove();
+      const inBox = notes.filter(x => x.i <= box.i1 && x.i + x.len > box.i0 && x.note <= box.hi && x.note >= box.lo);
+      const have = new Set(before.map(noteKey));
+      setPicks(ti, [...before, ...inBox.filter(x => !have.has(noteKey(x)))]);
+      renderTrack(ti);
+    });
+    return;
+  }
   if (!target) {
     const i = start + p0.col, note = top - p0.row;
     if (i >= pat.length || note < 0 || note > 127) return;
@@ -2695,24 +2913,30 @@ onTracks('pointerdown', e => {
     notes.push(target);
     M.setRollNotes(pat, notes);
   }
-  const orig = { ...target };
+  // Pressing a selected note keeps the selection (to move them all); any other note is selected alone.
+  const group = mode === 'move' && picksOf(v).length > 1 && picksOf(v).some(x => noteKey(x) === noteKey(target)) ? pickedIn(v, notes) : [target];
+  if (group.length > 1) { v.rollPick = [...picksOf(v).filter(x => noteKey(x) !== noteKey(target)), { i: target.i, note: target.note }]; v.rollSel = v.rollPick.at(-1); sel = { t: ti, i: target.i, open: true }; }
+  else setPicks(ti, [target]);
+  const orig = { ...target }, origs = group.map(x => ({ ...x }));
   let moved = mode === 'draw';
-  v.rollSel = { i: target.i, note: target.note };
-  sel = { t: ti, i: target.i, open: true }; // its step's strip above the grid
   v.lastNote = target.note;
   preview(ti, target.note);
   refreshGrid(ti);
   const move = ev => {
     const p = at(ev);
     if (mode === 'move') {
-      const i = Math.max(0, Math.min(pat.length - 1, orig.i + p.col - p0.col)), note = Math.max(0, Math.min(127, orig.note + p0.row - p.row));
-      if (i === target.i && note === target.note) return;
-      if (note !== target.note) preview(ti, note);
-      Object.assign(target, { i, note, len: Math.min(orig.len, pat.length - i) });
+      // The whole group moves by the same steps and semitones, held inside the pattern and the keyboard.
+      const lo = Math.min(...origs.map(o => o.i)), hi = Math.max(...origs.map(o => o.i)), nlo = Math.min(...origs.map(o => o.note)), nhi = Math.max(...origs.map(o => o.note));
+      const di = Math.max(-lo, Math.min(pat.length - 1 - hi, p.col - p0.col)), dn = Math.max(-nlo, Math.min(127 - nhi, p0.row - p.row));
+      if (orig.i + di === target.i && orig.note + dn === target.note) return;
+      if (orig.note + dn !== target.note) preview(ti, orig.note + dn);
+      group.forEach((x, k) => { const o = origs[k]; Object.assign(x, { i: o.i + di, note: o.note + dn, len: Math.min(o.len, pat.length - o.i - di) }); });
+      v.rollPick = group.filter(x => x !== target).concat(target).map(x => ({ i: x.i, note: x.note }));
     } else {
       const len = Math.max(1, Math.min(start + p.col - target.i + 1, pat.length - target.i));
       if (len === target.len) return;
       target.len = len;
+      v.rollPick = [{ i: target.i, note: target.note }];
     }
     moved = true;
     v.rollSel = { i: target.i, note: target.note };
@@ -2726,8 +2950,7 @@ onTracks('pointerdown', e => {
     if (mode !== 'move' && moved) v.rollLen = target.len;
     if (moved) rollCommit(ti); else renderTrack(ti);
   };
-  addEventListener('pointermove', move);
-  addEventListener('pointerup', up);
+  dragUntilUp(move, up);
 });
 onTracks('contextmenu', e => {
   const el = e.target.closest('.roll-grid .rn');
@@ -2738,24 +2961,27 @@ onTracks('contextmenu', e => {
   views[ti].rollSel = null;
   rollCommit(ti);
 });
-// Velocity: drag over the lane; each column's notes (or just the selected one) follow the pointer.
+// Velocity: drag over the lane; the notes of the stem nearest the pointer (or just the selected note,
+// drawn white) follow it. Stems stand where their notes start, on a step's left edge, so the nearest
+// stem is taken, not the step the pointer is over (that picked the stem to the left of the one pointed at).
 onTracks('pointerdown', e => {
   const lane = e.target.closest('.roll-vel');
   if (!lane) return;
   e.preventDefault();
   const ti = +trackEl(e).dataset.t, v = views[ti], pat = viewPattern(ti), PS = pageSize(ti), start = v.page * PS, r = lane.getBoundingClientRect();
   const set = ev => {
-    const i = start + Math.floor((ev.clientX - r.left) / (r.width / PS)), vel = Math.max(1, Math.min(127, Math.round((1 - (ev.clientY - r.top) / r.height) * 127)));
-    const notes = M.rollNotes(pat), here = notes.filter(x => x.i === i), only = here.find(x => v.rollSel?.i === i && v.rollSel.note === x.note);
-    if (!here.length) return;
-    for (const x of only ? [only] : here) x.vel = vel;
+    const i = start + Math.max(0, Math.min(PS - 1, Math.round((ev.clientX - r.left) / (r.width / PS)))), vel = Math.max(1, Math.min(127, Math.round((1 - (ev.clientY - r.top) / r.height) * 127)));
+    const notes = M.rollNotes(pat), here = notes.filter(x => x.i === i), chosen = pickedIn(v, notes);
+    // With notes selected only those change; others at that step are left alone.
+    const these = chosen.length ? here.filter(x => chosen.includes(x)) : here;
+    if (!these.length) return;
+    for (const x of these) x.vel = vel;
     M.setRollNotes(pat, notes);
     refreshGrid(ti);
   };
   set(e);
   const up = () => { removeEventListener('pointermove', set); removeEventListener('pointerup', up); rollCommit(ti); };
-  addEventListener('pointermove', set);
-  addEventListener('pointerup', up);
+  dragUntilUp(set, up);
 });
 onTracks('wheel', e => {
   // Only with ⌥ (move up and down) or ⌘/Ctrl (zoom across; a trackpad pinch comes as Ctrl): a plain
@@ -2775,6 +3001,8 @@ onTracks('wheel', e => {
   refreshGrid(ti);
 }, { passive: false });
 onTracks('change', e => {
+  if (e.target.dataset.act === 'roll-vel') { const n = +e.target.value; if (e.target.value !== '' && n >= 1) setRollVel(+trackEl(e).dataset.t, n); return; }
+  if (e.target.dataset.act === 'roll-gate') { const n = +e.target.value; if (e.target.value !== '' && n >= 1) setRollGate(+trackEl(e).dataset.t, n); return; }
   if (e.target.dataset.act !== 'roll-len') return;
   views[+trackEl(e).dataset.t].rollLen = +e.target.value;
 });
@@ -2782,20 +3010,21 @@ onTracks('change', e => {
 function rollKeys(e, ti) {
   const v = views[ti], pat = viewPattern(ti);
   if (!hasRoll(ti) || !v.rollSel) return false;
-  const notes = M.rollNotes(pat), x = notes.find(n => n.i === v.rollSel.i && n.note === v.rollSel.note);
+  const notes = M.rollNotes(pat), group = pickedIn(v, notes), x = group.find(n => n.i === v.rollSel.i && n.note === v.rollSel.note) || group.at(-1);
   if (!x) return false;
   const d = { ArrowUp: [0, e.shiftKey ? 12 : 1], ArrowDown: [0, e.shiftKey ? -12 : -1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] }[e.key];
-  if (e.key === 'Delete' || e.key === 'Backspace') { notes.splice(notes.indexOf(x), 1); v.rollSel = null; }
+  if (e.key === 'Delete' || e.key === 'Backspace') { for (const n of group) notes.splice(notes.indexOf(n), 1); v.rollSel = null; }
   else if (e.key === 'Escape') { v.rollSel = null; sel.open = false; renderTrack(ti); return true; }
   else if (d) {
-    const i = x.i + d[0], note = x.note + d[1];
-    if (i < 0 || i >= pat.length || note < 0 || note > 127) return true;
-    Object.assign(x, { i, note, len: Math.min(x.len, pat.length - i) });
-    v.rollSel = { i, note };
-    sel.i = i;
-    if (d[1]) preview(ti, note);
-    if (note > rollTop(ti) || note < rollTop(ti) - rollRows(ti) + 1) v.rollTop = Math.max(rollRows(ti) - 1, Math.min(127, note + Math.floor(rollRows(ti) / 4)));
-    if (i < v.page * pageSize(ti) || i >= (v.page + 1) * pageSize(ti)) v.page = Math.floor(i / pageSize(ti));
+    // The selected notes move together, unless one would leave the pattern or the keyboard.
+    if (group.some(n => n.i + d[0] < 0 || n.i + d[0] >= pat.length || n.note + d[1] < 0 || n.note + d[1] > 127)) return true;
+    for (const n of group) Object.assign(n, { i: n.i + d[0], note: n.note + d[1], len: Math.min(n.len, pat.length - n.i - d[0]) });
+    v.rollPick = group.filter(n => n !== x).concat(x).map(n => ({ i: n.i, note: n.note }));
+    v.rollSel = { i: x.i, note: x.note };
+    sel.i = x.i;
+    if (d[1]) preview(ti, x.note);
+    if (x.note > rollTop(ti) || x.note < rollTop(ti) - rollRows(ti) + 1) v.rollTop = Math.max(rollRows(ti) - 1, Math.min(127, x.note + Math.floor(rollRows(ti) / 4)));
+    if (x.i < v.page * pageSize(ti) || x.i >= (v.page + 1) * pageSize(ti)) v.page = Math.floor(x.i / pageSize(ti));
   } else return false;
   e.preventDefault();
   M.setRollNotes(pat, notes);
@@ -3027,7 +3256,7 @@ let myPatterns = [], clipItems = [];
 async function loadClips() {
   try {
     clipItems = (await storage.list('clips')).filter(c => c.notes?.length).map(c => {
-      const pattern = C.takeToPattern(c.notes, M.RATES['1/16']);
+      const pattern = C.takeToPattern(c.notes, M.RATES['1/16'], { meter: c.meter || '4/4' });
       return { ...pattern, id: `clip:${c.file}`, file: c.file, name: c.name, source: 'clip', role: guessClipRole(c.notes), mode: 'steps',
         tags: [c.sound?.name ? `played on ${c.sound.name}` : 'clip'], key: null, bpm: c.bpm, rate: '1/16', clip: c };
     });
@@ -3077,7 +3306,7 @@ function useLibrary(ti, id) {
   const t = song.tracks[ti], v = views[ti];
   if (p.source === 'clip') {
     // Quantized at the track's own step rate; the notes stay as played.
-    const pattern = C.takeToPattern(p.clip.notes, M.RATES[t.rate]);
+    const pattern = C.takeToPattern(p.clip.notes, M.RATES[t.rate], { meter: patternMeter(song, ti, v.pat) }); // bars as the song counts them
     synth.wake();
     addIdeas(ti, [v.pat], [{ summary: `🎞 ${p.name} (clip, ${p.clip.bpm} BPM)`, patterns: { [v.pat]: pattern }, pool: null, rate: t.rate }]);
     return;
@@ -3483,9 +3712,9 @@ function auditionTake({ notes = [], sound = null, at = null, loopMs = 0, link = 
 
 // A take or clip into a pattern: the track and pattern the Recorder chose (else the selected
 // ones), or a new track (`newRole`), optionally giving the track the clip's sound too. One undo step.
-function takeToTrack({ items, fromBar = 0, bpm, synced, ti = sel.t, newRole = null, name = null, pattern = null, sound = null }) {
+function takeToTrack({ items, fromBar = 0, bpm, synced, ti = sel.t, newRole = null, name = null, pattern = null, sound = null, meter = null }) {
   const reply = (text, ok = false) => soundChannel?.postMessage({ type: 'take-result', text, ok });
-  const r = putClip(song, { items, fromBar, ti, newRole, name, pattern: pattern || views[ti]?.pat, sound, xlOut: xlOutName() });
+  const r = putClip(song, { items, fromBar, ti, newRole, name, pattern: pattern || views[ti]?.pat, sound, xlOut: xlOutName(), meter });
   if (r.error) { reply(r.error); return; }
   if (r.added) syncViews();
   if (sound?.kind === 'xl' && r.gave && liveSound === r.ti) liveSound = null;
@@ -3498,7 +3727,7 @@ function takeToTrack({ items, fromBar = 0, bpm, synced, ti = sel.t, newRole = nu
   renderTracks();
   postSeqState();
   reply(`Put ${r.bars} bar${r.bars > 1 ? 's' : ''} into ${r.added ? 'a new track, ' : ''}${r.track.name} pattern ${r.pattern}${r.gave}.`
-    + (!synced && bpm !== song.bpm ? ` It was played at ${bpm} BPM; the song is at ${song.bpm}.` : ''), true);
+    + (!synced && bpm !== song.bpm ? ` It was played at ${bpm} BPM; the song is at ${song.bpm}.` : '') + (r.note || ''), true);
 }
 // The Sound Lab's "New song from these" (a collection): a new song with a track for each sound (up
 // to MAX_TRACKS), each on the computer with that sound, in the role its type suggests. Refused while
@@ -3756,6 +3985,8 @@ onTracks('click', e => {
     case 'clear': clearBox(ti, edSec); break;
     case 'mode': if (t.mode !== el.dataset.m) setMode(ti, el.dataset.m); break;
     case 'roll-key': preview(ti, +el.dataset.n); break;
+    case 'roll-vel-even': setRollVel(ti, +el.dataset.v); break;
+    case 'roll-gate-even': setRollGate(ti, +el.dataset.v); break;
     case 'roll-scroll': v.rollTop = Math.max(rollRows(ti) - 1, Math.min(127, rollTop(ti) + +el.dataset.d)); refreshGrid(ti); break;
     case 'zoom-x': zoomX(ti, +el.dataset.d); break;
     case 'zoom-y': zoomY(ti, +el.dataset.d); break;
@@ -4033,8 +4264,7 @@ onTracks('pointerdown', e => {
     changed();
     renderTrack(ti);
   };
-  addEventListener('pointerover', over);
-  addEventListener('pointerup', up);
+  dragUntilUp(over, up, 'pointerover');
 });
 
 // Controller lanes: click or drag to draw values; ⌥ (Alt) clears.
@@ -4057,8 +4287,7 @@ onTracks('pointerdown', e => {
     changed();
     renderTrack(ti);
   };
-  addEventListener('pointermove', move);
-  addEventListener('pointerup', up);
+  dragUntilUp(move, up);
 });
 
 // Drag a note's right edge to change how long it's held.
@@ -4081,8 +4310,7 @@ onTracks('pointerdown', e => {
     if (s.len !== before) changed();
     renderTrack(ti);
   };
-  addEventListener('pointermove', move);
-  addEventListener('pointerup', up);
+  dragUntilUp(move, up);
 });
 
 // Boxes on the timeline: drag an end to crop (the notes stay where they are in time), the middle to
@@ -4142,8 +4370,7 @@ onSong('pointerdown', e => {
     renderSong();
     if (sel.t === ti) renderTrack(ti);
   };
-  addEventListener('pointermove', move);
-  addEventListener('pointerup', up);
+  dragUntilUp(move, up);
 });
 $('#tl-snap').value = prefs.snap || 'beat';
 $('#tl-snap').onchange = e => { prefs.snap = e.target.value; savePrefs(); };
@@ -4800,6 +5027,7 @@ document.addEventListener('keydown', e => {
     const k = e.key.toLowerCase();
     if (k === 'c' && !String(getSelection())) { e.preventDefault(); copyBox(sel.t, edSec); return; }
     if (k === 'v') { e.preventDefault(); pasteBox(sel.t, edSec); return; }
+    if (k === 'a' && hasRoll(sel.t) && !e.shiftKey) { const notes = M.rollNotes(viewPattern(sel.t)); if (notes.length) { e.preventDefault(); setPicks(sel.t, notes); renderTrack(sel.t); return; } }
     if (k === 'd') { e.preventDefault(); if (e.shiftKey) addSection(songSel); else dupSection(songSel); return; }
   }
   // ⌥L: L alone is a note key when the computer keyboard plays (core/qwerty.js), which takes it first.

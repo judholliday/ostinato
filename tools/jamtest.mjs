@@ -363,4 +363,14 @@ const snd = name => ({ kind: 'lab', name, patch: { name } });
   assert.equal(song.tracks[0].patterns[song.song[0].play[0]].loops.length, 1);
   assert.equal(song.song[0].bars, 4);
 }
+// A take in a 7/8 section is that section's length: two bars of 7/8 = 28 sixteenths, not 4/4 bars.
+{
+  const L = await import('../js/seq/loops.js'), M = await import('../js/seq/model.js'), TK = await import('../js/seq/takes.js');
+  const song = M.normalizeSong({ meter: '7/8', tracks: [{ name: 'Keys', role: 'lead' }], song: [{ bars: 2, play: ['A'] }] });
+  const len = 2 * M.barTicks('7/8'), notes = Array.from({ length: 14 }, (_, k) => ({ raw: k * 48, len: 40, note: 60 + (k % 7), vel: 100 }));
+  assert.ok(L.setLoops(song, 0, 0, [TK.takeLoop({ notes, length: len })]));
+  const t = song.tracks[0], pat = t.patterns[song.song[0].play[0]];
+  assert.deepEqual([t.rate, pat.length, song.song[0].bars], ['1/16', 28, 2]);
+  assert.equal(pat.steps.length, 14);
+}
 console.log('ok — Jam loops, old jams as songs, loops on a song, takes');

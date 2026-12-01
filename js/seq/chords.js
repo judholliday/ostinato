@@ -166,3 +166,175 @@ export function commonProgressions(scale) {
     numerals: degs.map(d => { const c = parseChord(diatonic(sc, d)); const r = ROMAN[d]; return c && c.ints[1] === 3 ? r.toLowerCase() + (c.ints[2] === 6 ? '°' : '') : r; }).join('–'),
   });
 }
+
+// ---- changing the chords under parts written over other chords ----
+
+// A note written over chord `from` as it should sound over chord `to`: a chord tone becomes the same
+// tone of the new chord (root to root, third to third, a seventh the new chord lacks to its nearest
+// tone), other notes move with the root (by scale steps, as 'move' does), each the nearest way. When
+// a song's parts are written over found chords (song `written`), following tracks use this, so a
+// melody keeps its passing notes and a bassline its shape while the progression changes.
+export function rechord(note, from, to, scale) {
+  if (!from || !to) return note;
+  const rel = mod12(note - from.root), k = from.ints.findIndex(i => mod12(i) === rel);
+  let d = mod12(to.root - from.root);
+  if (d > 6) d -= 12;
+  if (k < 0) return moveNote(note, { bass: to.root }, from.root, scale);
+  const want = to.ints[Math.min(k, to.ints.length - 1)];
+  const pc = mod12(to.root + want), aim = note + d;
+  return aim + ((mod12(pc - aim) + 6) % 12) - 6;
+}
+
+// ---- finding chords in notes ----
+
+// Chord shapes tried when finding chords, with a small cost for the less plain ones.
+const FIND = [['', 0], ['m', 0], ['7', 0.05], ['m7', 0.05], ['maj7', 0.06], ['dim', 0.1], ['sus4', 0.1], ['sus2', 0.12], ['m7b5', 0.12]];
+const scalePcs = scale => scale && SCALES[scale.type] ? SCALES[scale.type].map(d => (scale.root + d) % 12) : null;
+
+// How much each pitch class sounds in [from, to): duration heard, the lowest notes counted half again
+// (a chord is heard from its bass up). notes: [{ tick, dur, note }]. → { w: [12], bass: [12], total }
+export function pitchWeights(notes, from, to) {
+  const w = new Array(12).fill(0), bass = new Array(12).fill(0);
+  const here = notes.filter(n => n.tick < to && n.tick + n.dur > from);
+  if (!here.length) return { w, bass, total: 0 };
+  const lo = Math.min(...here.map(n => n.note));
+  for (const n of here) {
+    const d = Math.min(to, n.tick + n.dur) - Math.max(from, n.tick), pc = mod12(n.note);
+    w[pc] += d;
+    if (n.note <= lo + 4) { w[pc] += d * 0.5; bass[pc] += d; }
+  }
+  return { w, bass, total: w.reduce((a, b) => a + b, 0) };
+}
+
+// How well a chord explains those weights, about −1 … 1 (higher is better): its notes heard, others
+// counted against it, its tones missing cost a little, in the key and over its own bass help.
+export function chordScore(c, { w, bass, total }, keyPcs = null) {
+  if (!c || !total) return 0;
+  let s = 0;
+  for (let pc = 0; pc < 12; pc++) s += c.pcs.includes(pc) ? w[pc] : -0.7 * w[pc];
+  s /= total;
+  s -= 0.12 * c.pcs.filter(pc => !w[pc]).length;
+  if (keyPcs && c.pcs.every(pc => keyPcs.includes(pc))) s += 0.08;
+  const bassTotal = bass.reduce((a, b) => a + b, 0);
+  if (bassTotal) s += 0.15 * (bass[c.root] / bassTotal);
+  return s;
+}
+
+function bestChord(weights, keyPcs) {
+  let best = null;
+  for (let r = 0; r < 12; r++) for (const [q, cost] of FIND) {
+    const c = parseChord(NOTE_NAMES[r] + q), s = chordScore(c, weights, keyPcs) - cost;
+    if (!best || s > best.score) best = { chord: c, score: s };
+  }
+  return best;
+}
+
+// The chords a song's notes outline, bar by bar. notes: [{ tick, dur, note }] (drums left out);
+// bars: [{ tick, len }] every bar of the song in order. A bar gets two chords when its halves are
+// clearly different; a bar with nothing sounding keeps the chord before. The result is shortened to
+// the shortest repeating length (1, 2, 4, 8 or 16 bars) that matches 85% of the song's bars.
+// → { text, bars: [names per bar], period, sure (0-1: how much of what's heard the chords explain) }
+export function findChords(notes, bars, scale = null) {
+  const keyPcs = scalePcs(scale), names = [], scores = [];
+  let last = null;
+  for (const b of bars) {
+    const all = pitchWeights(notes, b.tick, b.tick + b.len);
+    if (!all.total) { names.push(last ? last.name : 'N.C.'); continue; }
+    const whole = bestChord(all, keyPcs);
+    const h = b.len / 2, w1 = pitchWeights(notes, b.tick, b.tick + h), w2 = pitchWeights(notes, b.tick + h, b.tick + b.len);
+    const a = w1.total && bestChord(w1, keyPcs), c = w2.total && bestChord(w2, keyPcs);
+    if (a && c && a.chord.name !== c.chord.name && (a.score + c.score) / 2 > whole.score + 0.2) {
+      names.push(`${a.chord.name} ${c.chord.name}`);
+      scores.push((a.score + c.score) / 2);
+      last = c.chord;
+    } else {
+      names.push(whole.chord.name);
+      scores.push(whole.score);
+      last = whole.chord;
+    }
+  }
+  if (!names.length) return { text: '', bars: [], period: 0, sure: 0 };
+  let period = names.length;
+  for (const p of [1, 2, 4, 8, 16]) {
+    if (p >= names.length) break;
+    const hits = names.filter((n, i) => n === names[i % p]).length;
+    if (hits / names.length >= 0.85) { period = p; break; }
+  }
+  // Each place in the repeat takes the chord heard there most often.
+  const out = Array.from({ length: Math.min(period, 64) }, (_, k) => {
+    const count = new Map();
+    for (let i = k; i < names.length; i += period) count.set(names[i], (count.get(names[i]) || 0) + 1);
+    return [...count].sort((x, y) => y[1] - x[1])[0][0];
+  });
+  const sure = scores.length ? Math.max(0, Math.min(1, scores.reduce((a, b) => a + b, 0) / scores.length)) : 0;
+  return { text: out.join(' | '), bars: names, period, sure };
+}
+
+// How well a progression fits notes already written (the same score, bar by bar, as the progression
+// loops over the song's bars), or null when there's nothing to fit.
+export function progressionFit(text, notes, bars, scale = null) {
+  const keyPcs = scalePcs(scale), p = parseProgression(text).bars;
+  if (!p.length) return null;
+  let sum = 0, n = 0;
+  bars.forEach((b, i) => {
+    const slots = p[i % p.length], len = b.len / slots.length;
+    slots.forEach((c, k) => {
+      const wt = pitchWeights(notes, b.tick + k * len, b.tick + (k + 1) * len);
+      if (wt.total && c) { sum += chordScore(c, wt, keyPcs); n++; }
+    });
+  });
+  return n ? sum / n : null;
+}
+
+// ---- suggestions ----
+
+// Progressions made up in a key: a walk from home through chords that lead away (IV, ii) and back
+// (V, vii), as most songs move, with a few borrowed turns. Each with words for how it feels.
+// → [{ text, numerals, feel }], `count` of them, different from each other and from `avoid` (texts).
+// Repeats in a list make a chord likelier (diminished chords rarely: few songs lean on them).
+const ROLE_MAJOR = { home: [0, 0, 5, 5, 2], away: [3, 3, 3, 1, 1], back: [4, 4, 4, 4, 6] };
+const ROLE_MINOR = { home: [0, 0, 2, 5, 5], away: [3, 3, 3, 3, 1], back: [4, 4, 6, 6, 6] };
+const NEXT = { home: [['away', 0.45], ['back', 0.3], ['home', 0.25]], away: [['back', 0.5], ['home', 0.3], ['away', 0.2]], back: [['home', 0.75], ['away', 0.25]] };
+export function suggestProgressions(scale, { count = 6, seed = 1, avoid = [] } = {}) {
+  const sc = scale && SCALES[scale.type] ? scale : { root: 0, type: 'major' };
+  const minor = MINORISH.has(sc.type), roles = minor ? ROLE_MINOR : ROLE_MAJOR;
+  let s = seed >>> 0 || 1;
+  const rnd = () => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return (s >>> 0) / 2 ** 32; };
+  const pick = list => list[Math.floor(rnd() * list.length)];
+  const weighted = list => { let r = rnd(); for (const [v, p] of list) { if ((r -= p) <= 0) return v; } return list[0][0]; };
+  const roleOf = d => Object.keys(roles).find(k => roles[k].includes(d)) || 'home';
+  const seen = new Set(avoid), out = [];
+  for (let tries = 0; out.length < count && tries < count * 40; tries++) {
+    const len = rnd() < 0.25 ? 8 : 4, sev = rnd() < 0.25;
+    const degs = [rnd() < 0.75 ? 0 : pick([...roles.home, ...roles.away])];
+    while (degs.length < len) {
+      const role = weighted(NEXT[roleOf(degs.at(-1))]);
+      let d = pick(roles[role]);
+      for (let k = 0; k < 4 && d === degs.at(-1) && (rnd() < 0.8 || d === degs.at(-2)); k++) d = pick(roles[role]);
+      if (d === degs.at(-1) && d === degs.at(-2)) continue; // never three of one chord running
+      degs.push(d);
+    }
+    // A loop has to want to come round: not the same chord at its end and start, nor all one chord.
+    if (degs.at(-1) === degs[0] && len === 4) degs[3] = pick(roles.back);
+    if (new Set(degs).size < 2) continue;
+    const text = degs.map(d => diatonic(sc, d, sev)).join(' | ');
+    if (seen.has(text)) continue;
+    seen.add(text);
+    const numerals = degs.map(d => { const c = parseChord(diatonic(sc, d)); const r = ROMAN[d]; return c && c.ints[1] === 3 ? r.toLowerCase() + (c.ints[2] === 6 ? '°' : '') : r; }).join('–');
+    out.push({ text, numerals, feel: feelOf(degs, minor, sev) });
+  }
+  return out;
+}
+// A few words for how a progression in degrees feels.
+function feelOf(degs, minor, sev) {
+  const words = [];
+  const last = degs.at(-1), has = d => degs.includes(d);
+  words.push(minor ? (has(5) || has(2) ? 'moody' : 'dark') : (has(5) ? 'bittersweet' : 'bright'));
+  if (last === 4 || last === 6) words.push('pulls back round');
+  else if (last === 0) words.push('restful');
+  if (minor && has(6) && has(5)) words.push('epic');
+  if (!minor && has(3) && !has(4)) words.push('open');
+  if (sev) words.push('jazzy');
+  if (degs.length === 8) words.push('long');
+  return words.join(', ');
+}

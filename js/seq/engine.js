@@ -10,7 +10,7 @@
 //                 step(ti, pos, pattern, atMs, silent, notes), bar(section, barInSection, atMs) }
 // and calls pump() every ~25 ms while playing. gridMs is when the note's step falls on the grid
 // (before swing, its timing offset and feel), e.g. to leave out notes past the end of a render.
-import { chordAt, chordPool, moveNote, fitNotes, referenceRoot } from './chords.js';
+import { chordAt, chordPool, moveNote, fitNotes, referenceRoot, rechord } from './chords.js';
 import { autoValue, clipOf, barTicks, meterAt, CLOCK_TICKS, RATES, SWUNG_RATES, noteSteps, poolOrder, audible, laneValue, velOf, spanOf, stepGroups, feelNote, offOf, earliest } from './model.js';
 
 export const LOOKAHEAD_MS = 120;
@@ -293,8 +293,10 @@ export class Engine {
   chordFor(song, tick) {
     const text = song.chords, b = this.bars?.findLast(x => x.tick <= tick);
     if (!text || !b) return null;
-    const at = chordAt(text, b.n + Math.floor((tick - b.tick) / b.len), ((tick - b.tick) % b.len) / b.len);
-    return at && { ...at, text };
+    const n = b.n + Math.floor((tick - b.tick) / b.len), frac = ((tick - b.tick) % b.len) / b.len, at = chordAt(text, n, frac);
+    // The chord the parts were written over there (song `written`), for 'keep' tracks.
+    const from = song.written ? chordAt(song.written, n, frac)?.chord ?? null : null;
+    return at && { ...at, text, from };
   }
 
   step(song, ti, ts) {
@@ -332,7 +334,9 @@ export class Engine {
       }
       // Notes keep their own velocity and feel (from the written note) wherever they move to.
       const to = !chord || track.mode === 'pool' ? null
-        : track.follow === 'fit' ? fitNotes(notes, chord) : new Map(notes.map(n => [n, moveNote(n, chord, referenceRoot(song, ch.text), song.scale)]));
+        : track.follow === 'fit' ? fitNotes(notes, chord)
+        : track.follow === 'keep' ? new Map(notes.map(n => [n, ch.from ? rechord(n, ch.from, chord, song.scale) : n]))
+        : new Map(notes.map(n => [n, moveNote(n, chord, referenceRoot(song, ch.text), song.scale)]));
       played = played.concat(to ? notes.map(n => to.get(n)) : notes);
       if (audible(song, ti)) {
         // End a hair early so a note at 100% gate is off before the next one on the same key.

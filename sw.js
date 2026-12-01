@@ -1,7 +1,7 @@
 // Offline support for the travel version (registered by index.html only away from this Mac's
 // server). Network first, so changes arrive whenever you're online; when offline, the copy saved
 // on the last visit. Page addresses carry ?v=<time>, so they're matched without the query.
-const CACHE = 'mkxl-travel-v20';
+const CACHE = 'mkxl-travel-v21';
 
 // Everything the travel version uses, saved when this is installed so the first visit is enough.
 // (tools/selftest.mjs checks this list against the files: add new pages, styles and scripts here.)
@@ -15,7 +15,7 @@ const ASSETS = [
   'js/jam/model.js', 'js/jam/tosong.js',
   'js/lab/drums.js', 'js/lab/engine.js', 'js/lab/aidesign.js', 'js/lab/askai.js', 'js/lab/breed.js', 'js/lab/breedui.js', 'js/lab/offspring.js', 'js/lab/fxworklet.js', 'js/core/loudness.js', 'js/core/masterout.js', 'js/core/m4a.js', 'js/lab/wavetables.js', 'js/lab/keys.js', 'js/lab/prophet5.js', 'js/lab/juno60.js', 'js/lab/polysix.js', 'js/lab/community.js', 'js/lab/patch.js', 'js/lab/racks.js', 'js/lab/patchview.js', 'js/lab/sounds.js', 'js/lab/sound-dates.js', 'js/lab/ui.js',
   'js/rec/audio.js', 'js/rec/bounce.js', 'js/rec/editor.js', 'js/rec/sampleinst.js', 'js/rec/ui.js',
-  'js/seq/capture.js', 'js/seq/chords.js', 'js/seq/putclip.js', 'js/seq/demo.js', 'js/seq/engine.js', 'js/seq/generate.js', 'js/seq/starter.js', 'js/seq/newsong.js', 'js/seq/newsongui.js', 'js/seq/midifile.js', 'js/seq/mixer.js', 'js/seq/loops.js', 'js/seq/takes.js', 'js/seq/jamview.js', 'js/seq/songrender.js', 'js/seq/balance.js', 'js/seq/perfpad.js', 'js/seq/model.js', 'js/seq/songdiff.js', 'js/seq/versions.js', 'js/seq/versionsui.js',
+  'js/seq/capture.js', 'js/seq/chords.js', 'js/seq/chordtools.js', 'js/seq/putclip.js', 'js/seq/demo.js', 'js/seq/engine.js', 'js/seq/generate.js', 'js/seq/starter.js', 'js/seq/newsong.js', 'js/seq/newsongui.js', 'js/seq/midifile.js', 'js/seq/mixer.js', 'js/seq/loops.js', 'js/seq/takes.js', 'js/seq/jamview.js', 'js/seq/songrender.js', 'js/seq/balance.js', 'js/seq/perfpad.js', 'js/seq/model.js', 'js/seq/songdiff.js', 'js/seq/versions.js', 'js/seq/versionsui.js',
   'js/seq/breed.js', 'js/seq/stock.js', 'js/seq/styles.js', 'js/seq/testsynth.js', 'js/seq/ui.js',
   'js/xl/aiparams.js', 'js/xl/device.js', 'js/xl/fxdata.js', 'js/xl/korgfile.js', 'js/xl/params.js', 'js/xl/ports.js',
   'js/xl/sound-types.js', 'js/xl/soundlib.js', 'js/xl/soundtype.js', 'js/xl/sysex.js',

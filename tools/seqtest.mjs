@@ -743,15 +743,21 @@ function run(song, { ms, mode = 'loop', pool = () => [] } = {}) {
 // The piano roll: notes as a list, each its own length, held notes carrying on under later ones.
 {
   const pat = { length: 16, steps: [{ i: 0, notes: [], vel: 100, gate: 60, len: 1 }, { i: 4, notes: [60], vel: 90, gate: 50, len: 2, prob: 50 }] };
+  { // a note added in the roll takes the gate most notes have (a re-added note mustn't run on among detached ones)
+    const p = { length: 8, steps: [0, 1, 2, 3, 5, 6].map(i => ({ i, notes: [45], vel: 100, gate: 60, len: 1 })) };
+    setRollNotes(p, [...rollNotes(p), { i: 4, note: 45, len: 1, vel: 100 }]);
+    assert.equal(p.steps.find(x => x.i === 4).gate, 60);
+    assert.equal(setRollNotes({ length: 4, steps: [] }, [{ i: 0, note: 60, len: 1, vel: 100 }]).steps[0].gate, 100);
+  }
   setRollNotes(pat, [{ i: 0, note: 48, len: 16, vel: 100 }, { i: 0, note: 60, len: 2, vel: 70 }, { i: 4, note: 62, len: 2, vel: 90 }, { i: 8, note: 64, len: 4, vel: 110 },
     { i: 10, note: 64, len: 2, vel: 100 }, { i: 15, note: 67, len: 9, vel: 100 }]);
-  assert.deepEqual(pat.steps[0], { i: 0, notes: [48, 60], vel: 100, gate: 100, len: 4, nv: { 60: 70 }, nl: { 48: 16, 60: 2 } }, 'a step for notes starting together; the lowest note\'s length is cut to the next step, kept in nl');
+  assert.deepEqual(pat.steps[0], { i: 0, notes: [48, 60], vel: 100, gate: 50, len: 4, nv: { 60: 70 }, nl: { 48: 16, 60: 2 } }, 'a step for notes starting together; the lowest note\'s length is cut to the next step, kept in nl');
   assert.deepEqual(pat.steps[1], { i: 4, notes: [62], vel: 90, gate: 50, len: 2, prob: 50 }, 'an existing step keeps its gate and chance');
   assert.deepEqual(rollNotes(pat).map(x => [x.i, x.note, x.len]), [[0, 48, 16], [0, 60, 2], [4, 62, 2], [8, 64, 2], [10, 64, 2], [15, 67, 1]], 'same pitch cut short; lengths end at the pattern');
   assert.deepEqual(cleanPattern(JSON.parse(JSON.stringify(pat))), pat, 'survives cleaning');
   const s = normalizeSong({ bpm: 120, tracks: [{ name: 'Keys', patterns: { A: pat } }], song: [{ bars: 1, play: ['A'] }] });
   const notes = renderSong(s).tracks[0].notes;
-  assert.deepEqual(notes.filter(n => n.tick === 0).map(n => [n.note, n.dur]).sort(), [[48, 384], [60, 48]], 'the held note sounds its whole length under the others');
+  assert.deepEqual(notes.filter(n => n.tick === 0).map(n => [n.note, n.dur]).sort(), [[48, 372], [60, 36]], 'the held note sounds its whole length under the others (less half its last step: the gate of 50 it took from the pattern)');
   // A take: a held note with others starting under it keeps sounding.
   const tp = takeToPattern([{ pos: 0, len: 384, note: 48, vel: 100 }, { pos: 96, len: 48, note: 60, vel: 100 }, { pos: 192, len: 48, note: 62, vel: 100 }], 24);
   assert.deepEqual(rollNotes(tp).map(x => [x.i, x.note, x.len]), [[0, 48, 16], [4, 60, 2], [8, 62, 2]], 'a take keeps each note\'s length');
@@ -1237,5 +1243,35 @@ function run(song, { ms, mode = 'loop', pool = () => [] } = {}) {
   assert.deepEqual(newTrack('Pad').pool.notes, [], 'a new pool starts empty');
   const old = normalizeSong({ tracks: [{ mode: 'steps', pool: { notes: [48, 51, 55] } }, { mode: 'pool', pool: { notes: [48, 51, 55] } }] });
   assert.deepEqual(old.tracks.map(x => x.pool.notes), [[], [48, 51, 55]], 'the old default goes from Steps tracks only');
+}
+// Chords: finding them in notes, suggestions, and 'keep' tracks following a changed progression.
+{
+  const C = await import('../js/seq/chords.js'), T = await import('../js/seq/chordtools.js'), { renderSong } = await import('../js/seq/midifile.js');
+  const st = (i, notes, len = 16) => ({ i, notes, vel: 100, gate: 100, len });
+  const song = normalizeSong({ bpm: 120, scale: { root: 0, type: 'major' }, tracks: [
+    { name: 'Keys', role: 'chords', patterns: { A: { length: 64, steps: [st(0, [60, 64, 67]), st(16, [59, 62, 67]), st(32, [60, 64, 69]), st(48, [60, 65, 69])] } } },
+    { name: 'Bass', role: 'bass', patterns: { A: { length: 64, steps: [st(0, [36], 8), st(8, [43], 8), st(16, [43]), st(32, [45]), st(48, [41])] } } },
+  ], song: [{ bars: 8, play: ['A', 'A'] }] });
+  const found = T.findSongChords(song);
+  assert.equal(found.text, 'C | G | Am | F', 'the chords a part and its bass outline');
+  assert.equal(found.period, 4);
+  assert.ok(found.sure > 0.6, `sure ${found.sure}`);
+  // A melody's passing notes stay with their chord; chord tones go to the same tone of the new chord.
+  const am = C.parseChord('Am'), f = C.parseChord('F'), g7 = C.parseChord('G7');
+  assert.deepEqual([57, 60, 64, 62, 69].map(n => C.rechord(n, am, f, { root: 9, type: 'minor' })), [53, 57, 60, 59, 65]);
+  assert.equal(C.rechord(65, g7, C.parseChord('C')), 67, 'a seventh the new chord lacks goes to its nearest tone');
+  assert.equal(C.rechord(64, C.parseChord('C'), C.parseChord('C')), 64, 'same chord, same note');
+  // 'keep': written over C | G, played over Am | F.
+  song.written = 'C | G | Am | F'; song.chords = 'Am | F | C | G'; song.tracks[0].follow = 'keep';
+  const heard = renderSong(song).tracks[0].notes.filter(n => n.tick < 4 * 384).map(n => n.note);
+  assert.deepEqual(heard.slice(0, 3).sort((a, b) => a - b), [57, 60, 64], 'C E G over C, played over Am');
+  assert.equal(normalizeSong(JSON.parse(JSON.stringify(song))).written, 'C | G | Am | F');
+  // Suggestions: different, in the key, made of real chords; ranked by fit to what's written.
+  const sug = C.suggestProgressions({ root: 9, type: 'minor' }, { count: 8, seed: 5 });
+  assert.equal(new Set(sug.map(p => p.text)).size, 8);
+  assert.ok(sug.every(p => !C.parseProgression(p.text).errors.length && p.feel));
+  song.written = undefined; song.chords = ''; song.tracks[0].follow = null;
+  const ranked = T.rankByFit(song, [{ text: 'Dm | E | F | Bb' }, { text: 'C | G | Am | F' }, { text: 'Am | F | C | G' }]);
+  assert.equal(ranked[0].text, 'C | G | Am | F', 'what the parts outline fits best');
 }
 console.log('ok — sequencer model and engine');
