@@ -9,6 +9,7 @@ import { QWERTY, QWERTY_LABEL, qwertyBase, setQwertyBase, qwertyRange } from './
 import { keysIn, chooseKeysIn, onSetting, setSetting, thruOn, clockOuts, soundFollowsOn } from './settings.js';
 import { knobMap, setKnob, knobCC, PANEL } from './knobs.js';
 import { tipsOn, setTips } from './tips.js';
+import { smoothOn, lightOn, lightNow, needsReload, audioReport } from './audioout.js';
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const MACROS = [['tone', 'Tone', 'brighter or darker'], ['mood', 'Mood', 'more or less of its space or character'], ['shape', 'Shape', 'how it starts or rings']];
@@ -28,10 +29,10 @@ export function attachSetup(before) {
 
   function renderBtn() {
     const k = keysIn(), there = k === QWERTY || ins().some(p => p.name === k);
-    btn.innerHTML = `${icon('keys')}<span class="setup-keys">${esc(other ? `Play from ${nameOf(other)}?` : nameOf(k))}${k && k !== QWERTY && midi && !there ? ' (not connected)' : ''}</span><i class="keys-led"></i>`;
+    btn.innerHTML = `${icon('keys')}<span class="setup-keys">${esc(other ? `Play from ${nameOf(other)}?` : nameOf(k))}${k && k !== QWERTY && midi && !there ? ' (not connected)' : ''}</span>${lightNow() ? '<span class="setup-light">Light</span>' : ''}<i class="keys-led"></i>`;
     btn.classList.toggle('fix', !!other);
     btn.title = other ? `Notes are coming from ${nameOf(other)}, but Ostinato is listening to ${nameOf(k)}. Click to play from ${nameOf(other)}.`
-      : `Setup: the keyboard you play (${nameOf(k)}), on every tab, the knobs for Tone, Mood, Shape and the panels, and how Song talks to your gear`;
+      : `Setup: the keyboard you play (${nameOf(k)}), on every tab, the knobs for Tone, Mood, Shape and the panels, how the sound is made, and how Song talks to your gear${lightNow() ? '. Light mode is on' : ''}`;
   }
   // The lights on the button and in the panel: green for the chosen keyboard, amber for another.
   function flash(ok) {
@@ -70,6 +71,15 @@ export function attachSetup(before) {
           <button class="small macro-cc${learning === name ? ' learning' : ''}" data-knob="${name}">${learning === name ? 'turn a knob…' : map[name] != null ? `CC ${map[name]}` : 'no knob'}</button></label>`).join('')}</div>
       </section>
       <section>
+        <h4>Sound</h4>
+        <label class="setup-row"><input type="checkbox" data-s="light"${lightOn() ? ' checked' : ''}> Light mode</label>
+        <p class="hint">For a slow computer, when songs crackle or drag: sounds need about half the work, and lose their very highest frequencies (above about 11 kHz). Rendered songs and frozen tracks keep full quality.</p>
+        <label class="setup-row"><input type="checkbox" data-s="smooth"${smoothOn() ? ' checked' : ''}> Smooth playback</label>
+        <p class="hint">For a crackle now and then: evens out short hold-ups, but leaves a longer wait between a key and its sound. It can't help when the computer is too slow all the time; Light mode can.</p>
+        ${needsReload() ? '<div class="setup-row setup-other">Reload Ostinato to hear the change. <button class="small" data-s="reload">Reload</button></div>' : ''}
+        <p class="hint setup-sound">${soundText()}</p>
+      </section>
+      <section>
         <h4>Song</h4>
         <label class="setup-row" title="Turn this off if your keyboard makes its own sound too (the XL does, unless its Local Control is off)"><input type="checkbox" data-s="thru"${thruOn() ? ' checked' : ''}> The keys you play sound on the selected track</label>
         <p class="hint">Send clock (MIDI clock and start/stop, so other gear follows Song's tempo) to:</p>
@@ -91,6 +101,14 @@ export function attachSetup(before) {
       <div class="setup-foot"><button class="ghost" data-s="close">Close</button></div>`;
   }
 
+  // How the sound is doing, kept fresh while Setup is open.
+  function soundText() {
+    const on = audioReport().filter(r => r.running || r.gaps);
+    if (!on.length) return 'Play something to see its delay and whether the sound breaks up.';
+    return on.map(r => `<b>${esc(r.name)}</b>: ${r.running ? `sound out ${r.delay} ms after a note` : 'asleep'}${r.gaps === null ? '' : r.gaps ? `; broke up ${r.gaps} time${r.gaps === 1 ? '' : 's'} since it opened (${r.gapMs} ms in all)` : '; no gaps'}`).join('<br>');
+  }
+  setInterval(() => { if (dlg.open) dlg.querySelector('.setup-sound').innerHTML = soundText(); }, 1000);
+
   btn.onclick = () => {
     if (other) { chooseKeysIn(other); other = null; render(); return; }
     dlg.showModal();
@@ -99,6 +117,8 @@ export function attachSetup(before) {
   dlg.addEventListener('change', e => {
     if (e.target.dataset.s === 'keys') { chooseKeysIn(e.target.value); other = null; render(); }
     if (e.target.dataset.s === 'tips') setTips(e.target.checked);
+    if (e.target.dataset.s === 'smooth') { setSetting('audioSmooth', e.target.checked); render(); }
+    if (e.target.dataset.s === 'light') { setSetting('audioLight', e.target.checked); render(); }
     if (e.target.dataset.s === 'thru') setSetting('thru', e.target.checked);
     if (e.target.dataset.s === 'follows') setSetting('soundFollows', e.target.checked);
     if (e.target.dataset.clock !== undefined) setSetting('clockOut', [...dlg.querySelectorAll('[data-clock]:checked')].map(x => x.dataset.clock));
@@ -108,6 +128,7 @@ export function attachSetup(before) {
     const s = e.target.closest('[data-s]')?.dataset.s, knob = e.target.closest('[data-knob]')?.dataset.knob;
     if (s === 'close') dlg.close();
     else if (s === 'use-other' && other) { chooseKeysIn(other); other = null; }
+    else if (s === 'reload') { window.top.location.reload(); return; }
     else if (s === 'xl-find') ch?.postMessage({ type: 'xl-find' });
     else if (s === 'xl-ports') { dlg.close(); ch?.postMessage({ type: 'xl-ports' }); parent.postMessage({ type: 'switch-view', view: 'instruments' }, location.origin); return; }
     else if (s === 'oct-down' || s === 'oct-up') setQwertyBase(Math.max(12, Math.min(96, qwertyBase() + (s === 'oct-up' ? 12 : -12))));

@@ -8,6 +8,7 @@ import * as M from './model.js';
 import { Engine } from './engine.js';
 import * as synth from './testsynth.js';
 import { demoSong } from './demo.js';
+import { sampleClock } from '../core/audioclock.js';
 import { renderSong as songToMidi, writeMidi } from './midifile.js';
 import { portLabel } from '../core/midiports.js';
 import { attachQwerty, QWERTY, qwertyRange, setQwertyScale } from '../core/qwerty.js';
@@ -289,7 +290,7 @@ synth.keepAwakeWhile(() => engine.playing || held.length > 0 || sustained.size >
 const ticker = new Worker(URL.createObjectURL(new Blob(
   ['let id; onmessage = e => { clearInterval(id); if (e.data) id = setInterval(() => postMessage(0), e.data); };'],
   { type: 'text/javascript' })));
-ticker.onmessage = () => { engine.pump(); if (engine.anchor !== sentAnchor) postTransport(); };
+ticker.onmessage = () => { if (synth.context()) sampleClock(synth.context()); engine.pump(); if (engine.anchor !== sentAnchor) postTransport(); };
 
 // `countIn` (true/false) overrides the Rec count-in setting (the Recorder's performances).
 export function play({ countIn: force, delay = 0, from, at = null } = {}) {

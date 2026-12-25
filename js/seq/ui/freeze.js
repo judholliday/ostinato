@@ -23,6 +23,7 @@ import * as M from '../model.js';
 import * as synth from '../testsynth.js';
 import { kv } from '../../core/kv.js';
 import { icon } from '../../core/icons.js';
+import { lightNow } from '../../core/audioout.js';
 import { renderTrackDry, trackCost } from '../songrender.js';
 import { changed, engine, song } from '../ui.js';
 import { audioTime, fxFor, mixerOf } from './sounds.js';
@@ -37,6 +38,8 @@ const cache = new Map(); // fingerprint -> { buf: AudioBuffer, lead }
 const working = new Map(); // fingerprint -> Promise (being made or read)
 const failed = new Map(); // fingerprint -> message
 const playing = new Map(); // track index -> { src, gain, key, atMs, pos0 }
+// Measured at 48 kHz; Light mode makes the sound at half that, for about half the work.
+const costOf = key => (costs.has(key) ? costs.get(key) * (lightNow() ? 0.5 : 1) : null);
 const costs = new Map(Object.entries(JSON.parse(localStorage.getItem('mkxl.seq.costs') || '{}'))); // fingerprint -> share of a core
 let timer = null, measuring = false, warned = '';
 
@@ -104,7 +107,7 @@ function ensure(ti) {
     if (got) touch(key);
     else {
       const ac = synth.context();
-      const r = await renderTrackDry(snap, ti, { sampleRate: ac?.sampleRate || 48000 });
+      const r = await renderTrackDry(snap, ti, { sampleRate: lightNow() ? 48000 : ac?.sampleRate || 48000 });
       await keep(key, r);
       const a = ac || synth.wake(), buf = a.createBuffer(2, r.chans[0].length, r.sampleRate);
       buf.copyToChannel(r.chans[0], 0); buf.copyToChannel(r.chans[1], 1);
@@ -208,7 +211,7 @@ export function toggleFreeze(ti) {
 export function freezeInfo(ti) {
   const t = song.tracks[ti];
   if (!canFreeze(t)) return { can: false };
-  const key = keyOf(ti), cost = costs.get(key) ?? null, heavy = cost != null && cost >= HEAVY;
+  const key = keyOf(ti), cost = costOf(key), heavy = cost != null && cost >= HEAVY;
   const state = !t.frozen ? null : cache.has(key) ? 'ready' : working.has(key) ? 'working' : failed.has(key) ? 'failed' : 'working';
   const pct = cost != null ? ` It needs about ${Math.round(cost * 100)}% of the computer's audio work to play live.` : '';
   const title = !t.frozen ? `Freeze: play this track as a recording of itself, so it costs almost nothing to play (its level, pan and sends stay live; any change to its sound records it again).${heavy ? ' This one is heavy:' : ''}${pct}`
@@ -250,7 +253,7 @@ async function measure() {
 }
 // Once per song (and again after it got heavier): too much to play live.
 function warnIfHeavy() {
-  const live = song.tracks.map((t, ti) => ({ t, ti, c: t.frozen || !M.audible(song, ti) ? 0 : costs.get(keyOf(ti)) || 0 }));
+  const live = song.tracks.map((t, ti) => ({ t, ti, c: t.frozen || !M.audible(song, ti) ? 0 : costOf(keyOf(ti)) || 0 }));
   const total = live.reduce((a, x) => a + x.c, 0);
   if (total < TOO_MUCH) return;
   const sig = `${song.name}:${Math.round(total * 10)}`;
@@ -262,7 +265,7 @@ function warnIfHeavy() {
   for (const x of [...live].sort((a, b) => b.c - a.c)) { if (left < TOO_MUCH * 0.75 || x.c < HEAVY / 2) break; pick.push(x); left -= x.c; }
   const names = pick.map(x => x.t.name).join(', ');
   const el = Object.assign(document.createElement('div'), { className: 'toast err' });
-  el.textContent = `This song may be too much to play live here (its tracks need about ${Math.round(total * 100)}% of the computer's audio work): it may crackle. Freezing ${names} would make it light. `;
+  el.textContent = `This song may be too much to play live here (its tracks need about ${Math.round(total * 100)}% of the computer's audio work): it may crackle. Freezing ${names} would make it light${lightNow() ? '' : ', and so would Light mode (Setup, Sound)'}. `;
   const b = Object.assign(document.createElement('button'), { className: 'ghost small', textContent: `Freeze ${pick.length > 1 ? 'them' : 'it'}` });
   b.onclick = () => { el.remove(); for (const x of pick) if (!x.t.frozen) { x.t.frozen = true; ensure(x.ti); } changed(); timelineSoon(); };
   el.append(b);

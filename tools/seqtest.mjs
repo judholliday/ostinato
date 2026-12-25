@@ -1475,4 +1475,24 @@ function run(song, { ms, mode = 'loop', pool = () => [] } = {}) {
   const ranked = T.rankByFit(song, [{ text: 'Dm | E | F | Bb' }, { text: 'C | G | Am | F' }, { text: 'Am | F | C | G' }]);
   assert.equal(ranked[0].text, 'C | G | Am | F', 'what the parts outline fits best');
 }
+{
+  const { lightRate } = await import('../js/core/audioout.js');
+  assert.deepEqual([44100, 48000, 88200, 96000, 192000].map(lightRate), [22050, 24000, 22050, 24000, 24000], 'Light mode: an even part of the output\'s rate');
+}
+// ---- the audio clock (core/audioclock.js): a clock that jumps by a buffer still places notes evenly ----
+{
+  const { SteadyClock } = await import('../js/core/audioclock.js');
+  const BUF = 23, clock = (ms, lost = 0) => Math.floor(ms / BUF) * BUF - lost; // currentTime, in jumps
+  const c = new SteadyClock(), line = [], old = [];
+  for (let ms = 0; ms < 6000; ms += 25) {
+    c.sample(clock(ms), ms, BUF * 2 + 10);
+    if (ms > 500) { line.push(c.at(ms + 100) - ms); old.push(clock(ms) - ms); }
+  }
+  const range = a => Math.max(...a) - Math.min(...a);
+  assert.ok(range(old) > 20, 'placed from currentTime, notes move by nearly a buffer');
+  assert.ok(range(line) <= 3, `on the line they don't (${range(line)} ms)`);
+  // The sound slept (or broke up) for 2 s: the old line is dropped at once, not kept for a while.
+  c.sample(clock(6025, 2000), 6025, BUF * 2 + 10);
+  assert.ok(c.at(6125) <= clock(6025, 2000) + 100 + BUF, 'after a sleep, notes aren\'t late by its length');
+}
 console.log('ok — sequencer model and engine');

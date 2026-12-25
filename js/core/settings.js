@@ -8,6 +8,7 @@
 //   thru         the keys you play also sound on the selected track's output in Song (default on)
 //   clockOut     MIDI outputs Song sends clock and start/stop to (port names)
 //   soundFollows selecting an XL track in Song sends its sound to the XL (default on)
+//   audioSmooth, audioLight  how the sound is made on a slow computer (core/audioout.js; default off)
 //   (thru, clockOut and soundFollows were the Sequencer's own until Nov 2026; it moves them here.)
 //
 // Before this (Nov 2026), the Sequencer, Jam, Sound Lab and Capture each had their own MIDI in
@@ -43,7 +44,7 @@ export function setSettings(patch) {
 // fn(name, value, here): after any change, on this page (here) or another.
 const listeners = new Set();
 export const onSetting = fn => { listeners.add(fn); return () => listeners.delete(fn); };
-addEventListener('storage', e => {
+globalThis.addEventListener?.('storage', e => { // (none in Node, where the tests render songs)
   if (e.key !== KEY) return;
   const before = cache;
   cache = load();

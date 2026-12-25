@@ -18,7 +18,7 @@ One word for each thing, in every label, tooltip and toast (code keeps its old n
 - **Recent playing** (the drawer; never "Capture"): your **takes**; keep one as a **clip**. Audio files are **recordings**, kept in the Library. **● Rec** in a song also makes **takes** (kept with the song, in lanes under the track); the song's **loop** is the stretch of the song that repeats (the band on the ruler).
 - **Freeze** (❄ on a track's row): the track plays a recording of itself, kept in the browser, so a heavy sound costs almost nothing live.
 - In a song: **tracks** (never layers), **sections** (never moments), **patterns** A, B…, **loops** (made in the Jam view), **steps**, **notes**; a **sound** plays a track. Arrange is the song **timeline** and, under it, the **editor** for the box clicked.
-- **Setup** (the top-bar button): your keyboard, knobs and the XL's connection.
+- **Setup** (the top-bar button): your keyboard, knobs, the sound (**Smooth playback**, **Light mode**) and the XL's connection.
 
 ## Run and test
 
@@ -85,6 +85,7 @@ Every file in detail: `docs/notes/architecture.md`.
 - Biquad low/high-pass Q is in dB: Butterworth = −3.01. `DynamicsCompressor` adds its own make-up gain and upmixes mono to full level on both sides. Square, saw and rise LFOs reach ±0.848, not ±1. An oscillator's Semitones stop at ±12.
 - Chrome stops filters it thinks are silent: feed band-passes a ConstantSource at 1e-6. A worklet feedback loop arrives one render block (128 samples) later than its DelayNode says. Offline renders finish before port messages arrive: use AudioParams for anything timed. Worklet processors must keep running on an empty input until their tails die.
 - Each page's AudioContext sleeps (suspends) while nothing sounds (`core/audiosleep.js`; a running one costs CPU on silence): anything that makes a sound calls the page's wake first (Song: `synth.wake()`, which `labFor` does for every note; Lab: `wake()`), and anything that must keep sounding with no notes goes in its `busy` check.
+- Make a page's AudioContext with `makeAudio()` (`core/audioout.js`: Smooth playback, Light mode's half rate), and turn performance.now() times into its time with `audioTimeAt()` (`core/audioclock.js`): `currentTime` jumps by a whole buffer. Never assume 44.1 or 48 kHz.
 - Offline renders give notes a few seconds ahead as the render goes (`ctx.suspend`, songrender.js `FEED_S`), never all before it starts: every note's nodes cost from when they're made (a 90 s song given at once took 21 minutes to render).
 - Any gain above 1 anywhere inside a feedback loop makes it run on by itself: check loop sounds 15–20 s past the last note. With Drift on, one render isn't a measurement: average several. Automatic ranges (macros) must not depend on settings' current values.
 - Chrome with an update pending drops incoming SysEx silently (relaunch). The built-in browser pane has no Web MIDI and ignores `confirm()`.

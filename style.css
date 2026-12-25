@@ -649,6 +649,7 @@ p.set-hint { grid-column: auto; }
 /* Setup (js/core/setup.js): the keyboard you play on every tab, the knobs */
 .setup-btn { margin-left: 6px; padding: 4px 10px; font-size: 13px; display: inline-flex; align-items: center; gap: 6px; max-width: 260px; }
 .setup-btn .setup-keys { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.setup-btn .setup-light { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
 .setup-btn.fix { border-color: var(--warn); color: var(--warn); }
 .setup-btn .keys-led::before, .setup-dialog .keys-led::before { content: '●'; }
 .setup-btn .keys-led, .setup-dialog .keys-led { font-style: normal; color: var(--line); font-size: 13px; transition: color .3s; }

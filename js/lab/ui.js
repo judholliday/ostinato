@@ -31,6 +31,7 @@ import { heat, rowHz } from '../core/spectral.js';
 import { typeRank } from '../core/catalog.js';
 import { makeLimiter } from '../core/masterout.js';
 import { sleepWhenIdle } from '../core/audiosleep.js';
+import { makeAudio } from '../core/audioout.js';
 
 const $ = sel => document.querySelector(sel);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -62,7 +63,7 @@ const savePrefs = () => store.set('prefs', prefs);
 // ---------------------------------------------------------------------------------------------
 // Sound
 
-const ac = new AudioContext({ latencyHint: 'interactive' });
+const ac = makeAudio('Sound Lab');
 const limiter = makeLimiter(ac); // core/masterout.js: the same limiter as Song's
 limiter.output.connect(ac.destination);
 const synth = new LabSynth(ac, limiter.input);

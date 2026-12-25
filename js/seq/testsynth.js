@@ -5,6 +5,8 @@ import { FxChain } from '../lab/engine.js';
 import { PerfPad } from './perfpad.js';
 import { makeLimiter, makeLoudMeter } from '../core/masterout.js';
 import { sleepWhenIdle } from '../core/audiosleep.js';
+import { makeAudio } from '../core/audioout.js';
+import { audioTimeAt } from '../core/audioclock.js';
 
 const VOICES = {
   Bass:  { wave: 'sawtooth', cut: 380,  env: 1400, q: 7, a: .004, d: .22, s: .55, r: .07 },
@@ -23,7 +25,7 @@ export function keepAwakeWhile(fn) { busy = fn; }
 // Browsers only allow audio to start after a click or key press, so call this from one.
 export function wake() {
   if (!ac) {
-    ac = new AudioContext({ latencyHint: 'interactive' });
+    ac = makeAudio('Song');
     master = ac.createGain();
     master.gain.value = 0.9;
     // A limiter, not a compressor: it only catches peaks (true peaks over −1 dB), so turning a
@@ -214,7 +216,7 @@ function drum(a, midi, vel, t0, gain = 1, dest) {
 // A metronome click at a performance.now() time: higher on the first beat of a bar. level 0-1.
 export function click(atMs, accent, level = 0.6) {
   const a = wake();
-  const t0 = Math.max(a.currentTime, a.currentTime + (atMs - performance.now()) / 1000);
+  const t0 = audioTimeAt(a, atMs);
   const tone = accent ? 2000 : 1400;
   sound(a, t0, { tone, type: 'square', filter: 'bandpass', freq: tone, q: 6, level: level * (accent ? 0.9 : 0.6), decay: 0.04, dest: clickOut });
 }
@@ -223,7 +225,7 @@ export function click(atMs, accent, level = 0.6) {
 // track's volume (1 = normal); `dest` where it goes (a track's effects; default the master).
 export function play(voice, midi, vel, atMs, durMs, gain = 1, dest) {
   const a = wake();
-  const t0 = Math.max(a.currentTime, a.currentTime + (atMs - performance.now()) / 1000);
+  const t0 = audioTimeAt(a, atMs);
   if (voice === 'Drums') { drum(a, midi, vel, t0, gain, dest); return; }
   start(voice, midi, vel, t0, gain, dest)(t0 + durMs / 1000);
 }

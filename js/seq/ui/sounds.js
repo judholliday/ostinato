@@ -1,4 +1,5 @@
 // Track sounds: Sound Lab instruments and effect racks on computer tracks, XL sounds and Program Changes, trying XL sounds.
+import { audioTimeAt } from '../../core/audioclock.js';
 import * as M from '../model.js';
 import * as synth from '../testsynth.js';
 import { Mixer } from '../mixer.js';
@@ -49,7 +50,7 @@ export function mixerOf() {
   return mixer;
 }
 // The engine's time (performance.now() ms) on the test synth's audio clock.
-export const audioTime = at => { const ac = synth.context(); return ac.currentTime + Math.max(0, at - performance.now()) / 1000; };
+export const audioTime = at => audioTimeAt(synth.context(), at);
 // A note from the side-chain source ducks the others: on a drum track only its kicks.
 export const ducksAt = (t, note) => t.sidechain && (!isDrums(t) || note === 35 || note === 36);
 // Where a Computer track's sound goes: its effects (straight through when none), then the master.

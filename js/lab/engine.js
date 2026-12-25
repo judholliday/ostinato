@@ -7,6 +7,7 @@
 //   synth.play(60, 100, synth.atTime(performance.now()), 0.5);   // or noteOn / noteOff
 import { MODULES, SOURCES, isSource, zoneFor, DRAWBAR_HARMONIC, syncBeats, VOWELS, FORMANT_GAINS, arpOrder, resonatorRatios, stepCurve, recordingTempo } from './patch.js';
 import { ALIASES, padSoundKey } from './drums.js';
+import { audioTimeAt } from '../core/audioclock.js';
 import { ensureFx, fxReady, needsWorklet, WORKLET_FX, WORKLET_VOICES, WORKLET_HELPED } from './fxworklet.js';
 import { fft } from '../core/spectral.js';
 
@@ -853,7 +854,7 @@ export class LabSynth {
   // Is a note held right now (keys down, or sustained)?
   holding() { return this.voices.some(v => !v.released) || this.arp.holds.some(h => h.to === Infinity); }
 
-  atTime(ms) { return Math.max(this.ac.currentTime, this.ac.currentTime + (ms - performance.now()) / 1000); }
+  atTime(ms) { return audioTimeAt(this.ac, ms); }
 
   // A new patch: settings-only changes update sounding notes; new modules or connections rebuild
   // the effects and cut sounding notes short.

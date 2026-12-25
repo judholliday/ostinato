@@ -15,6 +15,7 @@ import { normalizePatch } from '../lab/patch.js';
 import { FACTORY } from '../lab/sounds.js';
 import { makeLimiter } from '../core/masterout.js';
 import { sleepWhenIdle } from '../core/audiosleep.js';
+import { makeAudio } from '../core/audioout.js';
 import * as M from '../seq/model.js';
 import { STARTER_TRACKS, addStarterTrack, guessClipRole } from '../seq/putclip.js';
 import { renderSongAudio, rangeTicks } from '../seq/songrender.js';
@@ -32,7 +33,7 @@ export const previewing = () => now?.key || null;
 
 function audio() {
   if (!ac) {
-    ac = new AudioContext({ latencyHint: 'interactive' });
+    ac = makeAudio('Library');
     limiter = makeLimiter(ac);
     limiter.output.connect(ac.destination);
     synth = new LabSynth(ac, limiter.input);
