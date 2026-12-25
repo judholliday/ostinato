@@ -19,6 +19,8 @@ Serves the editor on http://localhost:8765 (Web MIDI needs a localhost origin) a
   POST /api/designs/hide  hide (or restore) one of them; the flag is stored in its file
   GET  /api/my-sounds, POST /api/my-sounds, POST /api/my-sounds/delete
                      the user's own sound collection, stored as .syx files in my-sounds/
+  GET  /api/ratings, POST /api/ratings
+                     likes and not-for-me marks from the pages (data/ratings.json)
   GET  /api/types, POST /api/types
                      sound types the user assigned in the Presets tab (presets/sound-types.json)
   GET  /api/instruments, POST /api/instruments, POST /api/instruments/delete
@@ -59,6 +61,7 @@ AI = ROOT / 'ai'
 # The user's files, in DATA (data/ by default; see ai_providers.py and init_data()).
 MY_SOUNDS = DATA / 'my-sounds'
 USER_TYPES = DATA / 'sound-types.json'
+RATINGS = DATA / 'ratings.json'
 HIDDEN_DESIGNS = DATA / 'hidden-designs.json'  # old hide list; folded into ai-designs/ files
 AI_DESIGNS = DATA / 'ai-designs'
 SEQUENCES = DATA / 'sequences'
@@ -636,6 +639,51 @@ def read_user_types():
         return {}
 
 
+def read_ratings():
+    try:
+        data = json.loads(RATINGS.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_ratings(req):
+    """Likes from the pages (core/library.js): {key: {r: 1 | -1 | 0, at: ms}}, the whole map."""
+    if not isinstance(req, dict) or len(req) > 20000:
+        raise ValueError('bad ratings')
+    clean = {}
+    for k, v in req.items():
+        if isinstance(k, str) and 0 < len(k) < 300 and isinstance(v, dict) and v.get('r') in (1, -1, 0) \
+                and isinstance(v.get('at'), (int, float)):
+            clean[k] = {'r': v['r'], 'at': int(v['at'])}
+    old = read_ratings()
+    if clean == old:
+        return clean
+    DATA.mkdir(parents=True, exist_ok=True)
+    RATINGS.write_text(json.dumps(dict(sorted(clean.items())), indent=1) + '\n')
+    said = [k for k in clean if clean[k] != old.get(k)]
+    word = {1: 'Liked', -1: 'Not for me', 0: 'No rating'}
+    commit_data('; '.join(f"{word[clean[k]['r']]}: {k.split(':', 2)[-1]}" for k in said[:5]) + (' …' if len(said) > 5 else '') if said else 'Ratings')
+    return clean
+
+
+def liked_sounds_text(limit=30):
+    """For the AI: the Ostinato Synth sounds the user liked and didn't, newest first."""
+    r = read_ratings()
+    def names(want):
+        keys = sorted((k for k, v in r.items() if v.get('r') == want and k.startswith('synth:')), key=lambda k: -r[k]['at'])
+        return [re.sub(r'\.json$', '', k.split(':', 2)[2]) for k in keys[:limit]]
+    like, dislike = names(1), names(-1)
+    if not like and not dislike:
+        return ''
+    out = '\n\nThe user\'s taste (sounds they marked in the Sound Lab; lean towards what they liked, away from the rest):'
+    if like:
+        out += '\n- Liked: ' + ', '.join(like)
+    if dislike:
+        out += '\n- Not for them: ' + ', '.join(dislike)
+    return out
+
+
 def set_user_type(req):
     key, kind = req.get('key'), req.get('type')
     if not isinstance(key, str) or not 0 < len(key) < 200:
@@ -965,6 +1013,8 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(200, list_my_sounds())
             if self.path == '/api/types':
                 return self._json(200, read_user_types())
+            if self.path == '/api/ratings':
+                return self._json(200, read_ratings())
             if self.path == '/api/sequences':
                 return self._json(200, list_sequences())
             if self.path == '/api/instruments':
@@ -1029,6 +1079,11 @@ class Handler(SimpleHTTPRequestHandler):
                 hide_design(req)
                 return self._json(200, {'ok': True})
             except (ValueError, AttributeError) as e:
+                return self._json(400, {'error': str(e)})
+        if self.path == '/api/ratings':
+            try:
+                return self._json(200, save_ratings(req))
+            except ValueError as e:
                 return self._json(400, {'error': str(e)})
         if self.path == '/api/types':
             try:
@@ -1201,6 +1256,7 @@ class Handler(SimpleHTTPRequestHandler):
             if earlier:
                 prompt += 'Earlier requests about this sound, oldest first:\n' + '\n'.join(f'- {x}' for x in earlier) + '\n\n'
         prompt += f"Give {n} option{'s' if n > 1 else ''}."
+        prompt += liked_sounds_text()
         LAB_DESIGNS.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime('%Y-%m-%d-%H%M%S')
         path = _lab_design_file(stamp)

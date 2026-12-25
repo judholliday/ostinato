@@ -1,6 +1,6 @@
 # Ostinato: planned work
 
-Agreed with the user, not built yet. Move an item into CLAUDE.md's notes once it's built. ☁︎ = can be
+Agreed with the user, not built yet. Move an item into the notes for its area (`docs/notes/`) once it's built; older "see CLAUDE.md, …" references below now point to those files. ☁︎ = can be
 built in a cloud session on the public repo (no hardware or user data needed).
 
 ## Order agreed (Oct 2026)
@@ -112,12 +112,12 @@ stack.
     4. A pattern line above the grid: Length, Fit, one Ideas… button for 🎲 / mutate / AI / library / save, Quantize timing only when needed; Copy/Paste/Clear in a small ⋯ and as keys; takes in the editor's heading.
     5. Clicking a track's name opens a thin strip under its row: name, role, Rate, Feel, Steps/Note pool, Remove. The column goes. Check with the user: does it feel like another stacked row?
     6. A section's settings as a thin bar on the ruler (name, bars, time, duplicate, move, remove); the Plays and Fill lists go (a box's Plays menu gets Fill); click/drag on the ruler for play-from and the loop region.
-16. **Takes as lanes**: while recording over the loop region, each pass is a thin lane under the
+16. ~~**Takes as lanes**~~ (done 30 Nov 2026, with 18, as `docs/recording-design.md`: a loop region of any beats, one ● Rec, takes saved in the song; notes in docs/notes/song.md): while recording over the loop region, each pass is a thin lane under the
     track's row, lined up with the bars; picking one puts it in the cell (today's takes, shown where
     they happen). Original and Keep stay.
 17. ~~**Loop patterns goes**~~ (built Nov 2026; the user found the switch irrelevant): Arrange always plays the song
     (or the section on ⟳ Loop it, ⌥L); switching live is the Jam view's job. The pattern buttons went with it.
-18. **● Rec is the one way to record in Arrange**: over the loop region it makes takes; otherwise it
+18. ~~**● Rec is the one way to record in Arrange**~~ (done 30 Nov 2026; see `docs/recording-design.md`): over the loop region it makes takes; otherwise it
     writes into the cell under the playhead as now. Arm says which track.
 
 ## Richer factory sounds (agreed Nov 2026)
@@ -241,6 +241,8 @@ the strip should only record and meter.
   (tape stop, gate, flanger). ☁︎
 - Chop to pads: slice a recording at its hits onto a drum kit's pads. ☁︎
 - A vocoder in the Sound Lab using the microphone.
+- **AI bandmate** (design `docs/bandmate-design.md`, proposed 21 Dec 2026, questions open): Suggest a part… for a track and a stretch of the song: three parts written to what plays there, as lanes to try like takes; replaces the pattern menu's Ask the AI…. Step 1, takes used on tracks that follow the chords keep their notes, fixed 23 Dec 2026.
+- **Make a sound from a recording** (audio matching; design `docs/sound-match-design.md`, answered 15 Dec 2026 (records first, one note first; the default length of a run still open). Step 1, **Compare**, built 15 Dec 2026; step 2, **Breed toward a recording**, 21 Dec 2026; step 3, From a recording in Ask AI, is paused for the AI bandmate): a sound print (pitch, loudness shape, bands, harmonics, noise, movement) and a match score; Compare and Breed toward a recording (no AI, ☁︎); then From a recording in Ask AI, rounds of propose → render → measure → refine; later several notes, drum hits, and the XL as the target.
 
 ## Left over from earlier work
 

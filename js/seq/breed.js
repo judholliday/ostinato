@@ -43,7 +43,7 @@ export function mutate(p, opts = {}) {
   return { ...out, pattern: withShape(out.pattern, p) };
 }
 // A child keeps its parent's fit (beats) and drum lane lengths.
-const withShape = (child, parent) => cleanPattern({ ...child, ...(parent.beats ? { beats: parent.beats } : {}), ...(parent.laneLen ? { laneLen: parent.laneLen } : {}) });
+const withShape = (child, parent) => cleanPattern({ ...child, ...(parent.beats ? { beats: parent.beats } : {}), ...(parent.laneLen ? { laneLen: parent.laneLen } : {}), ...(parent.asPlayed ? { asPlayed: true } : {}) });
 function mutateOnce(p, { drums = false, amount = 0.15, scale = null, rng = Math.random } = {}) {
   const r = (lo, hi) => lo + Math.floor(rng() * (hi - lo + 1));
   const L = p.length, changes = [];

@@ -18,7 +18,9 @@ const PATHS = {
   library: '<path d="M4 4h4v16H4zM10 4h4v16h-4z"/><path d="M15.5 5.2l3.8-1 3 15.5-3.8 1z"/>',
   knob: '<circle cx="12" cy="13" r="6.5"/><path d="M12 13l3-3.5"/><path d="M4 6l1.5 1.5M20 6l-1.5 1.5M12 2.5v2"/>',
   keys: '<rect x="3" y="5" width="18" height="14" rx="1"/><path d="M8 5v14M12 5v14M16 5v14"/><path class="f" d="M6.5 5h3v8h-3zM14.5 5h3v8h-3z"/>',
+  merge: '<path d="M6 4v5c0 3 6 4 6 8v3M18 4v5c0 3-6 4-6 8"/><path d="M9 17.5l3 3 3-3"/>',
   transfer: '<path d="M8 20V5M4.5 8.5L8 5l3.5 3.5M16 4v15M12.5 15.5L16 19l3.5-3.5"/>',
+  freeze: '<path d="M12 3v18M4.2 7.5l15.6 9M4.2 16.5l15.6-9"/><path d="M9.5 4.5L12 7l2.5-2.5M9.5 19.5L12 17l2.5 2.5M4 10.4l3.4.9-.9 3.4M20 13.6l-3.4-.9.9-3.4M6.5 4.4l.9 3.4-3.4.9M17.5 19.6l-.9-3.4 3.4-.9"/>',
   spectro: '<path d="M4 20V4M4 20h16"/><path d="M8 16v-3M11 16V8M14 16v-5M17 16V6"/>',
 };
 

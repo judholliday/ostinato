@@ -15,6 +15,7 @@ import { loudness, LimiterCore } from '../core/loudness.js';
 import { fullestSection } from './balance.js';
 
 const LEAD = 0.05; // seconds of silence before bar 1
+const FEED_S = 2; // notes are given to an offline render this far ahead, a step at a time (renderTracks)
 
 // Renders `tis` (track indexes) of the song with the full mix up to the limiter; returns [left,
 // right] at sampleRate. limit() then does what the master limiter does.
@@ -32,7 +33,7 @@ async function renderTracks(song, notes, tis, { seconds, sampleRate, heard, auto
   mixer.setMix(song.mix, song.bpm);
   mixer.setBuses(song.buses, song.bpm);
   const tickS = 60 / (song.bpm * M.TICKS_PER_BEAT), at = tick => LEAD + tick * tickS;
-  const synths = [];
+  const synths = [], jobs = []; // jobs: [time, play()] for every note, given to the render as it goes (below)
   for (const ti of tis) {
     const t = song.tracks[ti], fx = new FxChain(ctx);
     fx.tempo = song.bpm;
@@ -46,7 +47,7 @@ async function renderTracks(song, notes, tis, { seconds, sampleRate, heard, auto
       s.out.gain.cancelScheduledValues(0);
       s.out.gain.value = s.patch.volume * M.trackGain(t);
       synths.push({ s, ti });
-    } else for (const n of notes[ti]) renderVoice(ctx, fx.input, t.voice, n.note, n.vel, at(n.tick), Math.max(0.02, n.dur * tickS), M.trackGain(t));
+    } else for (const n of notes[ti]) jobs.push([at(n.tick), () => renderVoice(ctx, fx.input, t.voice, n.note, n.vel, at(n.tick), Math.max(0.02, n.dur * tickS), M.trackGain(t))]);
   }
   // Ducking at the side-chain source's notes (a drum track's kicks), also in the other tracks' stems
   // (as in the mix), but not when the source is muted (as when playing).
@@ -57,9 +58,82 @@ async function renderTracks(song, notes, tis, { seconds, sampleRate, heard, auto
   }
   for (const a of autos) if (tis.includes(a.ti)) mixer.automate(a.ti, a.target, a.v, at(a.tick));
   await Promise.all(synths.map(({ s }) => s.ready()));
-  for (const { s, ti } of synths) for (const n of notes[ti]) s.play(n.note, n.vel, at(n.tick), Math.max(0.02, n.dur * tickS));
+  for (const { s, ti } of synths) for (const n of notes[ti]) jobs.push([at(n.tick), () => s.play(n.note, n.vel, at(n.tick), Math.max(0.02, n.dur * tickS))]);
+  // Notes are given a few seconds ahead of the render rather than all before it starts: each note's
+  // nodes exist from when it's given, and Chrome processes every connected node on every block,
+  // so a whole song given at once cost far more than its length (Night Drive, 90 s: 21 minutes in
+  // headless Chrome; fed like this, under a minute). The render pauses every FEED_S (suspend) to
+  // give the next ones; it stays one render, so effects, ducking and automation run on unbroken.
+  return feedAndRender(ctx, jobs, synths.map(x => x.s), seconds);
+}
+// Renders `ctx`, giving it jobs ([time, play()]) FEED_S ahead as it goes (see above); `synths` are
+// the LabSynths, whose arpeggiators and granular voices are pumped at each step. → [left, right].
+async function feedAndRender(ctx, jobs, synths, seconds) {
+  jobs.sort((a, b) => a[0] - b[0]);
+  let next = 0;
+  const feed = until => {
+    while (next < jobs.length && jobs[next][0] < until) jobs[next++][1]();
+    for (const s of synths) {
+      if (s.patch?.arp) s.arpPump(until); // offline the arpeggiator steps only when asked
+      s.offlinePumps.splice(0).forEach(f => f()); // granular voices given since the last feed
+    }
+  };
+  feed(FEED_S * 1.5);
+  for (let t = FEED_S; t < seconds - FEED_S / 2; t += FEED_S) ctx.suspend(t).then(() => { feed(t + FEED_S * 1.5); ctx.resume(); });
   const buf = await ctx.startRendering();
   return [buf.getChannelData(0), buf.getChannelData(1)];
+}
+
+// ---- Freeze (ui/freeze.js) ----
+// One computer track's sound and effects (its FX rack) over song ticks [fromTick, toTick), before
+// its mixer strip and at level 1: what Freeze plays in place of its notes, the strip (level, pan,
+// sends, ducking, automation) staying live. Notes are the song's (renderSong, as heard in song
+// mode), none started before fromTick. → { chans: [L, R], sampleRate, lead } (bar 1 at `lead` s).
+export async function renderTrackDry(song, ti, { sampleRate = 48000, tail = 4, fromTick = 0, toTick = null, notes = null } = {}) {
+  const t = song.tracks[ti];
+  const all = notes || renderSong(song).tracks[ti].notes;
+  const end = toTick ?? rangeTicks(song).toTick;
+  const mine = sliceNotes(all, fromTick, end);
+  const tickS = 60 / (song.bpm * M.TICKS_PER_BEAT), at = tick => LEAD + tick * tickS;
+  const seconds = LEAD + (end - fromTick) * tickS + tail;
+  const ctx = new OfflineAudioContext(2, Math.ceil(seconds * sampleRate), sampleRate);
+  await ensureFx(ctx);
+  const fx = new FxChain(ctx);
+  fx.tempo = song.bpm;
+  fx.set(t.fx);
+  fx.output.connect(ctx.destination);
+  const jobs = [], synths = [];
+  if (t.inst) {
+    const s = new LabSynth(ctx, fx.input);
+    s.tempo = song.bpm;
+    s.setPatch(t.inst.patch);
+    s.out.gain.cancelScheduledValues(0);
+    s.out.gain.value = s.patch.volume; // level 1: the track's level is applied as it plays
+    await s.ready();
+    synths.push(s);
+    for (const n of mine) jobs.push([at(n.tick), () => s.play(n.note, n.vel, at(n.tick), Math.max(0.02, n.dur * tickS))]);
+  } else for (const n of mine) jobs.push([at(n.tick), () => renderVoice(ctx, fx.input, t.voice, n.note, n.vel, at(n.tick), Math.max(0.02, n.dur * tickS), 1)]);
+  const chans = await feedAndRender(ctx, jobs, synths, seconds);
+  return { chans, sampleRate, lead: LEAD };
+}
+
+// How hard a track is to play live: the seconds it takes to render its busiest 4 bars (sound and
+// effects) divided by their length: about the share of one core it needs on the audio thread (0.25 =
+// a quarter). Measured on this computer, so it's what matters here. null when it plays nothing.
+export async function trackCost(song, ti, { bars = 4, sampleRate = 48000 } = {}) {
+  const t = song.tracks[ti];
+  if (t.out !== M.COMPUTER) return null;
+  const { tracks } = renderSong(song);
+  const notes = tracks[ti].notes;
+  if (!notes.length) return null;
+  // The 4 bars of this track with the most notes starting in them.
+  const bar = M.barTicks(song.meter || '4/4'), total = rangeTicks(song).toTick, span = bars * bar;
+  let best = 0, bestN = -1;
+  for (let a = 0; a < total; a += bar) { const n = notes.filter(x => x.tick >= a && x.tick < a + span).length; if (n > bestN) { best = a; bestN = n; } }
+  const t0 = performance.now();
+  await renderTrackDry(song, ti, { sampleRate, tail: 1, fromTick: best, toTick: Math.min(total, best + span), notes });
+  const secs = Math.min(total - best, span) * 60 / (song.bpm * M.TICKS_PER_BEAT) + 1;
+  return (performance.now() - t0) / 1000 / secs;
 }
 
 // Where sections start and end, in ticks: { fromTick, toTick } for sections from … to−1.
@@ -101,9 +175,10 @@ export function wrapTail(chans, start, len) {
 // `target` (LUFS, default the song's master.target): see below.
 // loud = { from (LUFS as mixed), to (as rendered), moved (dB), truePeak (dBTP), target }.
 export async function renderSongAudio(song, { mix = true, stems = false, sampleRate = 48000, tail = 4, onProgress, target = song.master?.target ?? null,
-  from = 0, to = song.song.length, ending = 'ring', stemsMaster = true, stemsBy = 'track' } = {}) {
+  from = 0, to = song.song.length, fromTick: atTick = null, toTick: endTick = null, ending = 'ring', stemsMaster = true, stemsBy = 'track' } = {}) {
   const { tracks, autos: allAutos } = renderSong(song);
-  const { fromTick, toTick } = rangeTicks(song, from, to);
+  // fromTick/toTick (song ticks; the loop region) instead of the sections from … to−1.
+  const { fromTick, toTick } = Number.isFinite(atTick) && Number.isFinite(endTick) && endTick > atTick ? { fromTick: atTick, toTick: endTick } : rangeTicks(song, from, to);
   const notes = tracks.map(t => sliceNotes(t.notes, fromTick, toTick)), autos = sliceAutos(allAutos, fromTick, toTick);
   const heard = song.tracks.map((_, ti) => M.audible(song, ti));
   const computer = song.tracks.map((t, ti) => ti).filter(ti => heard[ti] && song.tracks[ti].out === M.COMPUTER && notes[ti].length);

@@ -146,6 +146,7 @@ await import('./rectest.mjs');
 await import('./jamtest.mjs');
 await import('./metertest.mjs');
 await import('./spectest.mjs');
+await import('./matchtest.mjs');
 await import('./loudtest.mjs');
 await import('./rendertest.mjs');
 // One way of undoing across documents (core/history.js): edits, a switch away from unsaved work, and back.
@@ -266,7 +267,21 @@ await import('./rendertest.mjs');
   st = L.withUsed(st, 'song:m:Tune.json', 99); st = L.withUsed(st, 'clip:m:c.json', 100); st = L.withUsed(st, 'song:m:Tune.json', 101);
   assert.equal(st.recent.length, L.RECENT_MAX);
   assert.deepEqual(L.recentOf(lib, st).map(e => e.key), ['song:m:Tune.json', 'clip:m:c.json'], 'recent: newest first, gone ones skipped');
-  assert.deepEqual(L.cleanState({ fav: ['a', 'a', 3], recent: [{ key: 'b', at: 1 }, { key: 2 }] }), { fav: ['a'], recent: [{ key: 'b', at: 1 }] });
+  assert.deepEqual(L.cleanState({ fav: ['a', 'a', 3], recent: [{ key: 'b', at: 1 }, { key: 2 }] }), { fav: ['a'], rate: { a: { r: 1, at: 0 } }, recent: [{ key: 'b', at: 1 }] }, 'old favourites become likes');
+  // Likes and not-for-me: a rating per key, taken back with 0 (kept with its time), merged by time.
+  {
+    let r = L.withRating(L.cleanState(null), 'synth:f:Glass Bell', 1, 10);
+    r = L.withRating(r, 'synth:f:Saw Lead', -1, 11);
+    assert.equal(L.ratingOf(r, 'synth:f:Glass Bell'), 1);
+    assert.equal(L.ratingOf(r, 'synth:f:Saw Lead'), -1);
+    assert.deepEqual(r.fav, ['synth:f:Glass Bell'], 'only likes are in the Liked list');
+    r = L.withRating(r, 'synth:f:Glass Bell', 0, 12);
+    assert.equal(L.ratingOf(r, 'synth:f:Glass Bell'), 0);
+    assert.deepEqual(r.fav, []);
+    assert.deepEqual(L.cleanState(JSON.parse(JSON.stringify({ rate: r.rate }))).rate, r.rate, 'round trip');
+    const m = L.mergeRatings({ a: { r: 1, at: 5 }, b: { r: -1, at: 9 } }, { a: { r: 0, at: 7 }, b: { r: 1, at: 2 }, c: { r: 1, at: 1 } });
+    assert.deepEqual(m, { a: { r: 0, at: 7 }, b: { r: -1, at: 9 }, c: { r: 1, at: 1 } }, 'the newer word wins');
+  }
   // Sort orders: as listed (unchanged), newest / oldest by added (else modified; undated last), A–Z.
   {
     const list = [{ name: 'b', added: '2026-10-11' }, { name: 'C', modified: '2026-11-02T10:00:00' }, { name: 'a' }, { name: 'd', added: '2026-11-02', modified: '2026-12-01' }, { name: 'e', created: '2026-10-11T09:00:00' }];
@@ -328,7 +343,7 @@ await import('./rendertest.mjs');
   const root = new URL('../', import.meta.url);
   const listed = [...read(new URL('sw.js', root), 'utf8').match(/const ASSETS = \[([\s\S]*?)\];/)[1].matchAll(/'([^']+)'/g)].map(m => m[1]);
   const wanted = [...ls(root).filter(f => /\.(html|css)$/.test(f) && f !== 'editor.html'),
-    ...ls(new URL('js/', root)).filter(d => !d.includes('.')).flatMap(d => ls(new URL(`js/${d}/`, root)).filter(f => f.endsWith('.js')).map(f => `js/${d}/${f}`))
+    ...(function scripts(dir) { return ls(new URL(dir, root)).flatMap(f => f.endsWith('.js') ? [dir + f] : f.includes('.') ? [] : scripts(`${dir}${f}/`)); })('js/').filter(f => f.split('/').length > 2)
   ].filter(f => f !== 'js/xl/app.js' && f !== 'js/lab/minimoog.js' && f !== 'js/lab/juno106.js' && f !== 'js/lab/arp2600.js' && f !== 'js/lab/ms20.js' && f !== 'js/lab/sound-dates-private.js'); // the XL editor isn't in the travel version; those sound sets aren't public
   const missing = wanted.filter(f => !listed.includes(f)), gone = listed.filter(f => f !== './' && !existsSync(new URL(f, root)));
   if (missing.length || gone.length) throw new Error(`sw.js ASSETS: missing ${missing.join(', ') || '-'}; not found ${gone.join(', ') || '-'}`);

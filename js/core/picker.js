@@ -1,5 +1,5 @@
 // The picker: one popover for every "choose a …" (phase 2 step 5 of the simplification plan),
-// over the Library (core/library.js). Down the left, what to show: everything, ★ Favourites,
+// over the Library (core/library.js). Down the left, what to show: everything, ♥ Liked,
 // Recent, yours, the caller's own groups, each kind (when it offers several), each type (a tile
 // with a picture and a count) and each collection. On the right, those things in a grid. Search
 // looks through everything offered, whatever is chosen on the left. ☆ on a row makes it a
@@ -195,7 +195,7 @@ function render() {
   const tile = (key, pic, label, n) => `<button class="sp-tile${side === key ? ' on' : ''}" data-side="${esc(key)}" title="${esc(label)}">${typeIcon(pic)}<b>${esc(label)}</b>${n === undefined ? '' : `<span>${n}</span>`}</button>`;
   el.querySelector('.sp-side').innerHTML = `
     ${tile('all', 'all', `All ${open.noun}`, base.length)}
-    ${favs.length ? tile('fav', 'fav', 'Favourites', favs.length) : ''}
+    ${favs.length ? tile('fav', 'fav', 'Liked', favs.length) : ''}
     ${recent.length ? tile('recent', 'recent', 'Recent', recent.length) : ''}
     ${!useFrom && mineN && mineN < base.length ? tile('mine', 'mine', 'Yours', mineN) + tile('factory', 'all', 'Factory', base.length - mineN) : ''}
     ${extras.map((g, i) => tile(`extra:${i}`, 'extra', g.label, g.items.length)).join('')}
@@ -220,7 +220,7 @@ function render() {
   const row = (e, note, cls = '', tip = '') => {
     const acts = e.kind ? (opts.rowActions?.(e) || []) : [];
     return `<div class="sp-row${e.key === open.current ? ' on' : ''}${cls}" role="button" tabindex="-1" data-key="${esc(e.key)}" title="${esc(tip || `${e.name}${note ? ` · ${note}` : ''}${e.about ? `\n${e.about}` : ''}`)}">
-      ${e.kind ? `<span class="sp-star${fav.has(e.key) ? ' on' : ''}" data-fav title="${fav.has(e.key) ? 'A favourite: click to remove' : 'Add to favourites'}">${fav.has(e.key) ? '★' : '☆'}</span>` : ''}
+      ${e.kind ? `<span class="sp-star${fav.has(e.key) ? ' on' : ''}" data-fav title="${fav.has(e.key) ? 'Liked: click to take it back' : 'Like it'}">${fav.has(e.key) ? '♥' : '♡'}</span>` : ''}
       <span class="nm">${esc(e.name)}</span>${note ? `<span class="note">${esc(note)}</span>` : ''}
       ${e.kind && opts.rowExtra ? `<span class="sp-extra">${opts.rowExtra(e) || ''}</span>` : ''}
       ${acts.map(a => `<span class="sp-act" data-row-act="${esc(a.act)}" title="${esc(a.title || '')}">${a.label}</span>`).join('')}</div>`;
@@ -254,7 +254,7 @@ function renderFoot(found = null) {
   const { el, opts } = open;
   const own = opts.foot?.() || '';
   const step = opts.closeOnPick ? 'Click one to open it.' : 'Click one to use it; the arrow keys step through.';
-  el.querySelector('.sp-foot').innerHTML = `${own ? `<div class="sp-actions">${own}</div>` : ''}<span class="hint">${found !== null ? `${found} found. ` : ''}${step} ☆ makes a favourite.</span>`;
+  el.querySelector('.sp-foot').innerHTML = `${own ? `<div class="sp-actions">${own}</div>` : ''}<span class="hint">${found !== null ? `${found} found. ` : ''}${step} ♡ likes it.</span>`;
 }
 
 function itemOf(key) {

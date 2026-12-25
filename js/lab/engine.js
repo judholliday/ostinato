@@ -1982,8 +1982,17 @@ export class LabSynth {
     if (!this.patch) return null;
     if (this.patch.play === 'mono' || this.patch.play === 'legato') return this.monoOn(note, vel, t0);
     for (const v of this.voices) if (v.note === note && !v.released) this.release(v, t0);
-    const live = this.voices.filter(v => v.end > t0);
-    if (live.length >= this.patch.voices) this.kill(live.find(v => v.released) || live[0], t0);
+    // Over the patch's voices: steal (released ones first, oldest first) until there's room. A
+    // stolen voice fades for 50 ms but no longer counts: counted, the next note of the same chord
+    // stole it again instead of another, so chords went past the limit and voices piled up without
+    // bound (Dec 2026: P5 Electric Piano's long stabs needed 1.4 cores and the audio crackled, then
+    // stuck in a buzz).
+    const live = this.voices.filter(v => v.end > t0 && !v.stolen);
+    while (live.length >= this.patch.voices) {
+      const i = Math.max(0, live.findIndex(v => v.released));
+      this.kill(live[i], t0);
+      live.splice(i, 1);
+    }
     const v = this.buildVoice(note, vel, t0);
     // Drum pads in a choke group cut each other off (an open hat stops when the closed one plays).
     if (v.choke) for (const o of this.voices) if (o.choke === v.choke && o.end > t0) this.kill(o, t0);
@@ -2097,6 +2106,7 @@ export class LabSynth {
   }
   kill(v, t) {
     v.released = true;
+    v.stolen = true;
     for (const e of v.exits) { e.gain.cancelScheduledValues(t); e.gain.setTargetAtTime(0, t, 0.006); }
     v.stopAt(t + 0.05);
   }

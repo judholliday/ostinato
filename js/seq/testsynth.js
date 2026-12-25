@@ -4,6 +4,7 @@
 import { FxChain } from '../lab/engine.js';
 import { PerfPad } from './perfpad.js';
 import { makeLimiter, makeLoudMeter } from '../core/masterout.js';
+import { sleepWhenIdle } from '../core/audiosleep.js';
 
 const VOICES = {
   Bass:  { wave: 'sawtooth', cut: 380,  env: 1400, q: 7, a: .004, d: .22, s: .55, r: .07 },
@@ -15,6 +16,9 @@ const VOICES = {
 let ac = null, master = null, out = null, clickOut = null, masterFx = null, masterRack = null, pad = null, limiter = null, meter = null, loud = null;
 let monoGains = null, corrTaps = null, mono = false, corr = null;
 const live = new Set(); // { gain, oscs, release }
+let resume = null, busy = () => false; // core/audiosleep.js: the context sleeps while nothing sounds
+// What else keeps the sound awake (the page says: playing, keys held, recording our own sound).
+export function keepAwakeWhile(fn) { busy = fn; }
 
 // Browsers only allow audio to start after a click or key press, so call this from one.
 export function wake() {
@@ -53,8 +57,9 @@ export function wake() {
     // The metronome goes straight out, so it isn't in recordings of the mix.
     clickOut = ac.createGain();
     clickOut.connect(ac.destination);
+    resume = sleepWhenIdle(ac, { tap: out, busy: () => live.size > 0 || busy() });
   }
-  if (ac.state === 'suspended') ac.resume();
+  resume();
   return ac;
 }
 

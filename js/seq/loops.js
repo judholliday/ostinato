@@ -10,6 +10,7 @@
 // - Editing a loop pattern's steps by hand makes it an ordinary pattern (settleLoops drops the
 //   loops; what you hear stays, and Undo brings them back).
 import * as M from './model.js';
+import * as J from '../jam/model.js';
 import { notesBetween, MAX_LOOPS, BAR } from '../jam/model.js';
 
 const gcd = (a, b) => (b ? gcd(b, a % b) : a);
@@ -76,6 +77,7 @@ function spanAt(loops, rate) {
 export function stepsFromLoops(loops, rate, old = null) {
   const r = M.RATES[rate] || 24, span = spanAt(loops, r), p = patternOf(notesOf(loops, span), span, r);
   if (old?.cc?.length) p.cc = copy(old.cc).map(l => ({ ...l, steps: l.steps.filter(s => s.i < p.length) }));
+  if (old?.asPlayed) p.asPlayed = true;
   p.loops = copy(loops);
   return p;
 }
@@ -144,7 +146,7 @@ function patternHere(song, si, ti) {
   return { name: fresh, made: 'new' };
 }
 // A pattern nothing plays and nothing is in, else a new one.
-function freePattern(song, ti) {
+export function freePattern(song, ti) {
   const t = song.tracks[ti];
   const unused = M.patternNames(t).find(n => !hasNotes(t.patterns[n]) && !isLoopPattern(t.patterns[n]) && !M.patternUses(song, ti, n).sections.length && !M.patternUses(song, ti, n).fills.length);
   if (unused) { t.patterns[unused] = M.newPattern(); return unused; }
@@ -274,3 +276,23 @@ export function newSectionFrom(song, si) {
 }
 
 export { BAR };
+
+// Merge loops: loops a track plays in section si (`ks`, their indexes; all of them when null) become
+// one loop with all their notes, as long as they take to come round (spanOf), every note where it
+// was, in the place of the first. The pattern changes in place, so every section playing it shows
+// the merged loop; it sounds the same. → { name, cut } or null.
+export function mergeLoops(song, si, ti, ks = null) {
+  const t = song.tracks[ti], name = song.song[si]?.play[ti], p = t?.patterns[name];
+  if (!isLoopPattern(p)) return null;
+  const pick = [...new Set(ks ?? p.loops.map((_, k) => k))].filter(k => p.loops[k]).sort((a, b) => a - b);
+  if (pick.length < 2) return null;
+  const chosen = pick.map(k => p.loops[k]);
+  const { span, cut } = spanOf(chosen), seen = new Set();
+  const notes = notesOf(chosen, span).filter(x => { const k = `${x.tick}:${x.note}`; if (seen.has(k)) return false; seen.add(k); return true; })
+    .map(x => ({ pos: x.tick, raw: x.tick, len: x.len, note: x.note, vel: x.vel })).sort((a, b) => a.pos - b.pos || a.note - b.note);
+  const loop = { offset: 0, length: span, notes, q: { mode: 'off', grid: J.STEP } };
+  const loops = p.loops.flatMap((l, k) => (k === pick[0] ? [loop] : pick.includes(k) ? [] : [copy(l)]));
+  t.patterns[name] = { ...stepsFromLoops(loops, t.rate, p), loops };
+  deriveTrack(t);
+  return { name, cut, at: pick[0] };
+}

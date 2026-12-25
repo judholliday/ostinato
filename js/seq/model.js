@@ -30,6 +30,9 @@
 // it), counting on across the pattern's loops, so a 7-step hat drifts against a 16-step kick
 // (polymeter). Hits past a lane's length are kept but don't play.
 //
+// `asPlayed` (true): the notes are the ones played (made from a take), so a track that follows the
+// chords plays this pattern as written instead of moving its notes again.
+//
 // `cc` lanes send a MIDI Control Change from steps that set a value (0-127), e.g. a filter sweep.
 // With `glide`, the value moves smoothly from each set step to the next (wrapping round).
 //
@@ -62,6 +65,7 @@
 
 import { normalizePatch, cleanRack, SYNC, MODULES } from '../lab/patch.js';
 import { cleanLoops } from '../jam/model.js';
+import { cleanTakes } from './takes.js';
 import { LOUD_TARGETS } from '../core/loudness.js';
 
 export const FORMAT = 'mkxl-seq';
@@ -246,7 +250,17 @@ export function normalizeSong(raw) {
     masterFx: cleanFx(raw.masterFx), mix: cleanMix(raw.mix), ...busesOf(raw.buses, tracks),
     ...(LOUD_TARGETS.includes(raw.master?.target) ? { master: { target: raw.master.target } } : {}),
     ...cleanShared(raw), // shared versions (docs/sharing.md)
+    ...cleanLoopRegion(raw.loop, song, raw.meter),
   };
+}
+
+// The loop region (docs/recording-design.md): { from, to } in song ticks from the top, on beats of
+// where they fall, inside the song; absent = the song plays through. Kept with the song.
+export function cleanLoopRegion(loop, sections, meter) {
+  if (!loop || !Number.isFinite(+loop.from) || !Number.isFinite(+loop.to)) return {};
+  const total = sections.reduce((n, sec) => n + sec.bars * barTicks(sec.meter || (METERS.includes(meter) ? meter : '4/4')), 0);
+  const from = Math.max(0, Math.round(+loop.from)), to = Math.min(total, Math.round(+loop.to));
+  return to > from ? { loop: { from, to } } : {};
 }
 
 // Shared versions (docs/sharing.md): a song gets an id the first time it's shared, and one entry per
@@ -434,6 +448,7 @@ export function cleanPattern(p, { length, onlyBelow = MAX_STEPS } = {}) {
     if (Number.isInteger(note) && note >= 0 && note <= 127 && Number.isInteger(len) && len >= 1 && len <= MAX_STEPS) laneLen[note] = len;
   }
   if (Object.keys(laneLen).length) out.laneLen = laneLen;
+  if (p?.asPlayed === true) out.asPlayed = true; // its notes stay as they are on a track that follows the chords
   // A pattern made of loops played in (js/seq/loops.js): its steps are worked out from them.
   const loops = p?.loops ? cleanLoops(p.loops) : [];
   if (loops.length) out.loops = loops;
@@ -554,6 +569,9 @@ function normalizeTrack(t, ti) {
     fx: cleanFx(t?.fx),
     strip: cleanStrip(t?.strip),
     ...(typeof t?.bus === 'string' && t.bus ? { bus: t.bus.slice(0, 24) } : {}),
+    // Freeze (ui/freeze.js): in song mode the track plays a recording of itself made in this browser
+    // (sound and FX rack), not its notes. Only computer tracks; stored only when on.
+    ...(t?.frozen === true && (t?.out ?? COMPUTER) === COMPUTER ? { frozen: true } : {}),
     feel: cleanFeel(t?.feel),
     follow: FOLLOWS.includes(t?.follow) ? t.follow : null,
     program: Number.isInteger(t?.program) && t.program >= 0 && t.program <= 127 ? t.program : null,
@@ -564,6 +582,9 @@ function normalizeTrack(t, ti) {
       latch: t?.pool?.latch !== false,
     },
     patterns,
+    // Takes recorded over this track (seq/takes.js; docs/recording-design.md): kept with the song,
+    // left out of share links.
+    ...(cleanTakes(t?.takes).length ? { takes: cleanTakes(t.takes) } : {}),
   };
 }
 
@@ -756,7 +777,7 @@ export function drumStep(i, hits, fields = {}) {
   return { i, notes: [...new Set(hits.map(h => h[0]))].sort((a, b) => a - b), vel, gate: 30, len: 1, ...fields, ...(Object.keys(nv).length ? { nv } : {}) };
 }
 
-export const copyPattern = p => ({ length: p.length, ...(p.beats ? { beats: p.beats } : {}), ...(p.laneLen ? { laneLen: { ...p.laneLen } } : {}),
+export const copyPattern = p => ({ length: p.length, ...(p.asPlayed ? { asPlayed: true } : {}), ...(p.beats ? { beats: p.beats } : {}), ...(p.laneLen ? { laneLen: { ...p.laneLen } } : {}),
   steps: p.steps.map(s => ({ ...s, notes: [...s.notes], ...(s.nv ? { nv: { ...s.nv } } : {}), ...(s.nl ? { nl: { ...s.nl } } : {}), ...(s.no ? { no: { ...s.no } } : {}) })),
   ...(p.cc?.length ? { cc: p.cc.map(l => ({ ...l, steps: l.steps.map(s => ({ ...s })) })) } : {}),
   ...(p.loops?.length ? { loops: JSON.parse(JSON.stringify(p.loops)) } : {}) });

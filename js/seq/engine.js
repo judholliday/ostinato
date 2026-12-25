@@ -7,10 +7,11 @@
 //   now()       the current time in ms (performance.now() in the browser)
 //   pool(ti)    the notes a note-pool track should walk through right now
 //   sink        { note(ti, note, vel, atMs, durMs, gridMs), cc(ti, controller, value, atMs), clock(atMs), start(atMs), stop(atMs),
-//                 step(ti, pos, pattern, atMs, silent, notes), bar(section, barInSection, atMs) }
+//                 step(ti, pos, pattern, atMs, silent, notes), bar(section, barInSection, atMs),
+//                 place(songPos, atMs): song mode, at each section entered and each jump }
 // and calls pump() every ~25 ms while playing. gridMs is when the note's step falls on the grid
 // (before swing, its timing offset and feel), e.g. to leave out notes past the end of a render.
-import { chordAt, chordPool, moveNote, fitNotes, referenceRoot, rechord } from './chords.js';
+import { chordAt, chordPool, followNotes } from './chords.js';
 import { autoValue, clipOf, barTicks, meterAt, CLOCK_TICKS, RATES, SWUNG_RATES, noteSteps, poolOrder, audible, laneValue, velOf, spanOf, stepGroups, feelNote, offOf, earliest } from './model.js';
 
 export const LOOKAHEAD_MS = 120;
@@ -27,6 +28,110 @@ export class Engine {
     this.from = 0;
     this.jumpTo = null;
     this.loopSection = null;
+    // A loop region (song mode): { from, to } in song ticks (from the top of the song, any beat),
+    // played over and over (setLoop). `startTick`: where Play starts in the song instead of `from`
+    // (a region's start). `loopEnd`: the running tick at which the region ends next, or null.
+    this.loop = null;
+    this.startTick = null;
+    this.loopEnd = null;
+    // A take being tried (Arrange's take lanes): { ti, from, to, notes: [{ t, len, note, vel }] }. In
+    // song mode it plays in place of track ti between from and to (song ticks); `trialNext` = the
+    // running tick of its next note, `trialIdx` = that note.
+    this.trial = null;
+    this.trialNext = null;
+    this.trialIdx = 0;
+    // Where the song was at running ticks (song mode): [{ tick, pos, pass }], newest last, a mark at
+    // every section entered and every jump. `pass` goes up each time the song position jumps (the
+    // loop region coming round, the song starting again from its top): recording cuts takes there.
+    this.marks = [];
+  }
+
+  // Where each section starts in the song (ticks), and the song's length last.
+  secOffsets(song) {
+    const out = [0];
+    song.song.forEach((sec, si) => out.push(out[si] + sec.bars * barTicks(meterAt(song, si))));
+    return out;
+  }
+  // The song position (ticks from the top) of a running tick, in song mode while playing.
+  songPos(tick, song = this.song()) {
+    return this.secStart === undefined || !song.song[this.section] ? null : this.secOffsets(song)[this.section] + (tick - this.secStart);
+  }
+  // Sets (or clears, with null) the loop region. While playing, it takes effect at once: playing
+  // already past its end carries on until the song comes round to it.
+  setLoop(range) {
+    const r = range && Number.isFinite(range.from) && Number.isFinite(range.to) && range.to > range.from ? { from: Math.round(range.from), to: Math.round(range.to) } : null;
+    if (JSON.stringify(r) === JSON.stringify(this.loop)) return;
+    this.loop = r;
+    if (this.playing) this.loopEnd = this.nextLoopEnd(this.frontier());
+  }
+  // Notes where the song was at running tick `tick`: a jump (another pass) when it isn't where the
+  // last mark carries on to.
+  mark(tick, pos) {
+    const last = this.marks.at(-1);
+    if (last && last.tick === tick) this.marks.pop();
+    const prev = this.marks.at(-1);
+    const pass = !prev ? 0 : Math.abs(prev.pos + (tick - prev.tick) - pos) > 1 ? prev.pass + 1 : prev.pass;
+    this.marks.push({ tick, pos, pass });
+    if (this.marks.length > 32) this.marks.shift();
+    this.placeTrial(tick, pos);
+    this.sink.place?.(pos, this.tickTime(tick)); // the song is at `pos` then (frozen tracks start their audio there)
+  }
+  // The song position and pass at running tick `tick` (as heard: pass a tick from the past). A tick
+  // up to `early` before a jump counts as the start of the next pass (a note played just ahead of
+  // the loop's downbeat belongs to it), with a position a little before its start. → { pos, pass } or null.
+  heardPos(tick, early = 0) {
+    const k = this.marks.findLastIndex(m => m.tick <= tick);
+    if (k < 0) { const m = this.marks[0]; return m && m.tick - tick <= early ? { pos: m.pos + tick - m.tick, pass: m.pass } : null; }
+    const next = this.marks[k + 1], m = next && next.pass !== this.marks[k].pass && next.tick - tick <= early ? next : this.marks[k];
+    return { pos: m.pos + (tick - m.tick), pass: m.pass };
+  }
+  // Where pass `pass` ended (song ticks), once the next has begun; null before that.
+  passEnd(pass) {
+    const k = this.marks.findIndex(m => m.pass > pass);
+    if (k < 1) return null;
+    const m = this.marks[k - 1];
+    return m.pos + (this.marks[k].tick - m.tick);
+  }
+  // Tries a take in place of its track (or stops trying, with null), from the next note due.
+  setTrial(trial) {
+    this.trial = trial && Array.isArray(trial.notes) && trial.notes.length
+      ? { ...trial, notes: [...trial.notes].sort((a, b) => a.t - b.t) } : null;
+    this.trialNext = null;
+    if (this.trial && this.playing && this.mode === 'song' && this.secStart !== undefined) {
+      const tick = Math.ceil(this.frontier()), pos = this.songPos(tick);
+      if (pos !== null) this.placeTrial(tick, pos);
+    }
+  }
+  placeTrial(tick, pos) {
+    const tr = this.trial;
+    this.trialNext = null;
+    if (!tr) return;
+    const k = tr.notes.findIndex(n => tr.from + Math.max(0, n.t) >= pos);
+    if (k < 0 || tr.from + Math.max(0, tr.notes[k].t) >= tr.to) return;
+    this.trialIdx = k;
+    this.trialNext = tick + (tr.from + Math.max(0, tr.notes[k].t) - pos);
+  }
+  trialStep(song, tick) {
+    const tr = this.trial, at = this.tickTime(tick);
+    let n;
+    while ((n = tr.notes[this.trialIdx]) && tr.from + Math.max(0, n.t) <= this.songPos(tick)) {
+      if (audible(song, tr.ti)) this.sink.note?.(tr.ti, n.note, n.vel, at, Math.max(5, n.len * this.tickMs - 2), at);
+      this.trialIdx++;
+    }
+    const pos = this.songPos(tick);
+    n = tr.notes[this.trialIdx];
+    this.trialNext = n && tr.from + Math.max(0, n.t) < tr.to ? tick + (tr.from + Math.max(0, n.t) - pos) : null;
+    if (this.trialNext !== null && this.trialNext <= tick) this.trialNext = tick + 1;
+  }
+  inTrial(ti, tick) {
+    const tr = this.trial;
+    if (!tr || tr.ti !== ti || this.mode !== 'song') return false;
+    const pos = this.songPos(tick);
+    return pos !== null && pos >= tr.from && pos < tr.to;
+  }
+  nextLoopEnd(tick) {
+    const song = this.song(), pos = this.loop && this.mode === 'song' && !this.enterSong ? this.songPos(tick, song) : null;
+    return pos !== null && pos < this.loop.to ? tick + (this.loop.to - pos) : null;
   }
 
   get tickMs() { return 60000 / (this.anchor.bpm * 96); }
@@ -49,8 +154,13 @@ export class Engine {
     this.autoSent = []; // the last value sent on each automation lane
     this.tracks = song.tracks.map(t => this.trackState(t, 0));
     this.queued.clear();
+    this.loopEnd = null;
+    this.marks = [];
+    this.trialNext = null;
     this.playing = true;
     this.sink.start?.(t0);
+    // Starting part way into the song (a loop region's start, which may be mid-section or mid-bar).
+    if (this.mode === 'song' && Number.isFinite(this.startTick)) { this.enterSong = false; this.secStart = 0; this.jumpSong(song, this.startTick, 0); }
     this.pump();
     return t0;
   }
@@ -72,6 +182,7 @@ export class Engine {
     this.mode = mode;
     this.autoSent = []; // automation is sent afresh in song mode, and undone by the page outside it
     if (mode === 'song') { this.enterSong = true; this.secStart = undefined; } // starts at section 1 on the next bar
+    this.loopEnd = null;
   }
 
   // Loop mode: switch a track's pattern at the next bar while playing.
@@ -122,7 +233,10 @@ export class Engine {
     for (let guard = 0; guard < 10000; guard++) {
       const tick = this.frontier();
       if (this.tickTime(tick) > horizon) break;
-      if (tick === this.nextBar) { this.bar(song, tick); this.nextBar += this.barLength(song); continue; }
+      // The loop region's end comes before anything else at that tick: what's there belongs to the next pass.
+      if (tick === this.loopEnd) { this.jumpSong(song, this.loop.from, tick); continue; }
+      if (tick === this.nextBar) { this.bar(song, tick); if (this.nextBar === tick) this.nextBar += this.barLength(song); continue; }
+      if (tick === this.trialNext) { this.trialStep(song, tick); continue; }
       this.tracks.forEach((ts, ti) => { if (ts.next === tick) this.step(song, ti, ts); });
       if (tick === this.nextClock) {
         this.sink.clock?.(this.tickTime(tick));
@@ -142,7 +256,7 @@ export class Engine {
     return e;
   }
 
-  frontier() { return Math.min(this.nextBar, this.nextClock, ...this.tracks.map(t => t.next)); }
+  frontier() { return Math.min(this.nextBar, this.nextClock, this.loopEnd ?? Infinity, this.trialNext ?? Infinity, ...this.tracks.map(t => t.next)); }
 
   // The bar just started: its meter is the section's in song mode, else the song's.
   barLength(song) { return barTicks(this.mode === 'song' && !this.enterSong ? meterAt(song, this.section) : song.meter); }
@@ -158,7 +272,8 @@ export class Engine {
       else if (this.secBar >= song.song[this.section].bars) this.enterSection(song, ok(this.loopSection) ?? (this.section + 1) % song.song.length, tick);
       this.jumpTo = null;
       // The chord track counts bars from the top of the song, wherever playing started or jumped to.
-      if (this.secBar === 0) n = song.song.slice(0, this.section).reduce((a, s) => a + s.bars, 0);
+      n = song.song.slice(0, this.section).reduce((a, s) => a + s.bars, 0) + this.secBar;
+      this.loopEnd = this.nextLoopEnd(tick);
       // Fills: in a section's last bar, tracks with a fill switch to it (from its first step), even
       // ones silent in the section (drums dropping out, then a fill back in).
       const sec = song.song[this.section];
@@ -186,6 +301,7 @@ export class Engine {
     this.section = index;
     this.secBar = 0;
     this.secStart = tick;
+    this.mark(tick, this.secOffsets(song)[index]);
     const sec = song.song[index], len = sec.bars * barTicks(meterAt(song, index));
     this.tracks.forEach((ts, ti) => {
       const p = sec.play[ti], clip = p ? clipOf(sec, ti, len) : null;
@@ -198,6 +314,41 @@ export class Engine {
       Object.assign(ts, { silent: p === null, pos: 0, next: tick, poolIdx: -1, count: -1 });
       if (p) ts.pattern = p;
     });
+  }
+
+  // Song mode: go to song position `pos` (ticks from the top; any beat, mid-section or mid-bar) at
+  // running tick `tick`: the loop region coming round, or Play starting part way in. Every track
+  // takes up its box there as if the section had played from its top (cropped boxes and a fill in
+  // the last bar too). On a bar line the bar itself is counted by bar() at the same tick; part way
+  // through one, the bar is noted here and the sink told (`wrap`: section, bar, ticks into it).
+  jumpSong(song, pos, tick) {
+    const offs = this.secOffsets(song), total = offs.at(-1);
+    pos = Math.max(0, Math.min(total - 1, pos));
+    let si = 0;
+    while (si < song.song.length - 1 && offs[si + 1] <= pos) si++;
+    const sec = song.song[si], bl = barTicks(meterAt(song, si)), o = pos - offs[si];
+    const b = Math.min(sec.bars - 1, Math.floor(o / bl)), r = o - b * bl, len = sec.bars * bl;
+    this.section = si;
+    this.secStart = tick - o;
+    this.jumpTo = null;
+    this.mark(tick, pos);
+    this.tracks.forEach((ts, ti) => {
+      const p = sec.play[ti], f = sec.fill?.[ti] && b === sec.bars - 1 && song.tracks[ti]?.patterns[sec.fill[ti]] ? sec.fill[ti] : null;
+      if (f) { Object.assign(ts, { pattern: f, silent: false, clip: null }); this.place(song, ti, ts, tick, this.secStart + b * bl); return; }
+      if (!p || !song.tracks[ti]?.patterns[p]) { Object.assign(ts, { silent: true, clip: null, pos: 0, next: tick, poolIdx: -1, count: -1 }); return; }
+      const clip = clipOf(sec, ti, len);
+      Object.assign(ts, { pattern: p, silent: false, clip: clip ? { ...clip, at: this.secStart } : null });
+      this.place(song, ti, ts, tick, this.secStart + (clip?.shift ?? 0));
+    });
+    if (r === 0) { this.secBar = b - 1; this.nextBar = tick; }
+    else {
+      this.secBar = b;
+      this.nextBar = tick + bl - r;
+      this.bars.push({ tick: tick - r, len: bl, n: song.song.slice(0, si).reduce((a, x) => a + x.bars, 0) + b });
+      if (this.bars.length > 4) this.bars.shift();
+      this.sink.wrap?.(si, b, r, this.tickTime(tick));
+    }
+    this.loopEnd = this.nextLoopEnd(tick);
   }
 
   // Plays the track's pattern from `tick` as if its passes had started at `base` (before or after).
@@ -317,7 +468,7 @@ export class Engine {
     // Following the chord track (chords.js): note-pool tracks play the chord, others move or fit to it.
     // A cropped box: heard only inside it (the pattern still runs, so it stays in place), and notes
     // end at its end.
-    const c = ts.clip, rel = c ? ts.next - c.at : 0, hush = !!c && (rel < c.from || rel >= c.to);
+    const c = ts.clip, rel = c ? ts.next - c.at : 0, hush = (!!c && (rel < c.from || rel >= c.to)) || this.inTrial(ti, ts.next);
     const endMs = c ? this.tickTime(c.at + c.to) : Infinity;
     const ch = track.follow && !ts.silent ? this.chordFor(song, ts.next) : null, chord = ch?.chord;
     let played = [];
@@ -333,10 +484,7 @@ export class Engine {
         else { ts.poolIdx = (ts.poolIdx + 1) % list.length; notes = [list[ts.poolIdx]]; }
       }
       // Notes keep their own velocity and feel (from the written note) wherever they move to.
-      const to = !chord || track.mode === 'pool' ? null
-        : track.follow === 'fit' ? fitNotes(notes, chord)
-        : track.follow === 'keep' ? new Map(notes.map(n => [n, ch.from ? rechord(n, ch.from, chord, song.scale) : n]))
-        : new Map(notes.map(n => [n, moveNote(n, chord, referenceRoot(song, ch.text), song.scale)]));
+      const to = pat.asPlayed ? null : followNotes(song, track, notes, ch);
       played = played.concat(to ? notes.map(n => to.get(n)) : notes);
       if (audible(song, ti)) {
         // End a hair early so a note at 100% gate is off before the next one on the same key.

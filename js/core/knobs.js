@@ -1,17 +1,28 @@
 // Which controller knob (CC number) turns which macro: Tone, Mood and Shape (lab/patch.js MACROS).
 // Set once and shared by every page (localStorage), so the same three knobs work on whatever sound
 // is playing: the Sound Lab's open sound, the Jam's selected layer, the Sequencer's selected track.
-// Starts as CC 70, 71 and 72, the first three knobs of an Akai MPK mini as it comes.
-// Also the eight panel knobs (k1…k8, CC 70–77 to start): what each does is up to the sound
+// Starts as CC 1, 2 and 3: the user's MPK mini 3 sends CC 1–8 from its eight knobs (Nov 2026).
+// Also the eight panel knobs (k1…k8, CC 1–8 to start): what each does is up to the sound
 // (lab/patch.js `panel`; the Prophet-5 sounds lay them out like its front panel). On a sound with
 // a panel, a knob that is both a macro's and a panel knob turns the panel's.
 const KEY = 'mkxl.knobs';
 export const PANEL = ['k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7', 'k8'];
-const DEFAULT = { tone: 70, mood: 71, shape: 72, ...Object.fromEntries(PANEL.map((k, i) => [k, 70 + i])) };
+const DEFAULT = { tone: 1, mood: 2, shape: 3, ...Object.fromEntries(PANEL.map((k, i) => [k, 1 + i])) };
+// The first defaults (CC 70–77, a guess at the MPK as shipped). Saved maps hold every knob, so a
+// knob still on its old default moves to the new one; one you learned stays.
+const OLD = { tone: 70, mood: 71, shape: 72, ...Object.fromEntries(PANEL.map((k, i) => [k, 70 + i])) };
 const isPanel = name => PANEL.includes(name);
 
 export function knobMap() {
-  try { const v = JSON.parse(localStorage.getItem(KEY)); if (v && typeof v === 'object') return { ...DEFAULT, ...v }; } catch { /* storage unavailable */ }
+  try {
+    const v = JSON.parse(localStorage.getItem(KEY));
+    if (v && typeof v === 'object') {
+      if (!v.v) for (const k of Object.keys(OLD)) if (v[k] === OLD[k]) delete v[k];
+      const map = { ...DEFAULT, ...v };
+      delete map.v;
+      return map;
+    }
+  } catch { /* storage unavailable */ }
   return { ...DEFAULT };
 }
 // cc: a number, or null for no knob. A knob turns one macro at a time, and is one panel knob.
@@ -19,7 +30,7 @@ export function setKnob(name, cc) {
   const map = knobMap();
   if (cc !== null) for (const k of Object.keys(map)) if (map[k] === cc && isPanel(k) === isPanel(name)) map[k] = null;
   map[name] = cc;
-  try { localStorage.setItem(KEY, JSON.stringify(map)); } catch { /* storage unavailable */ }
+  try { localStorage.setItem(KEY, JSON.stringify({ ...map, v: 2 })); } catch { /* storage unavailable */ }
   return map;
 }
 export const macroForCC = cc => Object.entries(knobMap()).find(([k, v]) => v === cc && !isPanel(k))?.[0] || null;

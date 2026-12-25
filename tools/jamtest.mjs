@@ -351,10 +351,6 @@ const snd = name => ({ kind: 'lab', name, patch: { name } });
   const loop = TK.takeLoop({ notes, length: BAR * 4 });
   assert.deepEqual(loop.notes.map(x => [x.pos, x.note]), [[0, 48], [96, 50]], 'onto the grid with timing help (the early one on the one)');
   assert.equal(loop.notes[0].raw, BAR * 4 - 5, 'where it was played is kept');
-  const list = [];
-  for (let n = 1; n <= TK.MAX_TAKES + 2; n++) TK.keepTake(list, { n }, 2);
-  assert.equal(list.length, TK.MAX_TAKES);
-  assert.ok(list.some(x => x.n === 2), 'the take in use is kept');
   const song = M.normalizeSong({ bpm: 120, tracks: [{ name: 'Bass' }], song: [{ bars: 4, play: ['A'] }, { bars: 4, play: ['A'] }] });
   song.tracks[0].patterns.A.steps.push({ i: 0, notes: [36], vel: 100, gate: 100, len: 1 });
   const r = L.setLoops(song, 0, 0, [loop]);
@@ -372,5 +368,20 @@ const snd = name => ({ kind: 'lab', name, patch: { name } });
   const t = song.tracks[0], pat = t.patterns[song.song[0].play[0]];
   assert.deepEqual([t.rate, pat.length, song.song[0].bars], ['1/16', 28, 2]);
   assert.equal(pat.steps.length, 14);
+}
+// Merge: a track's loops (all, or the ones chosen) into one.
+{
+  const L = await import('../js/seq/loops.js'), M = await import('../js/seq/model.js');
+  const one = (n, at, length) => ({ offset: 0, length, notes: [{ pos: at, raw: at, len: 24, note: n, vel: 100 }] });
+  const song = M.normalizeSong({ bpm: 120, tracks: [{ name: 'Keys' }, { name: 'Bass' }, { name: 'Pool', mode: 'pool' }], song: [{ bars: 2, play: [null, null, null] }, { bars: 2, play: [null, null, null] }] });
+  L.setLoops(song, 0, 0, [one(60, 0, 384), one(64, 96, 768)]);
+  const r = L.mergeLoops(song, 0, 0), p = song.tracks[0].patterns[r.name];
+  assert.equal(p.loops.length, 1, 'one loop');
+  assert.deepEqual([p.loops[0].length, p.loops[0].notes.map(n => [n.pos, n.note])], [768, [[0, 60], [96, 64], [384, 60]]], 'all their notes over the span');
+  assert.equal(L.mergeLoops(song, 0, 0), null, 'one loop: nothing to merge');
+  // Chosen loops only: the others stay, the merged one in the first one's place.
+  L.setLoops(song, 1, 0, [one(60, 0, 384), one(62, 48, 384), one(64, 96, 768)]);
+  const r2 = L.mergeLoops(song, 1, 0, [2, 0]), p2 = song.tracks[0].patterns[r2.name];
+  assert.deepEqual(p2.loops.map(l => l.notes.map(n => n.note)), [[60, 64, 60], [62]], 'loops 1 and 3 merged, 2 kept');
 }
 console.log('ok — Jam loops, old jams as songs, loops on a song, takes');

@@ -88,6 +88,7 @@
 .jam-looptools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-height: 40px; padding: 6px 14px; margin-bottom: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 .jloop { cursor: pointer; }
 .jloop.sel { outline: 2px solid var(--lcd-text); outline-offset: 1px; }
+.jloop.chosen { outline: 2px dashed var(--lcd-text); outline-offset: 1px; }
 
 /* The Jam view inside the Sequencer page (js/seq/jamview.js) */
 .view-seg button { font-weight: 600; min-width: 74px; }

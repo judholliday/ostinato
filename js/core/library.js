@@ -14,7 +14,7 @@
 //   item         what the page needs to use it: a catalog entry for sounds, the file's value or
 //                list row for the rest (songs are only listed: open them with storage.get)
 //
-// Favourites and recently used are kept per browser (localStorage 'mkxl.library') and shared by
+// Likes and recently used are kept per browser (localStorage 'mkxl.library'; likes also in data/ratings.json) and shared by
 // every tab. buildLibrary() and the favourites helpers have no DOM or storage (tools/selftest.mjs);
 // loadLibrary() gathers the lists from storage and the catalog and keeps them until something is
 // saved or deleted (the change messages on the 'mkxl' channel).
@@ -31,7 +31,7 @@ const words = list => [...new Set(list.filter(Boolean).map(String))];
 // raw: the lists as they come from storage and the catalog (any may be missing):
 //   sounds (catalog entries), instruments (storage.list('instruments'): racks, jams and
 //   collections are the ones with a kind), factoryRacks, factoryCollections, stock (patterns),
-//   patterns, clips, audio, factorySamples (file names), songs, factorySongs ([{name, song}]).
+//   patterns, clips, audio, factorySamples (file names), songs, factorySongs ([{name, demo (its id in seq/demo.js), about, song}]).
 export function buildLibrary(raw = {}) {
   const out = [];
   const inst = raw.instruments || [];
@@ -135,11 +135,34 @@ export function sortEntries(list, order) {
 // ---- favourites and recently used (pure: a state object in, a new one out) ----
 
 export const RECENT_MAX = 50;
-export const cleanState = s => ({
-  fav: Array.isArray(s?.fav) ? [...new Set(s.fav.filter(k => typeof k === 'string'))] : [],
-  recent: Array.isArray(s?.recent) ? s.recent.filter(r => typeof r?.key === 'string' && typeof r.at === 'number').slice(0, RECENT_MAX) : [],
-});
-export const withFavourite = (s, key, on) => ({ ...s, fav: on ? [...s.fav.filter(k => k !== key), key] : s.fav.filter(k => k !== key) });
+// Likes (Nov 2026; they replaced favourites, which were the same idea): `rate` = {key: {r, at}},
+// r 1 = liked, -1 = not for me, 0 = taken back (kept with its time so two copies merge).
+// `fav` is the liked keys, oldest first, for the pickers' and Library's Liked tiles.
+const cleanRate = (rate, fav) => {
+  const out = {};
+  for (const k of fav) out[k] = { r: 1, at: 0 };
+  if (rate && typeof rate === 'object') for (const [k, v] of Object.entries(rate))
+    if (k && [1, -1, 0].includes(v?.r) && typeof v.at === 'number') out[k] = { r: v.r, at: v.at };
+  return out;
+};
+const likedOf = rate => Object.entries(rate).filter(([, v]) => v.r === 1).sort((a, b) => a[1].at - b[1].at).map(([k]) => k);
+export const cleanState = s => {
+  const fav = Array.isArray(s?.fav) ? [...new Set(s.fav.filter(k => typeof k === 'string'))] : [];
+  const rate = cleanRate(s?.rate, s?.rate ? [] : fav); // an old favourites list becomes likes once
+  return {
+    fav: likedOf(rate), rate,
+    recent: Array.isArray(s?.recent) ? s.recent.filter(r => typeof r?.key === 'string' && typeof r.at === 'number').slice(0, RECENT_MAX) : [],
+  };
+};
+export const withRating = (s, key, r, at = Date.now()) => { const rate = { ...s.rate, [key]: { r, at } }; return { ...s, rate, fav: likedOf(rate) }; };
+export const ratingOf = (s, key) => s.rate[key]?.r || 0;
+export const withFavourite = (s, key, on) => withRating(s, key, on ? 1 : 0);
+// Two rating maps together: the newer word on each key wins.
+export function mergeRatings(a, b) {
+  const out = { ...a };
+  for (const [k, v] of Object.entries(b || {})) if (!out[k] || v.at > out[k].at) out[k] = v;
+  return out;
+}
 export const withUsed = (s, key, at) => ({ ...s, recent: [{ key, at }, ...s.recent.filter(r => r.key !== key)].slice(0, RECENT_MAX) });
 // The entries used most recently, newest first (ones that no longer exist are left out).
 export function recentOf(entries, s, n = 12) {
@@ -148,13 +171,39 @@ export function recentOf(entries, s, n = 12) {
 }
 
 // ---- in the page ----
+// The state is in localStorage (read at once by every tab); likes are also saved at home in
+// data/ratings.json (serve.py /api/ratings), so they're backed up and Claude can read what you like.
 
 const STATE_KEY = 'mkxl.library';
 const readState = () => { try { return cleanState(JSON.parse(localStorage.getItem(STATE_KEY))); } catch { return cleanState(null); } };
-const writeState = s => { try { localStorage.setItem(STATE_KEY, JSON.stringify(s)); } catch { /* storage unavailable */ } };
+const writeState = s => { try { localStorage.setItem(STATE_KEY, JSON.stringify({ rate: s.rate, recent: s.recent })); } catch { /* storage unavailable */ } };
+let rateChan = null;
+const tellRated = () => {
+  try { rateChan ||= new BroadcastChannel('mkxl'); rateChan.postMessage({ type: 'ratings-changed' }); } catch { /* no channel */ }
+};
+let sendTimer = null;
+function sendRatings() {
+  if (STATIC_PAGE()) return;
+  clearTimeout(sendTimer);
+  sendTimer = setTimeout(() => fetch('api/ratings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(readState().rate) }).catch(() => {}), 400);
+}
+const STATIC_PAGE = () => typeof location === 'undefined' || !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname) || new URLSearchParams(location.search).has('static');
+// Once per page: take the saved likes from data/ and merge them with this browser's.
+let synced = null;
+export function syncRatings() {
+  if (synced || STATIC_PAGE() || typeof fetch === 'undefined') return synced || Promise.resolve();
+  synced = fetch('api/ratings').then(r => (r.ok ? r.json() : {})).then(server => {
+    const s = readState(), rate = mergeRatings(s.rate, cleanRate(server, []));
+    if (JSON.stringify(rate) !== JSON.stringify(s.rate)) { writeState({ ...s, rate }); tellRated(); }
+    if (JSON.stringify(rate) !== JSON.stringify(cleanRate(server, []))) sendRatings();
+  }).catch(() => {});
+  return synced;
+}
 export const libraryState = () => readState();
 export const isFavourite = key => readState().fav.includes(key);
-export const setFavourite = (key, on) => writeState(withFavourite(readState(), key, on));
+export const rating = key => ratingOf(readState(), key);
+export function setRating(key, r) { writeState(withRating(readState(), key, r)); tellRated(); sendRatings(); }
+export const setFavourite = (key, on) => setRating(key, on ? 1 : 0);
 export const markUsed = key => writeState(withUsed(readState(), key, Date.now()));
 
 const CHANGES = new Set(['instruments-changed', 'my-sounds-changed', 'sequences-changed', 'clips-changed', 'recordings-changed', 'library-changed', 'patterns-changed']);
@@ -178,13 +227,13 @@ export function loadLibrary({ reload = false } = {}) {
 }
 
 async function gather() {
-  const [{ storage, FACTORY_SAMPLES }, catalog, { STOCK }, { FACTORY_RACKS }, { COLLECTIONS, fromOf, characterOf }, { demoSong }] = await Promise.all([
+  const [{ storage, FACTORY_SAMPLES }, catalog, { STOCK }, { FACTORY_RACKS }, { COLLECTIONS, fromOf, characterOf }, { DEMOS }] = await Promise.all([
     import('./storage.js'), import('./catalog.js'), import('../seq/stock.js'), import('../lab/racks.js'), import('../lab/sounds.js'), import('../seq/demo.js')]);
   const list = kind => storage.list(kind).catch(() => []);
   const [synth, xl, instruments, patterns, clips, audio, songs] = await Promise.all([
     catalog.synthSounds(), catalog.deviceSounds('xl'), list('instruments'), list('patterns'), list('clips'), list('audio'), list('sequences')]);
   return buildLibrary({
     sounds: [...synth, ...xl], instruments, factoryRacks: FACTORY_RACKS, factoryCollections: COLLECTIONS, fromOf, characterOf, stock: STOCK, patterns, clips, audio,
-    factorySamples: FACTORY_SAMPLES, songs, factorySongs: [{ name: 'Demo', about: 'Six tracks on factory sounds, A minor at 116', get song() { return demoSong(); } }],
+    factorySamples: FACTORY_SAMPLES, songs, factorySongs: DEMOS.map(d => ({ name: d.name, demo: d.id, about: d.about, get song() { return d.make(); } })),
   });
 }

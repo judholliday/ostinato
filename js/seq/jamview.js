@@ -10,6 +10,7 @@ import { passNotes, takeLoop } from './takes.js';
 import * as M from './model.js';
 import { MACROS, macrosOf, macroValue, setMacro } from '../lab/patch.js';
 import { knobMap, setKnob, macroForCC, panelForCC, knobCC } from '../core/knobs.js';
+import { icon } from '../core/icons.js';
 
 const $ = sel => document.querySelector(sel);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -27,6 +28,7 @@ export function attachJamView(api) {
   let on = false;
   let pending = []; // per track: what was played since its last Loop or Clear, [{ ms, off, note, vel }]
   let selLoop = null; // { si, ti, k }: the loop whose timing the strip shows
+  let chosen = null; // { si, ti, ks: Set }: loops chosen with ⇧-click, to merge
   let shown = -1, shownNext = null; // the section and queued section last drawn
 
   // ---- where we are ----
@@ -199,10 +201,25 @@ export function attachJamView(api) {
     if (!L.loopsAt(s, si, ti).length) return;
     removeLoop(si, ti, -1);
   }
+  // Merge (docs/recording-design.md §6): loops chosen with ⇧-click on one track become one loop, so
+  // the row shows fewer; it sounds the same.
+  function mergeChosen() {
+    const s = song(), c = chosen;
+    if (!c || c.ks.size < 2 || c.si !== cur()) return;
+    const r = L.mergeLoops(s, c.si, c.ti, [...c.ks]);
+    if (!r) return;
+    chosen = null;
+    selLoop = { si: c.si, ti: c.ti, k: r.at };
+    api.changed();
+    if (engine.playing && c.si === engine.section) engine.follow(c.ti, s.song[c.si].play[c.ti]);
+    api.renderArrange();
+    toast(`${c.ks.size} loops merged into one.${r.cut ? ' Together they took too long to come round, so it is 16 bars.' : ''} ⌘Z undoes it.`, 'ok');
+  }
   function removeLoop(si, ti, k) {
     const s = song();
     if (!L.removeLoop(s, si, ti, k)) return;
     selLoop = null;
+    chosen = null;
     api.changed();
     if (engine.playing && si === engine.section) engine.follow(ti, s.song[si].play[ti]);
     api.allOff(ti);
@@ -279,7 +296,8 @@ export function attachJamView(api) {
     const lo = Math.min(...live.map(n => n.note)), hi = Math.max(...live.map(n => n.note)), span = Math.max(11, hi - lo), h = 100 / (span + 1);
     const w = Math.max(56, Math.min(448, length / J.BAR * 56)), min = length / w * 5;
     const sel = selLoop && selLoop.ti === ti && selLoop.k === k && selLoop.si === cur();
-    return `<div class="jloop${sel ? ' sel' : ''}${k < 0 ? ' plain' : ''}" data-li="${ti}" data-k="${k}" data-len="${length}" style="width:${w}px" ${extra}>
+    const ch = chosen && chosen.ti === ti && chosen.si === cur() && chosen.ks.has(k);
+    return `<div class="jloop${sel ? ' sel' : ''}${ch ? ' chosen' : ''}${k < 0 ? ' plain' : ''}" data-li="${ti}" data-k="${k}" data-len="${length}" style="width:${w}px" ${extra}>
       <svg viewBox="0 0 ${length} 100" preserveAspectRatio="none">${live.map(n => `<rect x="${n.pos}" y="${((hi - n.note + (span - (hi - lo)) / 2) * h).toFixed(1)}" width="${Math.max(min, Math.min(n.len, length - n.pos))}" height="${Math.max(6, h).toFixed(1)}" opacity="${(0.45 + n.vel / 127 * 0.55).toFixed(2)}"/>`).join('')}</svg>
       <i class="ph"></i><span class="len">${label}</span>${k >= 0 ? '<button class="x" data-act="unloop" title="Remove this loop">✕</button>' : ''}</div>`;
   }
@@ -327,10 +345,19 @@ export function attachJamView(api) {
   }
   const Q_LABELS = { off: ['As played', 'Every note exactly where you played it'], light: ['Light', 'Notes close to a grid line go onto it; the rest stay where you played them, so triplets and pushed notes survive'], tight: ['Tight', 'Every note goes onto the nearest grid line'] };
   function renderLoopTools() {
+    const el0 = $('#jam-looptools');
+    if (chosen && (chosen.si !== cur() || [...chosen.ks].some(k => !L.loopsAt(song(), chosen.si, chosen.ti)[k]))) chosen = null;
+    if (chosen && chosen.ks.size) {
+      const n = chosen.ks.size;
+      el0.innerHTML = `<span class="jam-h">${esc(song().tracks[chosen.ti].name)} · ${n} loop${n === 1 ? '' : 's'} chosen</span>
+        <button class="small" id="jam-merge"${n < 2 ? ' disabled' : ''} title="Make the chosen loops one loop (it sounds the same)">${icon('merge')} Merge</button>
+        <span class="hint">${n < 2 ? '⇧-click another loop on this track to merge them.' : 'Esc lets them go.'}</span>`;
+      return;
+    }
     const s = song(), loop = selLoop && selLoop.si === cur() ? L.loopsAt(s, selLoop.si, selLoop.ti)[selLoop.k] : null;
     if (!loop) selLoop = null;
     const el = $('#jam-looptools');
-    if (!loop) { el.innerHTML = '<span class="jam-h">Loop timing</span><span class="hint tip">Click a loop below to tighten or loosen its timing. The one you just made is selected for you.</span>'; return; }
+    if (!loop) { el.innerHTML = '<span class="jam-h">Loop timing</span><span class="hint tip">Click a loop below to tighten or loosen its timing (the one you just made is selected for you). ⇧-click two or more loops on a track to merge them into one.</span>'; return; }
     const q = J.cleanQ(loop.q), kept = loop.notes.some(n => n.raw !== undefined);
     el.innerHTML = `<span class="jam-h" title="The selected loop (outlined below). Press Q to step through its timing">${esc(s.tracks[selLoop.ti].name)} · loop ${selLoop.k + 1} · ${J.loopBars(loop)}</span>
       <span class="seg-btn">${J.Q_MODES.map(m => `<button data-qmode="${m}" class="${q.mode === m ? 'on' : ''}" title="${Q_LABELS[m][1]}">${Q_LABELS[m][0]}</button>`).join('')}</span>
@@ -433,15 +460,24 @@ export function attachJamView(api) {
     renderMacros();
   });
   addEventListener('storage', e => { if (e.key === 'mkxl.knobs' && on) renderMacros(); });
-  $('#jam-looptools').addEventListener('click', e => { const m = e.target.closest('[data-qmode]')?.dataset.qmode; if (m) setLoopQ({ mode: m }); });
+  $('#jam-looptools').addEventListener('click', e => { if (e.target.closest('#jam-merge')) { mergeChosen(); return; } const m = e.target.closest('[data-qmode]')?.dataset.qmode; if (m) setLoopQ({ mode: m }); });
   $('#jam-looptools').addEventListener('change', e => { if (e.target.id === 'jam-grid') setLoopQ({ grid: +e.target.value }); });
   $('#jam-layers').addEventListener('click', e => {
     const row = e.target.closest('.layer');
     if (!row) return;
     const ti = +row.dataset.li, act = e.target.closest('[data-act]')?.dataset.act, chip = e.target.closest('.jloop');
     if (act === 'unloop') { removeLoop(cur(), ti, +chip.dataset.k); return; }
+    if (chip && +chip.dataset.k >= 0 && e.shiftKey) { // ⇧-click: choose several loops on one track to merge
+      const k = +chip.dataset.k, si = cur();
+      if (!chosen || chosen.si !== si || chosen.ti !== ti) chosen = { si, ti, ks: new Set(selLoop && selLoop.si === si && selLoop.ti === ti ? [selLoop.k] : []) };
+      if (!chosen.ks.delete(k)) chosen.ks.add(k);
+      if (ti !== api.selTrack()) api.selectTrack(ti);
+      render();
+      return;
+    }
     if (chip && +chip.dataset.k >= 0) { // a loop: select it (again: let it go), and its track
       const k = +chip.dataset.k, si = cur();
+      chosen = null;
       selLoop = selLoop && selLoop.si === si && selLoop.ti === ti && selLoop.k === k ? null : { si, ti, k };
       if (ti !== api.selTrack()) api.selectTrack(ti);
       render();
@@ -477,7 +513,7 @@ export function attachJamView(api) {
       case 'Backspace': case 'Delete': e.preventDefault(); clearNow(); break;
       case 'KeyM': toggleMute(api.selTrack()); break;
       case 'KeyQ': { const l = selLoop && L.loopsAt(song(), selLoop.si, selLoop.ti)[selLoop.k]; if (l) { const m = J.cleanQ(l.q).mode; setLoopQ({ mode: J.Q_MODES[(J.Q_MODES.indexOf(m) + 1) % J.Q_MODES.length] }); } break; }
-      case 'Escape': if (selLoop) { selLoop = null; render(); } break;
+      case 'Escape': if (chosen) { chosen = null; render(); } else if (selLoop) { selLoop = null; render(); } break;
       case 'ArrowLeft': e.preventDefault(); stepSection(-1); break;
       case 'ArrowRight': e.preventDefault(); stepSection(1); break;
       case 'ArrowUp': e.preventDefault(); selectTrack(Math.max(0, api.selTrack() - 1)); break;
@@ -569,6 +605,6 @@ export function attachJamView(api) {
     show(v) { on = v; if (on) render(); },
     render,
     noteOn, noteOff, setSustain, padMessage, knobMessage,
-    tracksChanged() { pending = []; selLoop = null; },
+    tracksChanged() { pending = []; selLoop = null; chosen = null; },
   };
 }

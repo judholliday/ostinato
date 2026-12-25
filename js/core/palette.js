@@ -158,7 +158,7 @@ function build({ STATIC, channel, typeIcon, tipsOn, setTips }) {
     if (r.type === 'cmd') { r.c.run(); return; }
     const e = r.e;
     markUsed(e.key);
-    if (e.kind === 'song') { post(e.source === 'factory' ? { type: 'open-song', demo: true } : { type: 'open-song', file: e.file }); switchTo('sequencer'); }
+    if (e.kind === 'song') { post(e.source === 'factory' ? { type: 'open-song', demo: e.item.demo || true } : { type: 'open-song', file: e.file }); switchTo('sequencer'); }
     else if (e.kind === 'jam') { post({ type: 'open-jam', file: e.file }); switchTo('sequencer'); }
     else if (e.kind === 'sound' && !isXL(e)) { post({ type: 'open-instrument', key: e.key }); switchTo('lab'); }
     else if (e.kind === 'sound') { post({ type: 'open-program', data: [...e.item.sound.data], preview: { note: 60, ms: 450 } }); switchTo('instruments'); }

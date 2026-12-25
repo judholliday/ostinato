@@ -36,6 +36,7 @@
     </div>
     <div class="lib-searchrow">
       <input id="lib-search" type="search" placeholder="Search sounds" autocomplete="off" spellcheck="false" aria-label="Search sounds" title="Search sounds (Esc clears the search, then the menus)">
+      <select id="lib-rate" aria-label="Rating" title="To hear: factory sounds you haven't marked yet, newest first. Liked and Not for me: the ones you marked (♥ / ✕ beside a sound's name)"></select>
       <select id="lib-sort" aria-label="Sort" title="The order of the list (As listed = by type, the usual order)"></select>
     </div>
     <div class="lib-filters" id="lib-filters">
@@ -55,12 +56,14 @@
     <button class="ghost small" id="lib-show" title="Show the sound library">☰ Sounds</button>
     <button class="ghost small" id="lib-browse-2" title="Browse every sound in a big panel" hidden>Browse…</button>
     <input id="inst-name" maxlength="40" spellcheck="false" autocomplete="off" aria-label="Instrument name">
+    <span class="rate-keys" id="rate-keys" hidden><button class="ghost small rate-like" id="rate-like" title="I like this sound (it goes under Liked here, in the Library and in every picker, and Ask AI leans towards sounds you like)">♥</button><button class="ghost small rate-no" id="rate-no" title="Not for me (Ask AI leans away from sounds like it; the sound stays in the library)">✕</button></span>
     <label class="field" title="The kind of sound: the library groups sounds by it">Type <select id="inst-type"></select></label>
     <span id="origin" class="hint"></span>
     <span id="dirty" class="dirty" hidden>unsaved</span>
     <button id="revert" class="ghost small" hidden title="Go back to the saved version of this sound (what you have now stays one Undo away)">Revert</button>
     <button id="ask-ai" class="ghost" title="Describe a sound and the AI builds it, or ask it to change this one">✦ Ask AI</button>
     <button id="breed" class="ghost" title="Breed: children of this sound, changed at random or crossed with another sound, to find sounds nobody would patch by hand">Breed</button>
+    <button id="compare" class="ghost" title="Compare: this sound beside a recording, measured: how alike they are, what differs, both spectrograms, one after the other">Compare</button>
     <button id="save" class="accent" title="Save to My Sounds (data/instruments/, ⌘S)">Save</button>
     <button id="share-sound" class="ghost" title="Send this sound to someone: a link that carries it, or a file (README.md, Contributing a sound)">Share…</button>
     <button id="delete" class="ghost" title="Remove it from My Sounds (moved to data/instruments/deleted/)">Delete</button>
@@ -83,6 +86,7 @@
     <button id="redo" class="ghost small" title="Redo (⇧⌘Z)">↷ Redo</button>
   </section>
   <section id="breed-bar" class="breed-bar" hidden aria-label="Breed"></section>
+  <section id="compare-bar" class="compare-bar" hidden aria-label="Compare"></section>
 
   <main class="wrap">
     <div id="notes" class="lab-notes" hidden></div>

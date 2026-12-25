@@ -1,7 +1,7 @@
 // The Library tab (phase 2 step 6 of the simplification plan; reworked after a review in Nov 2026,
 // docs/library-review.md): everything in core/library.js on one page, to find, open, rename, remove,
 // export and gather into collections. Down the left: search, Yours (the page opens there),
-// Favourites, Recently used, a tile per kind and your collections. Sounds add four menus above the
+// Liked, Recently used, a tile per kind and your collections. Sounds add four menus above the
 // list (Type, From, Style, Character). The microKORG XL's sounds (factory and yours) show only while
 // the XL is connected and found (its editor's xl-status is 'ok'; the user's rule, Nov 2026). A click on a row opens it
 // (Nov 2026, the user's wish; patterns, racks and collections, which don't open, are chosen), ⌘ / ⇧-click choose
@@ -9,7 +9,7 @@
 // ⋯ (or a right-click) holds the rest. Sort (top right) changes the order (setSort; the default stays as listed). Opening
 // sends a thing to the tab that uses it (the messages those pages already take); clips open in
 // Recent playing (the drawer, js/rec/).
-import { loadLibrary, onLibraryChange, searchLibrary, libraryState, setFavourite, markUsed, recentOf, KINDS, kindLabel, collectionSounds, SORTS, cleanSort, sortEntries } from '../core/library.js';
+import { syncRatings, loadLibrary, onLibraryChange, searchLibrary, libraryState, setFavourite, markUsed, recentOf, KINDS, kindLabel, collectionSounds, SORTS, cleanSort, sortEntries } from '../core/library.js';
 import { storage, audioBlob } from '../core/storage.js';
 import { STATIC } from '../core/mode.js';
 import { typeIcon } from '../core/picker.js';
@@ -17,6 +17,7 @@ import { typeRank } from '../core/catalog.js';
 import { exportBundle } from '../core/transfer.js';
 import { ROLES } from '../seq/model.js';
 import { collectionFile } from '../lab/sounds.js';
+import { icon } from '../core/icons.js';
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -119,7 +120,7 @@ function render() {
   const recN = recentOf(all.filter(e => e.kind !== 'collection' && shown(e)), state, 40).length;
   const kindN = k => base.filter(e => e.kind === k).length;
   const colls = myColls();
-  $('#sides').innerHTML = `${tile('mine', 'mine', 'Yours', mineN)}${tile('fav', 'fav', 'Favourites', favN)}${tile('recent', 'recent', 'Recently used', recN)}
+  $('#sides').innerHTML = `${tile('mine', 'mine', 'Yours', mineN)}${tile('fav', 'fav', 'Liked', favN)}${tile('recent', 'recent', 'Recently used', recN)}
     <h4>Kinds</h4>${LISTED.filter(k => kindN(k) || k === 'sound').map(k => tile(`kind:${k}`, k, kindLabel(k), kindN(k))).join('')}
     <h4>Your collections</h4>${colls.map(c => tile(`coll:${c.key.slice(11)}`, 'coll', c.name, collectionSounds(all, c).length)).join('')}
     ${naming === 'new' ? `<input class="lib-newcoll" id="new-coll" maxlength="40" placeholder="Name it, then Enter" aria-label="New collection's name">`
@@ -130,7 +131,7 @@ function render() {
   const s = prefs.side, coll = !q && s.startsWith('coll:') ? collOf(s) : null;
   const kind = s.startsWith('kind:') ? s.slice(5) : null;
   $('#heading').innerHTML = coll && naming === 'rename-coll' ? `<input class="lib-rename" id="coll-name" value="${esc(coll.name)}" maxlength="40" aria-label="The collection's new name">`
-    : esc(q ? `Search: ${q}` : s === 'mine' ? 'Yours' : s === 'fav' ? 'Favourites' : s === 'recent' ? 'Recently used' : coll ? coll.name : kind ? kindLabel(kind) : '');
+    : esc(q ? `Search: ${q}` : s === 'mine' ? 'Yours' : s === 'fav' ? 'Liked' : s === 'recent' ? 'Recently used' : coll ? coll.name : kind ? kindLabel(kind) : '');
   if (coll && naming === 'rename-coll') { const i = $('#coll-name'); i.focus(); i.select(); }
   const gs = groups(), count = gs.reduce((n, g) => n + g.items.length, 0);
   $('#count').textContent = String(count);
@@ -159,7 +160,7 @@ function emptyText(q, s, coll, kind) {
   if (!all.length) return 'Loading…';
   if (q) return `Nothing matches “${esc(q)}”.`;
   if (s === 'mine') return `Nothing of yours yet. Songs you save, sounds you save in the Sound Lab, takes you keep from Recent playing and your recordings all come here. <button class="ghost small" data-side="kind:sound">Browse the sounds</button>`;
-  if (s === 'fav') return 'No favourites yet: ☆ on any row (here or in a picker) makes one, and they come first in every picker.';
+  if (s === 'fav') return 'Nothing liked yet: ♡ on any row (here, in a picker, or ♥ beside a sound\'s name in the Sound Lab) likes it. What you like comes first in every picker, and Ask AI leans towards the sounds you like.';
   if (s === 'recent') return 'Nothing opened or chosen yet.';
   if (coll) return 'No sounds in it yet. Choose sounds (⌘-click for several) and use Add to collection, or ⋯ on a sound.';
   if (kind === 'sound' && (prefs.type || prefs.from || prefs.style || prefs.char)) return 'No sound fits all of those. <button class="ghost small" data-clear-filters>Clear the menus</button>';
@@ -195,12 +196,39 @@ function renderTools(coll, kind, q) {
   tools.hidden = !tools.innerHTML.trim();
 }
 
+// ▶ on a row: hear it here without leaving the Library (library/preview.js, loaded on first use;
+// recordings play in the <audio> element). `hearing` is the row sounding (or being got ready).
+const canHear = e => e.kind === 'recording' || (e.kind === 'sound' && e.instrument === 'synth') || ['pattern', 'clip', 'song'].includes(e.kind);
+let hearing = null, previewer = null;
+const markHearing = key => {
+  hearing = key;
+  document.querySelectorAll('#list .lib-play').forEach(b => {
+    const on = b.closest('.lib-row')?.dataset.key === key;
+    b.classList.toggle('on', on);
+    b.innerHTML = icon(on ? 'stop' : 'play');
+    b.title = on ? 'Stop' : b.dataset.tip;
+  });
+};
+async function hear(e) {
+  if (e.kind === 'recording') { previewer?.stop(); play(e); return; }
+  if (playing) { $('#player').pause(); playing = null; }
+  if (!previewer) { previewer = await import('./preview.js'); previewer.onPreview(markHearing); }
+  if (hearing !== e.key) markHearing(e.key); // straight away: a song takes a moment to get ready
+  markUsed(e.key);
+  try {
+    const { missing } = await previewer.play(e);
+    if (missing?.length) toast(`Not heard here: ${missing.join(', ')} (hardware). Open it in Song for those.`);
+  } catch (err) { toast(`Couldn't play it: ${err.message}`, 'err'); markHearing(null); }
+}
+function stopPreview() { previewer?.stop(); if (playing) { $('#player').pause(); playing = null; } markHearing(null); }
+const hearTip = e => ({ sound: 'Hear it: a short phrase', pattern: 'Hear it: twice round, on a sound for its part', clip: 'Hear it as you played it',
+  song: 'Hear it from the top (a demo or your own song) without opening it', recording: 'Play it' }[e.kind] || 'Hear it');
+
 function mainAct(e) {
   if (e.kind === 'song' || e.kind === 'jam') return ['open', 'Open in Song', e.kind === 'jam' ? 'Open it in Song, as a song in the Jam view' : 'Open it in Song'];
   if (e.kind === 'sound') return ['open', 'Edit sound', e.instrument === 'synth' ? 'Open it in the Sound Lab' : 'Open it in the microKORG XL editor'];
   if (e.kind === 'clip') return ['open', 'Open', 'Open it in Recent playing: loop it, trim it, save part of it'];
-  if (e.kind === 'recording') return ['play', playing === e.key ? '■ Stop' : '▶ Play', playing === e.key ? 'Stop' : 'Play it'];
-  return null; // patterns and racks are used from a track (its Pattern menu, its FX in the Mixer)
+  return null; // recordings play with ▶; // patterns and racks are used from a track (its Pattern menu, its FX in the Mixer)
 }
 
 function rowHTML(e, isFav, coll, oneKind) {
@@ -211,7 +239,8 @@ function rowHTML(e, isFav, coll, oneKind) {
   const main = mainAct(e);
   const tip = main ? `Click: ${main[2].replace(/^./, c => c.toLowerCase())}. ⌘ or ⇧-click to choose several` : 'Click to choose it (⌘ or ⇧ for several); ⋯ for what you can do with it';
   return `<div class="lib-row${picked.has(e.key) ? ' picked' : ''}" data-key="${esc(e.key)}" title="${esc(tip)}">
-    <button class="lib-star${isFav ? ' on' : ''}" data-act="fav" title="${isFav ? 'A favourite: click to remove' : 'Make it a favourite'}">${isFav ? '★' : '☆'}</button>
+    <button class="lib-star${isFav ? ' on' : ''}" data-act="fav" title="${isFav ? 'Liked: click to take it back' : 'Like it'}">${isFav ? '♥' : '♡'}</button>
+    ${canHear(e) ? `<button class="ghost small lib-play${hearing === e.key ? ' on' : ''}" data-act="hear" data-tip="${esc(hearTip(e))}" title="${esc(hearing === e.key ? 'Stop' : hearTip(e))}" aria-label="Hear ${esc(e.name)}">${icon(hearing === e.key ? 'stop' : 'play')}</button>` : '<span></span>'}
     <span class="lib-ic">${typeIcon(e.kind === 'sound' || e.kind === 'pattern' ? e.type : e.kind)}</span>
     <span class="lib-namecell">${renaming === e.key ? `<input class="lib-rename" data-act="rename-input" value="${esc(e.name)}" maxlength="40" aria-label="New name">`
       : `<span class="lib-name" title="${esc(e.name)}">${esc(e.name)}</span>`}<span class="lib-sub">${esc(sub)}</span></span>
@@ -270,29 +299,29 @@ const closeMenu = () => document.querySelector('.lib-menu')?.remove();
 const switchTo = view => parent.postMessage({ type: 'switch-view', view }, location.origin);
 async function openEntry(e) {
   markUsed(e.key);
-  if (e.kind === 'song') { channel?.postMessage(e.source === 'factory' ? { type: 'open-song', demo: true } : { type: 'open-song', file: e.file }); switchTo('sequencer'); }
+  if (e.kind === 'song') { channel?.postMessage(e.source === 'factory' ? { type: 'open-song', demo: e.item.demo || true } : { type: 'open-song', file: e.file }); switchTo('sequencer'); }
   else if (e.kind === 'jam') { channel?.postMessage({ type: 'open-jam', file: e.file }); switchTo('sequencer'); } // as a song, in its Jam view
   else if (e.kind === 'sound' && e.instrument === 'synth') { channel?.postMessage({ type: 'open-instrument', key: e.key }); switchTo('lab'); }
   else if (e.kind === 'sound') {
     if (STATIC) { toast('The microKORG XL editor needs the server at home.', 'err'); return; }
     channel?.postMessage({ type: 'open-program', data: [...e.item.sound.data], preview: { note: 60, ms: 450 } }); switchTo('instruments');
   } else if (e.kind === 'clip') { parent.postMessage({ type: 'open-drawer' }, location.origin); channel?.postMessage({ type: 'capture-open-clip', file: e.file }); }
-  else if (e.kind === 'recording') play(e);
+  else if (e.kind === 'recording') hear(e);
 }
 
 async function play(e) {
   const player = $('#player');
-  if (playing === e.key) { player.pause(); playing = null; render(); return; }
+  if (playing === e.key) { player.pause(); playing = null; markHearing(null); return; }
   try {
     const url = e.source === 'factory' ? URL.createObjectURL(await audioBlob(e.file)) : await storage.audioUrl(e.file);
     player.src = url;
     await player.play();
     playing = e.key;
     markUsed(e.key);
-  } catch (err) { toast(`Couldn't play it: ${err.message}`, 'err'); playing = null; }
-  render();
+    markHearing(e.key);
+  } catch (err) { toast(`Couldn't play it: ${err.message}`, 'err'); playing = null; markHearing(null); }
 }
-$('#player').addEventListener('ended', () => { playing = null; render(); });
+$('#player').addEventListener('ended', () => { playing = null; markHearing(null); });
 
 async function download(e) {
   const blob = e.source === 'factory' ? await audioBlob(e.file) : await storage.get('audio', e.file);
@@ -549,7 +578,7 @@ $('#list').addEventListener('click', ev => {
   const act = b?.dataset.act;
   if (act === 'fav') { setFavourite(e.key, !libraryState().fav.includes(e.key)); render(); return; }
   if (act === 'open') openEntry(e);
-  else if (act === 'play') play(e);
+  else if (act === 'hear') { choose(e, {}); hear(e); }
   else if (act === 'menu') { if (!picked.has(e.key)) choose(e, {}); const r = b.getBoundingClientRect(); openMenu(e, r.right - 200, r.bottom + 2); }
   else if (!act && !ev.target.closest('input')) clickRow(e, ev);
 });
@@ -559,7 +588,8 @@ let opening = null;
 function clickRow(e, ev) {
   if (ev.metaKey || ev.ctrlKey || ev.shiftKey) { choose(e, ev); return; }
   choose(e, {});
-  if (ev.detail > 1 || !mainAct(e)) return; // the second click of a double-click; things that don't open are only chosen
+  if (ev.detail > 1) return; // the second click of a double-click
+  if (!mainAct(e)) { if (canHear(e)) hear(e); return; } // patterns and recordings don't open: a click hears them
   clearTimeout(opening);
   if (ev.target.closest('.lib-name') && canEdit(e) && e.kind !== 'recording') opening = setTimeout(() => { opening = null; openEntry(e); }, 280);
   else openEntry(e);
@@ -593,8 +623,16 @@ document.addEventListener('keydown', ev => {
   }
   if (t.matches?.('input, select, textarea') && t.id !== 'q') return;
   if (t.id === 'q' && !['ArrowDown', 'Enter'].includes(ev.key)) return;
-  if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') { ev.preventDefault(); if (t.id === 'q') $('#list').focus(); step(ev.key === 'ArrowDown' ? 1 : -1); }
+  if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+    ev.preventDefault(); if (t.id === 'q') $('#list').focus();
+    const was = hearing;
+    step(ev.key === 'ArrowDown' ? 1 : -1);
+    const e = pickedList()[0];
+    if (was && e && e.key !== was && canHear(e)) hear(e); // browsing by ear: the next one plays too
+  }
+  else if (ev.key === ' ' && t.id !== 'q') { const e = pickedList()[0]; if (e && canHear(e)) { ev.preventDefault(); if (hearing === e.key) stopPreview(); else hear(e); } }
   else if (ev.key === 'Enter' && t.id !== 'q') { const list = pickedList(); if (list.length === 1) { ev.preventDefault(); openEntry(list[0]); } }
+  else if (ev.key === 'Escape' && hearing) stopPreview();
   else if (ev.key === 'Escape' && picked.size) { picked.clear(); render(); }
 });
 let finishing = false;
@@ -640,6 +678,7 @@ channel?.addEventListener('message', ev => {
   render();
   if (e.kind !== 'collection') { choose(e, {}); document.querySelector(`#list .lib-row[data-key="${CSS.escape(e.key)}"]`)?.scrollIntoView({ block: 'center' }); }
 });
-addEventListener('storage', e => { if (e.key === 'mkxl.library') render(); }); // favourites changed on another tab
+addEventListener('storage', e => { if (e.key === 'mkxl.library') render(); }); // likes changed on another tab
+syncRatings();
 render(); // 'Loading…' until the lists are in
 load();

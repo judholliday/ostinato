@@ -9,6 +9,7 @@ import { openShareDialog, recordingsIn, takeShared, onShared, decodeShare } from
 import { exportBundle } from '../core/transfer.js';
 import { attachAskAi } from './askai.js';
 import { attachBreed } from './breedui.js';
+import { attachCompare } from './compare.js';
 import { FROM_LABEL } from '../core/editsound.js';
 import { LabSynth } from './engine.js';
 import { patchSVG, layout, shapePath, WAVE } from './patchview.js';
@@ -19,7 +20,7 @@ import { soundReporter } from '../core/sounding.js';
 import { showAudioDelay } from '../core/audiodelay.js';
 import { FACTORY_RACKS, rackPatch } from './racks.js';
 import { FACTORY, TYPES, typeOf, COLLECTIONS, isCollection, collectionFile, CHARACTERS, characterOf, fromOf, FROM_OSTINATO, FROM_YOURS, addedOf } from './sounds.js';
-import { SORTS, cleanSort, sortEntries } from '../core/library.js';
+import { SORTS, cleanSort, sortEntries, libraryState, ratingOf, setRating, syncRatings } from '../core/library.js';
 import { PAD_GROUPS, padParam, KIT_NOTES, DEFAULT_PADS, cleanPad, varyPad, padLength, padSoundKey } from './drums.js';
 import { openSoundPicker, closeSoundPicker, typeIcon } from '../core/soundpicker.js';
 import { openPicker as openLibraryPicker } from '../core/picker.js';
@@ -29,6 +30,7 @@ import { zonesFor, noteInName } from '../rec/sampleinst.js';
 import { heat, rowHz } from '../core/spectral.js';
 import { typeRank } from '../core/catalog.js';
 import { makeLimiter } from '../core/masterout.js';
+import { sleepWhenIdle } from '../core/audiosleep.js';
 
 const $ = sel => document.querySelector(sel);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -44,7 +46,7 @@ function toast(text, kind = '') {
   $('#toasts').append(el);
   setTimeout(() => el.remove(), kind === 'err' ? 7000 : 3500);
 }
-const prefs = { keysIn: null, base: 48, viewOpen: true, libOpen: true, libFrom: '', libType: '', libColl: '', libChar: '', libFolded: [], libSort: 'listed', audition: true, ...store.get('prefs', {}) };
+const prefs = { keysIn: null, base: 48, viewOpen: true, libOpen: true, libFrom: '', libType: '', libColl: '', libChar: '', libFolded: [], libSort: 'listed', libRate: '', audition: true, ...store.get('prefs', {}) };
 // Before Nov 2026 the library had one Show menu (All / Mine / Factory, then every collection): its
 // choice becomes From (yours, or a synth's set that was a collection) or Style.
 if (prefs.libBank) { if (prefs.libBank === 'mine') prefs.libFrom = FROM_YOURS; delete prefs.libBank; }
@@ -64,9 +66,11 @@ const ac = new AudioContext({ latencyHint: 'interactive' });
 const limiter = makeLimiter(ac); // core/masterout.js: the same limiter as Song's
 limiter.output.connect(ac.destination);
 const synth = new LabSynth(ac, limiter.input);
+// The sound sleeps while nothing sounds (core/audiosleep.js); a held note keeps it awake.
+const resume = sleepWhenIdle(ac, { tap: limiter.output, busy: () => synth.holding() });
 
 function wake() {
-  if (ac.state !== 'running') ac.resume().then(showAudio);
+  if (ac.state !== 'running') resume().then(showAudio, showAudio); else resume();
 }
 const showAudio = () => {
   const el = $('#audio-status');
@@ -93,11 +97,13 @@ let snapshot = null, lastPush = 0, workTimer = null, shareTimer = null;
 let learn = false, learnTarget = null;
 let macroPick = null; // the macro (Tone, Mood, Shape) waiting for a setting to be clicked
 let knobLearn = null; // the macro waiting for a controller knob to be turned
+let compareBar = null; // the Compare bar (compare.js), told when the sound changes
 
 const channel = 'BroadcastChannel' in window ? new BroadcastChannel('mkxl') : null;
 const reportSound = soundReporter(channel, 'lab'); // so the Recorder's takes keep the instrument
 // Instruments saved or imported elsewhere (Transfer) show up in Open.
-if (channel) channel.onmessage = e => { if (e.data?.type === 'instruments-changed') refreshSaved(); };
+if (channel) channel.onmessage = e => { if (e.data?.type === 'instruments-changed') refreshSaved(); else if (e.data?.type === 'ratings-changed') { renderLibrary(); renderRating(); } };
+syncRatings();
 
 function changed({ coalesce = false, rebuild = false } = {}) {
   const now = performance.now();
@@ -196,12 +202,14 @@ function renderAll() {
 }
 
 function renderFileBar() {
+  compareBar?.soundChanged();
   const name = $('#inst-name');
   if (document.activeElement !== name) name.value = patch.name;
   $('#dirty').hidden = !dirty;
   $('#dirty').textContent = unsavedText(!!(fileName || factoryName));
   $('#revert').hidden = !(dirty && (fileName || factoryName));
   $('#origin').textContent = fileName ? '★ My Sounds' : factoryName ? 'Factory sound' : '';
+  renderRating();
   const play = patch.play || 'poly';
   document.querySelectorAll('#play-mode [data-play]').forEach(b => b.classList.toggle('on', b.dataset.play === play));
   $('#glide-field').hidden = play === 'poly';
@@ -254,12 +262,43 @@ function libraryEntries() {
 // What the list shows: From, Style (or one of your collections) and Character together, then the
 // search (every word in the name, type, where it's from or its character), then the type tile.
 function shownEntries() {
-  const terms = $('#lib-search').value.trim().toLowerCase().split(/\s+/).filter(Boolean), coll = currentColl();
-  const inBank = libraryEntries().filter(e => (!prefs.libFrom || e.from === prefs.libFrom) && (!coll || inColl(coll, e))
+  const terms = $('#lib-search').value.trim().toLowerCase().split(/\s+/).filter(Boolean), coll = currentColl(), st = libraryState();
+  const inBank = libraryEntries().filter(e => rateOk(e, st) && (!prefs.libFrom || e.from === prefs.libFrom) && (!coll || inColl(coll, e))
     && (!prefs.libChar || charOf(e).includes(prefs.libChar))
     && (!terms.length || (h => terms.every(t => h.includes(t)))(`${e.name} ${e.type} ${e.from} ${charOf(e).join(' ')}`.toLowerCase())));
   return { inBank, shown: inBank.filter(e => !prefs.libType || e.type === prefs.libType) };
 }
+// Likes (core/library.js, saved in data/ratings.json): ♥ or ✕ beside the sound's name in the file bar.
+// The Rating menu's To hear is the listening queue: factory sounds not marked yet, newest first.
+const RATE_VIEWS = [['', 'Any'], ['hear', 'To hear'], ['liked', 'Liked'], ['no', 'Not for me']];
+function rateOk(e, st) {
+  const r = ratingOf(st, e.key);
+  return !prefs.libRate || (prefs.libRate === 'hear' ? !e.mine && !r : prefs.libRate === 'liked' ? r === 1 : r === -1);
+}
+function renderRating() {
+  const key = currentKey(), r = key ? ratingOf(libraryState(), key) : 0;
+  $('#rate-keys').hidden = !key;
+  $('#rate-like').classList.toggle('on', r === 1);
+  $('#rate-no').classList.toggle('on', r === -1);
+  $('#rate-like').setAttribute('aria-pressed', r === 1);
+  $('#rate-no').setAttribute('aria-pressed', r === -1);
+}
+let queueNext = null; // the row after a sound marked in To hear (it leaves the list), for ↓
+function rate(r) {
+  const key = currentKey();
+  if (!key) return;
+  const now = ratingOf(libraryState(), key), to = now === r ? 0 : r;
+  if (prefs.libRate) {
+    const rows = [...document.querySelectorAll('#lib-list .lib-row')], at = rows.findIndex(x => x.dataset.key === key);
+    queueNext = at >= 0 ? (rows[at + 1] || rows[at - 1])?.dataset.key || null : null;
+  }
+  setRating(key, to);
+  renderRating();
+  renderLibrary();
+  if (prefs.libRate === 'hear' && to) toast(`${to === 1 ? 'Liked' : 'Marked not for me'}. ↓ for the next one.`);
+}
+$('#rate-like').onclick = () => rate(1);
+$('#rate-no').onclick = () => rate(-1);
 let libScrolledTo = '';
 function renderLibrary() {
   if (!patch) return;
@@ -279,14 +318,19 @@ function renderLibrary() {
   $('#lib-types').innerHTML = types.map(t => `<button class="lib-tile${prefs.libType === t ? ' on' : ''}" data-type="${esc(t)}" title="${prefs.libType === t ? `Showing only ${esc(t)}: click for every type` : `Only ${esc(t)} (${counts.get(t) || 0})`}">${typeIcon(t)}<span>${esc(t)}</span></button>`).join('');
   const cur = currentKey(), order = cleanSort(prefs.libSort);
   $('#lib-sort').innerHTML = SORTS.map(([v, l]) => `<option value="${v}"${v === order ? ' selected' : ''}>${esc(l)}</option>`).join('');
-  const anyFilter = !!(prefs.libFrom || prefs.libColl || prefs.libChar || prefs.libType);
+  const anyFilter = !!(prefs.libFrom || prefs.libColl || prefs.libChar || prefs.libType || prefs.libRate);
   $('#lib-clear').hidden = !anyFilter;
+  {
+    const st = libraryState(), all = libraryEntries(), n = v => { const was = prefs.libRate; prefs.libRate = v; const c = all.filter(e => rateOk(e, st)).length; prefs.libRate = was; return c; };
+    $('#lib-rate').innerHTML = RATE_VIEWS.map(([v, l]) => `<option value="${v}"${v === prefs.libRate ? ' selected' : ''}>${esc(v ? `${l} (${n(v)})` : l)}</option>`).join('');
+    $('#lib-rate').classList.toggle('on', !!prefs.libRate);
+  }
   $('#lib-filters').classList.toggle('has-clear', anyFilter);
   const listed = [...shown].sort((a, b) => typeRank(a.type) - typeRank(b.type) || a.type.localeCompare(b.type) || (b.mine - a.mine) || a.name.localeCompare(b.name));
   // Sort (beside the search): As listed keeps the type groups; another order is one list.
-  const sorted = order === 'listed' ? listed : sortEntries(listed, order);
+  const sorted = order === 'listed' ? (prefs.libRate === 'hear' ? sortEntries(listed, 'newest') : listed) : sortEntries(listed, order);
   const groups = new Map();
-  for (const e of sorted) { const g = order === 'listed' ? e.type : ''; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(e); }
+  for (const e of sorted) { const g = order === 'listed' && prefs.libRate !== 'hear' ? e.type : ''; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(e); }
   const mineNames = new Set(mySounds().map(x => x.name));
   // Group headings stay at the top while their sounds scroll; a click folds the group (not while
   // searching or showing one type, so a match is never hidden). The open sound's group never folds.
@@ -295,15 +339,16 @@ function renderLibrary() {
   const star = e => (e.mine ? '<span class="mine" title="In My Sounds">★</span>'
     : mineNames.has(e.name) ? '<span class="mine" title="A sound of this name is in My Sounds">★</span>'
       : '<span class="lib-add" data-star title="Add a copy to My Sounds">☆</span>');
-  const row = e => `<button class="lib-row${keyOf(e) === cur ? ' on' : ''}" data-key="${esc(keyOf(e))}" title="${e.mine ? 'One of your sounds' : 'A factory sound'}: click to open it">
-      <span class="nm">${esc(e.name)}</span>${star(e)}</button>`;
+  const st = libraryState();
+  const row = e => { const r = ratingOf(st, keyOf(e)); return `<button class="lib-row${keyOf(e) === cur ? ' on' : ''}${r === -1 ? ' not-for-me' : ''}" data-key="${esc(keyOf(e))}" title="${e.mine ? 'One of your sounds' : 'A factory sound'}${r === 1 ? ', liked' : r === -1 ? ', not for you' : ''}: click to open it">
+      <span class="nm">${esc(e.name)}</span>${r === 1 ? '<span class="liked" aria-label="Liked">♥</span>' : ''}${star(e)}</button>`; };
   $('#lib-list').innerHTML = shown.length ? [...groups].map(([type, list]) => {
-    if (prefs.libType || order !== 'listed') return list.map(row).join('');
+    if (prefs.libType || order !== 'listed' || prefs.libRate === 'hear') return list.map(row).join('');
     const folded = canFold && prefs.libFolded.includes(type) && !list.some(e => keyOf(e) === cur);
     return `<button class="lib-group${folded ? ' folded' : ''}" data-fold="${esc(type)}" ${canFold ? `title="${folded ? 'Show' : 'Hide'} these sounds"` : 'disabled'}>
       <span class="caret">${canFold ? (folded ? '▸' : '▾') : ''}</span>${esc(type)} <span class="n">${list.length}</span></button>${folded ? '' : list.map(row).join('')}`;
   }).join('')
-    : `<div class="hint lib-empty">${coll && !coll.sounds.length ? 'This collection is empty: open a sound and use ☆ Collections (beside Save) to add it.' : prefs.libFrom === FROM_YOURS && !mySounds().length ? 'None of yours yet. Open a sound, change it, and save it to My Sounds.' : 'No sounds match.'}</div>`;
+    : `<div class="hint lib-empty">${prefs.libRate === 'hear' ? 'Nothing left to hear here: every sound shown has a ♥ or ✕.' : prefs.libRate === 'liked' ? 'Nothing liked yet: open a sound and press ♥ beside its name.' : coll && !coll.sounds.length ? 'This collection is empty: open a sound and use ☆ Collections (beside Save) to add it.' : prefs.libFrom === FROM_YOURS && !mySounds().length ? 'None of yours yet. Open a sound, change it, and save it to My Sounds.' : 'No sounds match.'}</div>`;
   // Bring the open sound into view when it changes (not on every redraw, so scrolling isn't undone).
   if (cur && cur !== libScrolledTo) {
     libScrolledTo = cur;
@@ -497,7 +542,18 @@ attachBreed({
     openSoundPicker({ anchor, title: 'Cross with…', instruments: ['synth'], current: currentKey(),
       onPick(item) { closeSoundPicker(); if (item.sound?.patch) pick(normalizePatch(item.sound.patch).patch); } });
   },
+  withTarget: (anchor, cb) => compareBar.withTarget(anchor, cb),
   testNotes: testNotesOf,
+});
+// Compare: the open sound against a recording, measured (compare.js, core/soundprint.js).
+compareBar = attachCompare({
+  button: $('#compare'), bar: $('#compare-bar'), ac, out: limiter.input, wake, toast, getPatch: () => patch, importAudio,
+  fallbackNote: p => previewOf(typeOf(p)).note,
+  pickRecording(anchor, v, pick) {
+    openLibraryPicker({ anchor, title: 'Compare with a recording', kinds: ['recording'], closeOnPick: true,
+      current: !v ? null : v.startsWith('factory/') ? `recording:f:${v.slice(8)}` : `recording:m:${v}`,
+      onPick(x) { if (x.kind) pick(x.file); } });
+  },
 });
 const previewOf = type => ({ note: type === 'Drums' ? 36 : type === 'Bass' ? 36 : 60, ms: ['Pad', 'Strings', 'FX', 'Organ'].includes(type) ? 1200 : 450 });
 function openEntry(key, { audition = true } = {}) {
@@ -550,12 +606,13 @@ $('#library').addEventListener('click', e => {
 $('#lib-from').onchange = e => { prefs.libFrom = e.target.value; prefs.libType = ''; savePrefs(); renderLibrary(); };
 $('#lib-style').onchange = e => { prefs.libColl = e.target.value; prefs.libType = ''; savePrefs(); renderLibrary(); };
 $('#lib-char').onchange = e => { prefs.libChar = e.target.value; prefs.libType = ''; savePrefs(); renderLibrary(); };
+$('#lib-rate').onchange = e => { prefs.libRate = e.target.value; queueNext = null; savePrefs(); renderLibrary(); e.target.blur(); };
 // ✕ beside the menus (shown while any is set): every sound again. Esc in an empty search does the same.
-export function clearLibraryFilters() { prefs.libFrom = prefs.libColl = prefs.libChar = prefs.libType = ''; savePrefs(); renderLibrary(); }
+export function clearLibraryFilters() { prefs.libFrom = prefs.libColl = prefs.libChar = prefs.libType = prefs.libRate = ''; savePrefs(); renderLibrary(); }
 $('#lib-clear').onclick = () => { clearLibraryFilters(); $('#lib-search').focus(); };
 $('#lib-search').addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
-  if (e.target.value) { e.preventDefault(); e.target.value = ''; renderLibrary(); } else if (prefs.libFrom || prefs.libColl || prefs.libChar || prefs.libType) { e.preventDefault(); clearLibraryFilters(); }
+  if (e.target.value) { e.preventDefault(); e.target.value = ''; renderLibrary(); } else if (prefs.libFrom || prefs.libColl || prefs.libChar || prefs.libType || prefs.libRate) { e.preventDefault(); clearLibraryFilters(); }
 });
 // Sort: 'listed' (by type, the usual order), 'newest' / 'oldest' (when each was added), 'az'. Also for a command palette.
 export function setLibrarySort(order) { prefs.libSort = cleanSort(order); savePrefs(); renderLibrary(); $('#lib-list').scrollTop = 0; }
@@ -597,6 +654,9 @@ function stepSound(by) {
   const rows = [...document.querySelectorAll('#lib-list .lib-row')];
   if (!rows.length) return;
   const at = rows.findIndex(r => r.classList.contains('on'));
+  const queued = at < 0 && queueNext && rows.find(r => r.dataset.key === queueNext);
+  queueNext = null;
+  if (queued) { openEntry(queued.dataset.key); return; }
   const next = rows[at < 0 ? (by > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, at + by))];
   if (next !== rows[at]) openEntry(next.dataset.key);
 }

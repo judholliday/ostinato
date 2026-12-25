@@ -18,13 +18,18 @@
 .lib-group { position: sticky; top: 0; z-index: 1; display: flex; gap: 8px; align-items: baseline; padding: 6px 10px 4px; background: var(--panel-2); border-bottom: 1px solid var(--line);
   font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 .lib-group span { font-weight: 400; }
-.lib-row { display: grid; grid-template-columns: 22px 22px minmax(150px, 1.2fr) minmax(0, 2fr) 92px auto; align-items: center; gap: 8px;
+.lib-row { display: grid; grid-template-columns: 22px 26px 22px minmax(150px, 1.2fr) minmax(0, 2fr) 92px auto; align-items: center; gap: 8px;
   padding: 4px 10px; border-bottom: 1px solid var(--line); font-size: 13px; min-height: 36px; cursor: default; user-select: none; }
 .lib-row:last-child { border-bottom: 0; }
 .lib-row:hover { background: var(--panel-2); }
 .lib-row.picked { background: var(--accent-soft); }
 .lib-star { border: 0; background: none; padding: 0; font-size: 14px; color: var(--muted); cursor: pointer; }
 .lib-star.on { color: var(--accent); }
+/* ▶ hears it here (library/preview.js); ■ while it plays. */
+.lib-play { width: 26px; height: 26px; padding: 0; border-radius: 50%; display: grid; place-items: center; }
+.lib-play svg { width: 13px; height: 13px; }
+.lib-play.on { background: var(--accent); border-color: var(--accent); color: var(--bg, #fff); }
+.lib-play.on svg .f { fill: currentColor; }
 .lib-ic svg { width: 18px; height: 18px; fill: none; stroke: var(--accent); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; display: block; }
 .lib-namecell { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
 .lib-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -40,6 +45,6 @@
 .lib-menu button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 5px 8px; border-radius: 5px; font: inherit; color: var(--text); cursor: pointer; }
 .lib-menu button:hover, .lib-menu button:focus-visible { background: var(--panel-2); outline: none; }
 .lib-menu button[disabled] { color: var(--muted); cursor: default; white-space: normal; }
-@media (max-width: 900px) { .lib-page { grid-template-columns: 1fr; height: auto; } .lib-row { grid-template-columns: 22px 22px minmax(0, 1fr) auto; } .lib-detail, .lib-date { display: none; } }
+@media (max-width: 900px) { .lib-page { grid-template-columns: 1fr; height: auto; } .lib-row { grid-template-columns: 22px 26px 22px minmax(0, 1fr) auto; } .lib-detail, .lib-date { display: none; } }
 .lib-ver { font-style: normal; color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; font-size: 11px; }
 .lib-selbar[hidden], .lib-filters[hidden] { display: none; }

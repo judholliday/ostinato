@@ -62,7 +62,7 @@ function renderWelcome() {
       <button class="ns-genre" data-ns="lucky" ${loading ? 'disabled' : ''} title="Any kind of music, chosen for you"><b>Surprise me</b><span>any</span></button>
     </div>
     <div class="ns-foot"><span class="hint">${loading ? 'Loading sounds…' : 'You can change everything afterwards, or start another with New song….'}</span><span class="spacer"></span>
-      <button class="ghost" data-ns="close" title="Close this and look at the Demo song">Look around first</button></div>
+      <button class="ghost" data-ns="close" title="Close this and look at a demo song">Look around first</button></div>
   </div>`;
 }
 

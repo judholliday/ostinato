@@ -245,6 +245,13 @@ button.fx-off { color: var(--muted, #888); text-decoration: line-through; }
 .snd-item.on { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
 .snd-panel .lib-list:focus { outline: none; }
 .ms button.arm-on { background: var(--err); border-color: var(--err); color: #fff; }
+/* ❄ Freeze (ui/freeze.js): on = plays its recording; working = being recorded; heavy = measured as
+   costly to play live (amber outline); failed = the recording couldn't be made. */
+.ms button.fz-on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.ms button.fz-work { animation: fz-pulse 1.2s ease-in-out infinite; }
+@keyframes fz-pulse { 50% { opacity: .45; } }
+.ms button.fz-heavy { border-color: var(--warn); color: var(--warn); }
+.ms button.fz-fail { background: none; border-color: var(--err); color: var(--err); }
 
 /* Track header rows (headHTML): groups with engraved labels; the second row on the selected track only. */
 .track-head { flex-direction: column; align-items: stretch; gap: 6px; }
@@ -506,7 +513,13 @@ button.fx-off { color: var(--muted, #888); text-decoration: line-through; }
 .timeline .tl-notes rect { fill: color-mix(in srgb, var(--c) 20%, var(--text, #111)); }
 .timeline .tl-cell span { z-index: 1; text-shadow: 0 0 3px var(--panel); }
 .timeline .tl-bar.loop { background: color-mix(in srgb, var(--pri) 30%, transparent); }
-.timeline .tl-loop { position: absolute; top: 0; bottom: 0; border-left: 1px dashed var(--pri); border-right: 1px dashed var(--pri); pointer-events: none; z-index: 2; }
+.timeline .tl-loop { position: absolute; top: 0; bottom: 0; border-left: 1px dashed var(--pri); border-right: 1px dashed var(--pri); pointer-events: none; z-index: 2; background: color-mix(in srgb, var(--pri) 6%, transparent); }
+.timeline .tl-loop-x { pointer-events: auto; position: absolute; top: 2px; right: 2px; font-size: 10px; line-height: 1; padding: 2px 4px; min-width: 0; border-radius: 3px; }
+.timeline .tl-bar { cursor: col-resize; user-select: none; min-height: 24px; align-items: flex-start; padding-top: 2px;
+  background-image: repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px calc(var(--bw) / var(--beats, 4)));
+  background-size: 100% 6px; background-repeat: no-repeat; background-position: bottom; border-bottom: 1px solid var(--line); }
+.timeline .tl-bar:hover { background-color: color-mix(in srgb, var(--pri) 10%, transparent); }
+.timeline .tl-ruler-label { font-weight: 500; color: var(--muted); font-size: 11px; }
 .inspector .sec-tools { margin: 0; }
 .inspector .sec-tools input[data-act="sec-name"] { width: 100%; }
 .inspector .sec-tools .sec-fills { padding-top: 8px; border-top: 1px solid var(--line); }
@@ -597,17 +610,21 @@ button.fx-off { color: var(--muted, #888); text-decoration: line-through; }
 /* Take lanes under a track on the timeline */
 .timeline .tl-takes-label { font-size: 12px; color: var(--muted); padding-left: 22px; display: flex; align-items: flex-start; gap: 6px; }
 .timeline .tl-takes-hint { font-size: 12px; padding: 3px 6px; }
-.timeline .tl-takes { display: flex; flex-direction: column; gap: 2px; margin: 0 1px 4px; padding: 2px; border-left: 2px solid color-mix(in srgb, var(--c) 50%, transparent); }
-.timeline .tl-take { position: relative; display: block; height: 16px; padding: 0; text-align: left; border-radius: 3px; overflow: hidden;
-  background: color-mix(in srgb, var(--c) 14%, var(--panel-2)); border: 1px solid color-mix(in srgb, var(--c) 30%, transparent); cursor: pointer; }
+.timeline .tl-takes { position: relative; margin: 0 0 4px; border-left: 2px solid color-mix(in srgb, var(--c) 50%, transparent); }
+.timeline .tl-take { position: absolute; display: block; height: 17px; padding: 0; text-align: left; border-radius: 3px; overflow: hidden;
+  background: color-mix(in srgb, var(--c) 14%, var(--panel-2)); border: 1px solid color-mix(in srgb, var(--c) 35%, transparent); cursor: pointer; }
 .timeline .tl-take:hover { background: color-mix(in srgb, var(--c) 28%, var(--panel-2)); }
-.timeline .tl-take.on { background: color-mix(in srgb, var(--c) 45%, var(--panel-2)); border-color: var(--c); }
+.timeline .tl-take.on { background: color-mix(in srgb, var(--c) 45%, var(--panel-2)); border-color: var(--c); box-shadow: 0 0 0 1px var(--c); }
+.timeline .tl-take-end { position: absolute; top: 0; bottom: 0; width: 6px; z-index: 2; cursor: ew-resize; }
+.timeline .tl-take-end.l { left: 0; } .timeline .tl-take-end.r { right: 0; }
+.timeline .tl-take-end:hover { background: color-mix(in srgb, var(--c) 60%, transparent); }
+.timeline .tl-take.long { border-style: dashed; background-image: repeating-linear-gradient(90deg, transparent 0 calc(var(--pw) - 1px), color-mix(in srgb, var(--c) 70%, transparent) calc(var(--pw) - 1px) var(--pw)); background-position: var(--po) 0; }
+.timeline .tl-take.chosen { outline: 2px solid var(--text); outline-offset: -1px; }
 .timeline .tl-take.live { border: 1px dashed var(--err); background: color-mix(in srgb, var(--err) 10%, var(--panel-2)); cursor: default; }
-.timeline .tl-take b { position: relative; z-index: 1; font: 700 10px var(--mono); padding: 0 4px; line-height: 14px; }
+.timeline .tl-take b { position: relative; z-index: 1; font: 700 10px var(--mono); padding: 0 4px; line-height: 15px; }
 .timeline .tl-take.live b { color: var(--err); }
 .timeline .tl-take svg { position: absolute; inset: 0; width: 100%; height: 100%; fill: color-mix(in srgb, var(--c) 80%, var(--text)); }
 .timeline .tl-take.live svg { fill: var(--err); }
-.timeline .tl-take-orig { align-self: flex-start; font-size: 11px; padding: 0 6px; height: 16px; line-height: 14px; }
 /* Chords panel: ideas, found chords, the chords parts are written over */
 .chords .chord-ideas, .chords .chord-found, .chords .chord-written { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); }
 .chords .chord-written { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px; }

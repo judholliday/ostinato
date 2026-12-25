@@ -9,6 +9,9 @@ import { squeeze, stripFilters } from '../js/seq/mixer.js';
 import { PATTERN_NAMES, MAX_PATTERNS, MAX_SECTIONS, MAX_SECTION_BARS, patternNames, addPattern, removePattern, patternUses, hasPattern } from '../js/seq/model.js';
 import { cleanOff, offOf, setOffsets, quantizeTiming, hasOffsets, earliest } from '../js/seq/model.js';
 import { cross, mutate } from '../js/seq/breed.js';
+import * as TK from '../js/seq/takes.js';
+import * as BM from '../js/seq/bandmate.js';
+import * as LP from '../js/seq/loops.js';
 import { parseProgression, commonProgressions } from '../js/seq/chords.js';
 import { randomIdea, euclid, seeded } from '../js/seq/generate.js';
 import { STOCK } from '../js/seq/stock.js';
@@ -740,6 +743,56 @@ function run(song, { ms, mode = 'loop', pool = () => [] } = {}) {
   assert.equal(commonProgressions({ root: 9, type: 'minor' })[0].text, 'Am | F | C | G');
 }
 
+// A take used on a track that follows the chords plays the notes that were played: its pattern is
+// marked asPlayed, and what's kept of the box goes in at the pitches it was heard at.
+{
+  const notesAt = (s, ti = 0) => renderSong(s).tracks[ti].notes.map(n => [Math.round(n.tick / 96) * 96, n.note]);
+  for (const follow of ['move', 'fit', 'keep']) {
+    const s = normalizeSong({ bpm: 120, scale: { root: 9, type: 'minor' }, chords: 'Am | F | C | G', written: follow === 'keep' ? 'Am | Am | Am | Am' : undefined,
+      tracks: [{ name: 'Bass', role: 'bass', follow, patterns: { A: { length: 16, steps: [{ i: 0, notes: [45, 50], vel: 100, gate: 80, len: 4 }] } } }],
+      song: [{ bars: 1, play: ['A'] }, { bars: 4, play: ['A'] }] });
+    const t = s.tracks[0], heard = notesAt(s), box = TK.boxNotes(LP.loopFromPattern(t.patterns.A, t.rate, s.swing), 1536);
+    assert.deepEqual(TK.heardNotes(s, 0, 1, box).map(n => [n.pos + 384, n.note]).sort((a, b) => a[0] - b[0] || a[1] - b[1]),
+      heard.filter(n => n[0] >= 384).sort((a, b) => a[0] - b[0] || a[1] - b[1]), `${follow}: a box's notes as the engine plays them`);
+    // Bars 2 and 3 of the second section replaced by a take with notes outside the chords.
+    const take = { from: 768, to: 1536, notes: [{ t: 0, len: 96, note: 42, vel: 100 }, { t: 384, len: 96, note: 49, vel: 100 }] };
+    const piece = TK.takeBoxes(take, [0, 384, 1920])[0];
+    const here = LP.setLoops(s, 1, 0, [TK.boxLoop(TK.heardNotes(s, 0, 1, box), piece)]);
+    t.patterns[here.name].asPlayed = true;
+    const want = [...heard.filter(n => n[0] < 768 || n[0] >= 1536), [768, 42], [1152, 49]].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    assert.deepEqual(notesAt(s).sort((a, b) => a[0] - b[0] || a[1] - b[1]), want, `${follow}: the take as played, the other bars as they were`);
+    assert.deepEqual(notesAt(normalizeSong(JSON.parse(JSON.stringify(s)))).sort((a, b) => a[0] - b[0] || a[1] - b[1]), want, 'and after saving');
+    assert.equal(mutate(t.patterns[here.name], { scale: s.scale, amount: 0.2 }).pattern.asPlayed, true, 'a variation keeps the mark');
+    assert.equal(t.patterns.A.asPlayed, undefined, 'the pattern the other section plays is untouched');
+  }
+}
+
+// The bandmate: what the AI is told about a stretch, and its answer checked.
+{
+  const s = normalizeSong({ bpm: 100, swing: 62, scale: { root: 9, type: 'minor' }, chords: 'Am | F C',
+    tracks: [{ name: 'Beat', role: 'drums', patterns: { A: { length: 16, steps: [{ i: 0, notes: [36], vel: 120, gate: 30, len: 1 }, { i: 7, notes: [38], vel: 40, gate: 30, len: 1 }] } } },
+      { name: 'Bass', role: 'bass', follow: 'move', patterns: { A: { length: 16, steps: [{ i: 0, notes: [45], vel: 100, gate: 100, len: 4 }] } } },
+      { name: 'Tune', role: 'lead', patterns: { A: { length: 16, steps: [{ i: 4, notes: [72], vel: 90, gate: 100, len: 4 }] } } }],
+    song: [{ name: 'One', bars: 2, play: ['A', 'A', null] }, { name: 'Two', bars: 4, play: ['A', 'A', 'A'] }] });
+  const from = 768, to = 1536, c = BM.contextFor(s, { ti: 1, from, to });
+  assert.deepEqual([c.place.section, c.place.bars, c.place.next], ['Two', 2, 'Two goes on']);
+  assert.equal(BM.contextFor(s, { ti: 1, from, to: 2304 }).place.next, 'the end');
+  assert.deepEqual(c.chords.map(x => x.chords), ['Am = A C E', 'F = F A C; from sixteenth 8: C = C E G']);
+  assert.equal(c.others[0].plays[0].plays, 'kick (36): X... .... .... .... / snare (38): .... ...o .... ....', 'drums as lanes, off-beats on the straight grid');
+  assert.match(c.playsHereNow[1].plays, /^0:F2\(41\)/, 'its own part as heard under F');
+  assert.deepEqual([c.kickOn[0].sixteenths, c.leadLeavesFree[0].sixteenths], [[0], [0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15]]);
+  const n = (bar, at, note, len = 2) => ({ bar, at, note, len, vel: 90 });
+  const { parts, dropped } = BM.cleanParts(s, { ti: 1, from, to, answer: { parts: [
+    { idea: 'risk', risky: true, notes: [n(1, 0, 40)] }, { idea: 'off', risky: false, notes: [n(1, 0, 46), n(1, 4, 45)] },
+    { idea: 'high', risky: false, notes: [n(1, 1, 81), n(2, 15, 81, 9), n(3, 0, 81), n(1, 16, 81)] }, { idea: 'none', notes: [] },
+    { idea: 'same', notes: [n(1, 0, 45), n(2, 0, 41)] }, { idea: 'twice', notes: [n(1, 0, 40)] }] } });
+  assert.deepEqual(parts.map(p => p.idea), ['high', 'off', 'risk'], 'best fit first, the risky one last');
+  assert.deepEqual(parts[0].notes, [{ t: 30, len: 48, note: 45, vel: 90 }, { t: 750, len: 24, note: 45, vel: 90 }], 'swung, down into range, cut at the end');
+  assert.equal(parts[0].mended.length, 3);
+  assert.deepEqual(dropped.map(d => d.why), ['no notes', 'the same as what\'s there', 'the same as another']);
+  assert.equal(parts[1].marks.offChord, 0.5);
+}
+
 // The piano roll: notes as a list, each its own length, held notes carrying on under later ones.
 {
   const pat = { length: 16, steps: [{ i: 0, notes: [], vel: 100, gate: 60, len: 1 }, { i: 4, notes: [60], vel: 90, gate: 50, len: 2, prob: 50 }] };
@@ -788,6 +841,138 @@ function run(song, { ms, mode = 'loop', pool = () => [] } = {}) {
   assert.deepEqual(j.out.filter(x => typeof x === 'number'), [60, 64, 60], 'a jump waits for the next bar');
   const c = go(e => { e.from = 2; }, 1900);
   assert.equal(c.e.chordFor(song, 0).chord.name, 'F', 'starting at section 3 (bar 4) plays bar 4\'s chord');
+}
+
+// A loop region: any beat to any beat in song ticks (engine.loop), mid-bar and across section lines.
+{
+  const beats = (base, n) => ({ length: 16 * n, steps: Array.from({ length: 4 * n }, (_, k) => ({ i: k * 4, notes: [base + k], vel: 100, gate: 50, len: 1 })) });
+  const song = normalizeSong({ bpm: 120, chords: 'C | D | E | F', tracks: [{ name: 'Lead', patterns: { A: beats(70, 1), B: beats(60, 2) } }],
+    song: [{ bars: 1, play: ['A'] }, { bars: 2, play: ['B'] }, { bars: 1, play: [null] }] });
+  const go = (setup, ms, act) => {
+    let t = 1000;
+    const out = [], wraps = [];
+    const e = new Engine({ song: () => song, now: () => t, sink: { note: (ti, n, v, at) => out.push([n, Math.round(at - 1040)]), wrap: (si, b, r) => wraps.push([si, b, r]) } });
+    e.mode = 'song';
+    setup(e);
+    e.play();
+    for (; t < 1000 + ms; t += 25) { act?.(e, t); e.pump(); }
+    return { notes: out.map(x => x[0]), times: out.map(x => x[1]), wraps, e };
+  };
+  // A beat is 500 ms. Inside section 2: from its bar 1 beat 2 to its bar 2 beat 2 (one bar long).
+  const a = go(e => { e.setLoop({ from: 384 + 96, to: 384 + 384 + 96 }); e.startTick = 384 + 96; }, 3900);
+  assert.deepEqual(a.notes, [61, 62, 63, 64, 61, 62, 63, 64], 'a bar-long region from beat 2 comes round');
+  assert.deepEqual(a.times, [0, 500, 1000, 1500, 2000, 2500, 3000, 3500], 'in time across the loop point');
+  assert.deepEqual(a.wraps[0], [1, 0, 96], 'the sink hears where in the bar it starts');
+  // Across a section line: section 1 beat 3 to section 2 beat 2.
+  const b = go(e => { e.setLoop({ from: 192, to: 384 + 96 }); e.startTick = 192; }, 2900);
+  assert.deepEqual(b.notes, [72, 73, 60, 72, 73, 60], 'across sections: A\'s last two beats and B\'s first');
+  // Playing from the top: the song plays into the region, then repeats it.
+  const c = go(e => { e.setLoop({ from: 384, to: 768 }); }, 5900);
+  assert.deepEqual(c.notes, [70, 71, 72, 73, 60, 61, 62, 63, 60, 61, 62, 63], 'from the top into the region, then round it');
+  // Set while playing, then cleared: the song goes on from where it is.
+  const d = go(() => {}, 7900, (e, t) => { if (t === 1200) e.setLoop({ from: 0, to: 384 }); if (t === 4200) e.setLoop(null); });
+  assert.deepEqual(d.notes, [70, 71, 72, 73, 70, 71, 72, 73, 60, 61, 62, 63, 64, 65, 66, 67], 'set while playing, then cleared');
+  // The chord track counts song bars: starting mid-bar in bar 3 of the song plays bar 3's chord.
+  const ch = go(e => { e.setLoop({ from: 768 + 192, to: 1152 }); e.startTick = 768 + 192; }, 400);
+  assert.equal(ch.e.chordFor(song, 0).chord.name, 'E', 'mid-bar start: the chord of that bar');
+  // A region ending at the song's end, and one inside a silent section, still come round.
+  const s = go(e => { e.setLoop({ from: 1152 + 192, to: 1536 }); e.startTick = 1152 + 192; }, 2900);
+  assert.deepEqual(s.notes, [], 'a silent region plays nothing');
+  assert.ok(s.e.songPos(s.e.frontier()) >= 1152 + 192 && s.e.songPos(s.e.frontier()) < 1536, 'and stays in it');
+}
+
+// Takes (docs/recording-design.md step 2): the engine's marks give the song position and pass of a
+// heard tick; a take being tried plays in place of its track over its bars.
+{
+  const TK = await import('../js/seq/takes.js');
+  const beats = (base, n) => ({ length: 16 * n, steps: Array.from({ length: 4 * n }, (_, k) => ({ i: k * 4, notes: [base + k], vel: 100, gate: 50, len: 1 })) });
+  const song = normalizeSong({ bpm: 120, tracks: [{ name: 'Lead', patterns: { A: beats(70, 1), B: beats(60, 2) } }],
+    song: [{ bars: 1, play: ['A'] }, { bars: 2, play: ['B'] }] });
+  const go = (setup, ms, act) => {
+    let t = 1000;
+    const out = [];
+    const e = new Engine({ song: () => song, now: () => t, sink: { note: (ti, n, v, at) => out.push([n, Math.round(at - 1040)]) } });
+    e.mode = 'song';
+    setup(e);
+    e.play();
+    for (; t < 1000 + ms; t += 25) { act?.(e, t); e.pump(); }
+    return { notes: out.map(x => x[0]), times: out.map(x => x[1]), e };
+  };
+  // A region from bar 2 beat 2 (480) to bar 3 beat 2 (864): passes 0, 1, 2… each time round.
+  const a = go(e => { e.setLoop({ from: 480, to: 864 }); e.startTick = 480; }, 4500);
+  assert.deepEqual(a.e.heardPos(100), { pos: 580, pass: 0 }, 'a heard tick in the first pass');
+  assert.deepEqual(a.e.heardPos(384 + 10), { pos: 480 + 10, pass: 1 }, 'the second time round');
+  assert.deepEqual(a.e.heardPos(384 - 5, TK.EARLY), { pos: 480 - 5, pass: 1 }, 'just ahead of the loop point: the next pass, a little early');
+  assert.deepEqual(a.e.heardPos(384 - 5), { pos: 864 - 5, pass: 0 }, 'without the allowance, the end of the first');
+  assert.equal(a.e.passEnd(0), 864, 'where the first pass ended');
+  // Playing through from the top: one pass while the positions run on across sections.
+  const b = go(() => {}, 2900);
+  assert.deepEqual([b.e.heardPos(500), b.e.heardPos(1000)], [{ pos: 500, pass: 0 }, { pos: 1000, pass: 0 }], 'sections entered in order are one pass');
+  // Trying a take over bar 2 beats 1–2 (384 to 576): the track's own notes there are hushed.
+  const take = { ti: 0, from: 384, to: 576, notes: [{ t: 0, len: 48, note: 90, vel: 90 }, { t: 48, len: 48, note: 91, vel: 90 }, { t: 300, len: 48, note: 99, vel: 90 }] };
+  const c = go(e => e.setTrial(take), 4900);
+  assert.deepEqual(c.notes, [70, 71, 72, 73, 90, 91, 62, 63, 64, 65], 'the take plays instead of B\'s first two beats; a note past its end is left out');
+  assert.deepEqual(c.times.slice(4, 7), [2000, 2250, 3000], 'in time');
+  // Tried while the loop comes round: it plays every pass.
+  const d = go(e => { e.setLoop({ from: 384, to: 768 }); e.startTick = 384; e.setTrial(take); }, 3900);
+  assert.deepEqual(d.notes, [90, 91, 62, 63, 90, 91, 62, 63], 'each pass');
+  // Set part way through: from the next note due.
+  const f = go(() => {}, 4900, (e, t) => { if (t === 3100) e.setTrial(take); });
+  assert.deepEqual(f.notes, [70, 71, 72, 73, 60, 91, 62, 63, 64, 65], 'set after its first note: from the next');
+
+  // passTake: a pass rounded out to beats, inside the region; notes from its start.
+  const played = [{ pos: 475, len: 40, note: 60, vel: 100 }, { pos: 600, len: 500, note: 62, vel: 80 }, { pos: 900, len: 10, note: 64, vel: 80 }];
+  const p = TK.passTake(played, 480, 864, 96, { from: 480, to: 864 });
+  assert.deepEqual([p.from, p.to], [480, 864]);
+  assert.deepEqual(p.notes.map(n => [n.t, n.len, n.note]), [[-5, 40, 60], [120, 500, 62]], 'early by 5 ticks; held past the cut keeps its length; after the end left out');
+  const q = TK.passTake([{ pos: 1000, len: 20, note: 60, vel: 100 }], 950, 1300, 96);
+  assert.deepEqual([q.from, q.to], [864, 1344], 'no region: out to whole beats');
+  assert.equal(TK.passTake([], 0, 96), null);
+  // A whole take as one loop for a pattern of its own: from its start, at most `max` ticks.
+  const whole = TK.takeAsLoop({ from: 384, to: 1152, notes: [{ t: -4, len: 30, note: 60, vel: 90 }, { t: 400, len: 30, note: 62, vel: 90 }, { t: 700, len: 30, note: 64, vel: 90 }] }, 600, { mode: 'off', grid: 24 });
+  assert.deepEqual([whole.length, whole.notes.map(n => [n.pos, n.note])], [600, [[0, 60], [400, 62]]]);
+  // Lanes: passes over the same bars stack; a take of later bars shares the first lane.
+  assert.deepEqual(TK.takeLanes([{ n: 1, from: 0, to: 384 }, { n: 2, from: 0, to: 384 }, { n: 3, from: 384, to: 768 }]), [0, 1, 0]);
+  // Boxes: a take across a section line is cut there, each piece from its section's top.
+  const tk = { from: 288, to: 480, notes: [{ t: -3, len: 48, note: 60, vel: 90 }, { t: 96, len: 48, note: 62, vel: 90 }] };
+  const pieces = TK.takeBoxes(tk, [0, 384, 1152], { mode: 'off', grid: 24 });
+  assert.deepEqual(pieces.map(b => [b.si, b.len, b.from, b.to, b.notes.map(n => [n.pos, n.note])]), [[0, 384, 288, 384, [[288, 60]]], [1, 768, 0, 96, [[0, 62]]]]);
+  // A box's notes over its section: a 1-bar pattern repeating in a 2-bar section, cropped and shifted.
+  const loop1 = { length: 384, notes: [{ pos: 0, len: 48, note: 40, vel: 100 }, { pos: 192, len: 48, note: 43, vel: 100 }] };
+  assert.deepEqual(TK.boxNotes(loop1, 768).map(n => n.pos), [0, 192, 384, 576]);
+  assert.deepEqual(TK.boxNotes(loop1, 768, { from: 96, to: 600, shift: 96 }).map(n => n.pos), [96, 288, 480], 'shifted a beat, heard from beat 2 to before 600');
+  // Replace only the bars the take covers; or add on top.
+  const box = TK.boxNotes(loop1, 768), piece = { si: 1, len: 768, from: 384, to: 768, notes: [{ pos: 400, len: 30, note: 50, vel: 90 }] };
+  assert.deepEqual(TK.boxLoop(box, piece).notes.map(n => [n.pos, n.note]), [[0, 40], [192, 43], [400, 50]], 'the first bar kept, the second the take\'s');
+  assert.equal(TK.boxLoop(box, piece, 'add').notes.length, 5, 'added to what\'s there');
+  // Split and crop.
+  const sp = TK.splitTake({ from: 0, to: 768, notes: [{ t: 0, len: 500, note: 60, vel: 90 }, { t: 400, len: 30, note: 62, vel: 90 }] }, 384);
+  assert.deepEqual(sp.map(p => [p.from, p.to, p.notes.map(n => [n.t, n.len])]), [[0, 384, [[0, 500]]], [384, 768, [[16, 30]]]]);
+  assert.equal(TK.splitTake({ from: 0, to: 96, notes: [] }, 96), null);
+  const cr = TK.cropTake({ from: 0, to: 768, notes: [{ t: 0, len: 30, note: 60, vel: 90 }, { t: 190, len: 30, note: 61, vel: 90 }, { t: 500, len: 30, note: 62, vel: 90 }] }, 192, 480);
+  assert.deepEqual([cr.from, cr.to, cr.notes.map(n => n.t)], [192, 480, [-2]], 'a note 2 ticks early stays; outside goes');
+  // Long takes (the Jam view): over a 2-bar section at 384 (768 long), started at its beat 3.
+  const long = { from: 576, to: 576 + 1536, long: 768, at: 384, notes: [{ t: 0, len: 40, note: 60, vel: 90 }, { t: 573, len: 40, note: 61, vel: 90 }, { t: 600, len: 40, note: 62, vel: 90 }, { t: 1400, len: 40, note: 63, vel: 90 }] };
+  const passes = TK.longPasses(long);
+  assert.deepEqual(passes.map(p => [p.from, p.to, p.pass, p.notes.map(n => [n.t, n.note])]), [[576, 1152, 1, [[0, 60]]], [384, 1152, 2, [[-3, 61], [24, 62]]], [384, 576, 3, [[56, 63]]]],
+    'cut each time round, a note 3 ticks early in the next pass, each placed over the section');
+  const ls = TK.longSectionLoop(long, 384);
+  assert.deepEqual([ls.bars, ls.loop.length, ls.loop.notes[0].raw], [5, 1920, 192], 'a section from the bar it began in: the first note on beat 3');
+  assert.equal(TK.longSectionLoop(long, 384, 768).bars, 2, 'at most the cap');
+  assert.deepEqual(TK.cleanTakes([long])[0].long, 768, 'kept with the song');
+  // Kept with the track, cleaned, at most MAX_SONG_TAKES, and left out of share links.
+  const t = { name: 'x' };
+  for (let k = 0; k < TK.MAX_SONG_TAKES + 3; k++) TK.addTake(t, { from: 0, to: 96, notes: [{ t: 0, len: 10, note: 60, vel: 90 }] });
+  assert.equal(t.takes.length, TK.MAX_SONG_TAKES);
+  assert.equal(t.takes.at(-1).n, TK.MAX_SONG_TAKES + 3, 'numbered on');
+  const s2 = normalizeSong({ tracks: [{ name: 'a', takes: [...t.takes, { from: 5, to: 2, notes: [] }, { from: 0, to: 96, notes: [{ t: 0, len: 10, note: 300, vel: 9 }] }] }], song: [{ bars: 1, play: ['A'] }] });
+  assert.equal(s2.tracks[0].takes.length, TK.MAX_SONG_TAKES, 'broken takes dropped');
+  assert.equal(normalizeSong({ tracks: [{ name: 'a' }], song: [{ bars: 1, play: ['A'] }] }).tracks[0].takes, undefined, 'none: not written');
+  const SL = await import('../js/core/sharelink.js');
+  if (typeof CompressionStream !== 'undefined') {
+    const back = await SL.decodeShare(await SL.encodeShare('song', s2), 'song');
+    assert.equal(back.data.tracks[0].takes, undefined, 'takes stay out of share links');
+  }
 }
 
 // Fills: a track plays another pattern in its section's last bar, then the next section as usual.
@@ -1068,19 +1253,35 @@ function run(song, { ms, mode = 'loop', pool = () => [] } = {}) {
   assert.deepEqual(normalizeSong(made.song), made.song);
   assert.throws(() => songFromAnswer({ tracks: [] }, { sounds }));
 
-  // The demo: clean, every track has its sound and plays somewhere, pitched parts are in key.
-  const demo = demoSong();
-  assert.deepEqual(normalizeSong(demo), demo, 'the demo is already clean');
-  assert.equal(demo.tracks.length, 6);
-  const inKey = n => SCALES[demo.scale.type].includes(((n - demo.scale.root) % 12 + 12) % 12);
-  demo.tracks.forEach((x, ti) => {
-    assert.ok(x.inst?.patch, `demo: ${x.name} has its sound`);
-    assert.ok(demo.song.some(sec => sec.play[ti]), `demo: ${x.name} plays somewhere`);
-    if (x.role !== 'drums') for (const p of Object.values(x.patterns)) for (const s of p.steps) assert.ok(s.notes.every(inKey), `demo: ${x.name} is in key`);
-  });
-  assert.equal(demo.song.reduce((a, s) => a + s.bars, 0), 36);
-  const played = renderSong(demo).tracks.map(x => x.notes.length);
-  assert.ok(played.every(k => k > 10) && played.reduce((x, y) => x + y) > 600, `the demo plays (${played})`);
+  // Freeze: kept only on computer tracks, and only when on.
+  {
+    const f = normalizeSong({ ...demoSong(), tracks: demoSong().tracks.map((t, k) => ({ ...t, frozen: k < 2, ...(k === 1 ? { out: 'Some Synth' } : {}) })) });
+    assert.equal(f.tracks[0].frozen, true, 'a frozen computer track stays frozen');
+    assert.ok(!('frozen' in f.tracks[1]), 'a hardware track is never frozen');
+    assert.ok(!('frozen' in f.tracks[2]), 'not stored when off');
+  }
+  // The demo songs: clean, every track has its sound and plays somewhere, pitched parts are in key
+  // (a melody that doesn't follow the chords may borrow a note from them, like C# over A7).
+  const { DEMOS } = await import('../js/seq/demo.js');
+  const { parseChord } = await import('../js/seq/chords.js');
+  assert.equal(demoSong().name, DEMOS[0].name, 'the first demo opens first');
+  assert.equal(demoSong('warehouse').name, 'Warehouse', 'a demo by id');
+  assert.equal(new Set(DEMOS.map(d => d.id)).size, DEMOS.length, 'demo ids are distinct');
+  for (const d of DEMOS) {
+    const demo = d.make();
+    assert.deepEqual(normalizeSong(demo), demo, `${d.name} is already clean`);
+    assert.ok(demo.tracks.length >= 4, `${d.name} has its tracks`);
+    const chordPcs = new Set(demo.chords.split(/[|\s]+/).filter(Boolean).flatMap(c => parseChord(c)?.pcs || []));
+    const inKey = (n, borrow) => SCALES[demo.scale.type].includes(((n - demo.scale.root) % 12 + 12) % 12) || borrow && chordPcs.has(n % 12);
+    demo.tracks.forEach((x, ti) => {
+      assert.ok(x.inst?.patch, `${d.name}: ${x.name} has its sound`);
+      assert.ok(demo.song.some(sec => sec.play[ti]), `${d.name}: ${x.name} plays somewhere`);
+      if (x.role !== 'drums') for (const p of Object.values(x.patterns)) for (const s of p.steps) assert.ok(s.notes.every(n => inKey(n, !x.follow)), `${d.name}: ${x.name} is in key`);
+    });
+    const played = renderSong(demo).tracks.map(x => x.notes.length);
+    assert.ok(played.every(k => k > 10) && played.reduce((x, y) => x + y) > 400, `${d.name} plays (${played})`);
+  }
+
 }
 // Switching sections: a pattern both play carries on where it was; the same section again starts
 // from the top; a pattern joining mid-section (the Jam view's Loop) comes in step with the section.
@@ -1149,7 +1350,7 @@ function run(song, { ms, mode = 'loop', pool = () => [] } = {}) {
   b.tracks.splice(3, 1); b.song.forEach(s => s.play.splice(3, 1));
   b.song.push({ bars: 2, play: b.tracks.map(() => 'A') });
   const ch = songChanges(a, b), flat = JSON.stringify(ch);
-  assert.ok(ch.song.includes('tempo 116 → 120 BPM'), flat);
+  assert.ok(ch.song.includes(`tempo ${a.bpm} → 120 BPM`), flat);
   assert.ok(ch.tracks.some(t => t.name === 'Sub' && t.changes.includes('renamed from “Bass”') && t.changes.includes(`level ${a.tracks[1].vol} → 90`)), flat);
   assert.ok(ch.tracks.some(t => t.name === a.tracks[0].name && t.changes.includes('pattern A changed')), flat);
   assert.ok(ch.tracks.some(t => t.name === a.tracks[3].name && t.changes[0] === 'removed'), 'a removed track: ' + flat);
@@ -1157,7 +1358,7 @@ function run(song, { ms, mode = 'loop', pool = () => [] } = {}) {
   assert.ok(ch.sections.some(s => s.changes[0] === 'added, 2 bars'), flat);
   assert.ok(!flat.includes('gone'), 'a removed track is said once');
   const { changeSummary } = await import('../js/seq/songdiff.js');
-  assert.match(changeSummary(ch), /^tempo 116 → 120 BPM; .+; \d+ more$/);
+  assert.match(changeSummary(ch), new RegExp(`^tempo ${a.bpm} → 120 BPM; .+; \\d+ more$`));
   assert.equal(changeSummary(songChanges(a, a)), 'no changes');
   // Your own versions (seq/versions.js): no repeats, a save outranks working, working goes first when full.
   const V = await import('../js/seq/versions.js');

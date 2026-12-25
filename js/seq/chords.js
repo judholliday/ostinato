@@ -119,6 +119,16 @@ export function fitNotes(notes, chord) {
   return out;
 }
 
+// Where a track that follows the chords plays these notes (sounding together) under a chord, as a Map
+// of written note → note played, or null when they stay as written. `at` = { chord, from, text }: the
+// chord there, the chord the parts were written over (song `written`) and the progression's text.
+export function followNotes(song, track, notes, at) {
+  if (!track.follow || track.mode === 'pool' || !at?.chord) return null;
+  return track.follow === 'fit' ? fitNotes(notes, at.chord)
+    : track.follow === 'keep' ? new Map(notes.map(n => [n, at.from ? rechord(n, at.from, at.chord, song.scale) : n]))
+      : new Map(notes.map(n => [n, moveNote(n, at.chord, referenceRoot(song, at.text), song.scale)]));
+}
+
 // A following note-pool track's notes: the chord from the root nearest the pool's lowest note (so
 // it stays in the pool's register), over two octaves when the pool spans more than one.
 export function chordPool(chord, pool) {

@@ -35,6 +35,8 @@ async function through(bytes, stream, limit = Infinity) {
 // kind 'song' (a song as saved) or 'sound' (a patch as saved) → the text after "#song=" / "#sound=".
 export async function encodeShare(kind, data) {
   if (!SHARE_KINDS.includes(kind)) throw new Error(`can't share a ${kind}`);
+  // A song's takes stay at home: they'd make the link long.
+  if (kind === 'song' && Array.isArray(data?.tracks)) data = { ...data, tracks: data.tracks.map(({ takes, ...t }) => t) };
   const json = JSON.stringify({ format: SHARE_FORMAT, version: SHARE_VERSION, kind, data });
   return toB64url(await through(new TextEncoder().encode(json), new CompressionStream('deflate-raw')));
 }
