@@ -8,6 +8,7 @@
 //   thru         the keys you play also sound on the selected track's output in Song (default on)
 //   clockOut     MIDI outputs Song sends clock and start/stop to (port names)
 //   soundFollows selecting an XL track in Song sends its sound to the XL (default on)
+//   snapKeys     notes you play in Song move to the nearest note of the song's Scale (default off: they sound as played)
 //   audioSmooth, audioLight  how the sound is made on a slow computer (core/audioout.js; default off)
 //   (thru, clockOut and soundFollows were the Sequencer's own until Nov 2026; it moves them here.)
 //
@@ -54,6 +55,7 @@ globalThis.addEventListener?.('storage', e => { // (none in Node, where the test
 export const keysIn = () => cache.keysIn ?? null;
 export const thruOn = () => cache.thru !== false;
 export const clockOuts = () => (Array.isArray(cache.clockOut) ? cache.clockOut : []);
+export const snapKeysOn = () => cache.snapKeys === true;
 export const soundFollowsOn = () => cache.soundFollows !== false;
 export const chooseKeysIn = name => setSettings({ keysInAuto: false, keysIn: name || null });
 

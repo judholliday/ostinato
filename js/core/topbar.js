@@ -23,6 +23,12 @@ const bar = document.querySelector('.bar');
 if (bar && 'ResizeObserver' in window) new ResizeObserver(() => document.documentElement.style.setProperty('--bar-h', `${bar.offsetHeight}px`)).observe(bar);
 
 const nav = document.querySelector('.app-nav');
+// The Ostinato name opens the welcome page (core/welcome.js, on the host page).
+for (const el of document.querySelectorAll('.brand-mark, .brand-name')) {
+  Object.assign(el, { title: 'What Ostinato is, and where things are' });
+  el.style.cursor = 'pointer';
+  el.addEventListener('click', () => parent.postMessage({ type: 'welcome' }, location.origin));
+}
 if (nav && top !== self) {
   const here = nav.dataset.page, tab = here === 'lab' || here === 'instruments' ? 'sounds' : here;
   nav.innerHTML = VIEWS.map(([v, label]) =>

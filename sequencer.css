@@ -526,7 +526,6 @@ button.fx-off { color: var(--muted, #888); text-decoration: line-through; }
 .inspector .editor .title { order: -3; }
 .inspector .editor .field:has([data-act=e-on]) { order: -2; }
 .inspector .editor .x { order: -1; margin-left: auto; }
-.ns-welcome .ns-lead { margin: 0 0 4px; font-size: 14px; line-height: 1.45; }
 
 /* Takes of a repeating section (the panel beside Arrange) */
 
@@ -634,3 +633,10 @@ button.fx-off { color: var(--muted, #888); text-decoration: line-through; }
 .chords .csug .ctext { font: 600 13px var(--mono); min-width: 220px; }
 .chords .csug .dim { color: var(--muted); font-size: 12px; flex: 1; }
 .chords .csug .cfit { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 10px; padding: 0 7px; }
+
+/* ---- an empty song: how to begin (ui/start.js) ---- */
+.start-here { box-sizing: border-box; max-width: 1208px; margin: 4px auto 14px; padding: 14px 18px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: var(--radius); font-size: 16px; line-height: 1.45; }
+.start-here[hidden] { display: none; }
+.start-here p { flex: 1 1 100%; margin: 0; }
+.start-here button { min-height: 38px; padding: 6px 14px; font-size: 15px; }
+body.jamming .start-here .in-arrange, body:not(.jamming) .start-here .in-jam { display: none; }

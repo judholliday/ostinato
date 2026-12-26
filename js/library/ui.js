@@ -9,7 +9,7 @@
 // ⋯ (or a right-click) holds the rest. Sort (top right) changes the order (setSort; the default stays as listed). Opening
 // sends a thing to the tab that uses it (the messages those pages already take); clips open in
 // Recent playing (the drawer, js/rec/).
-import { syncRatings, loadLibrary, onLibraryChange, searchLibrary, libraryState, setFavourite, markUsed, recentOf, KINDS, kindLabel, collectionSounds, SORTS, cleanSort, sortEntries } from '../core/library.js';
+import { syncRatings, loadLibrary, onLibraryChange, searchLibrary, familiarFirst, libraryState, setFavourite, markUsed, recentOf, KINDS, kindLabel, collectionSounds, SORTS, cleanSort, sortEntries } from '../core/library.js';
 import { storage, audioBlob } from '../core/storage.js';
 import { STATIC } from '../core/mode.js';
 import { typeIcon } from '../core/picker.js';
@@ -98,7 +98,7 @@ function listedGroups() {
     const mine = list.filter(e => e.source === 'mine').sort(sort), factory = list.filter(e => e.source !== 'mine').sort(sort);
     return mine.length && factory.length ? [{ title: 'Yours', items: mine }, { title: 'Factory', items: factory }] : [{ title: '', items: [...mine, ...factory] }];
   };
-  if (q) return byKind(searchLibrary(base, q), () => (a, b) => (a.source === b.source ? 0 : a.source === 'mine' ? -1 : 1) || (DATED.has(a.kind) ? newest(a, b) : byType(a, b)));
+  if (q) return byKind(searchLibrary(base, q), () => (a, b) => (a.source === b.source ? 0 : a.source === 'mine' ? -1 : 1) || (DATED.has(a.kind) ? newest(a, b) : familiarFirst(byType)(a, b)));
   if (s === 'mine') return byKind(base.filter(e => e.source === 'mine'), () => newest);
   if (s === 'fav') { const fav = new Set(libraryState().fav); return byKind(all.filter(e => fav.has(e.key) && e.kind !== 'collection' && shown(e)), k => (DATED.has(k) ? newest : byType)); }
   if (s === 'recent') return [{ title: '', items: recentOf(all.filter(e => e.kind !== 'collection' && shown(e)), libraryState(), 40) }];

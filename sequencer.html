@@ -46,6 +46,7 @@
       <select id="scale-root"></select>
       <select id="scale-type"></select>
     </label>
+    <button id="snap-keys" class="small click-key" title="Off: your keyboard plays the notes you press. On: a note outside the song's scale moves to the nearest one in it, so nothing sounds wrong"><i class="led"></i> Snap keys</button>
     <span class="spacer"></span>
     <span id="audio-delay" class="status-pill" hidden></span>
     <span id="midi-status" class="status-pill">MIDI…</span>
@@ -70,6 +71,8 @@
     <button id="undo" class="ghost small" title="Undo (⌘Z)">↶ Undo</button>
     <button id="redo" class="ghost small" title="Redo (⇧⌘Z)">↷ Redo</button>
   </section>
+
+  <section class="start-here" id="start-here" aria-label="Starting a song" hidden></section>
 
   <main class="wrap arrange" id="arrange">
   <div class="arr-main">

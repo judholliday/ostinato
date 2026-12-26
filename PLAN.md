@@ -120,6 +120,13 @@ stack.
 18. ~~**● Rec is the one way to record in Arrange**~~ (done 30 Nov 2026; see `docs/recording-design.md`): over the loop region it makes takes; otherwise it
     writes into the cell under the playhead as now. Arm says which track.
 
+## Simple enough for a pianist who isn't good at computers (review Dec 2026)
+
+For the user's dad (79, a good pianist). Built Dec 2026: keys as played, a keys track first, Click to turn the sound on, sound on the Library, piano first in searches, the welcome page. Proposed, not agreed yet:
+
+- **A Piano view** on one page: the piano lighting up, large Record, Stop and Listen buttons, about eight sounds as tiles, My recordings in plain words (more than 50 takes; a 4 s pause shouldn't split a piece), gentle backings to play along with, and opening there every time. Sketch it for the user first.
+- Fewer buttons on Song's first screen (Export, Versions, Delete, Transfer, Swing and Scale into one menu); a Large text size; plain words for MIDI, CC and Sound out; a shorter Setup with the rest under Advanced; hide the XL tools online.
+
 ## Richer factory sounds (agreed Nov 2026)
 
 The user found many factory sounds plain (two oscillators, filter, amp, reverb; the strings especially) and wants richer ones, more granular, stutter and ambient sounds, better kits, and the best ones easy to find. Order chosen: granular and ambient first.

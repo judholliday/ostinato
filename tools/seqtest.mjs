@@ -1496,3 +1496,26 @@ function run(song, { ms, mode = 'loop', pool = () => [] } = {}) {
   assert.ok(c.at(6125) <= clock(6025, 2000) + 100 + BUF, 'after a sleep, notes aren\'t late by its length');
 }
 console.log('ok — sequencer model and engine');
+
+// The track the keyboard plays when a song opens: keys, never the drums, and one this computer plays first.
+{
+  const { playTrack, COMPUTER } = await import('../js/seq/model.js');
+  const at = (...roles) => playTrack({ tracks: roles.map(([role, out = COMPUTER]) => ({ name: role, role, out, mode: 'steps' })) });
+  const got = [at(['drums'], ['bass'], ['chords'], ['lead']), at(['drums'], ['bass']), at(['drums']), at(['chords', 'SOUND'], ['drums'], ['lead'])];
+  if (got.join() !== '2,1,0,2') throw new Error(`playTrack: ${got}`);
+  console.log('ok — a song opens with the keyboard on a keys track');
+}
+
+// An empty song on a sound from Sounds, and Use in song's new track.
+{
+  const { isBlank, normalizeSong } = await import('../js/seq/model.js');
+  const { songWithSound, addSoundTrack } = await import('../js/seq/putclip.js');
+  const { FACTORY } = await import('../js/lab/sounds.js'), { demoSong } = await import('../js/seq/demo.js');
+  const sound = name => ({ name, patch: FACTORY.find(p => p.name === name) });
+  const song = normalizeSong(songWithSound(sound('Grand Piano')));
+  assert.ok(isBlank(song) && song.tracks.length === 1 && song.tracks[0].inst.name === 'Grand Piano' && song.tracks[0].role === 'chords', 'an empty song on the Grand Piano');
+  assert.equal(addSoundTrack(song, sound('Drum Kit')).role, 'drums', 'a kit makes a drum track');
+  assert.ok(song.song.every(x => x.play.length === 2) && isBlank(song), 'still empty');
+  assert.ok(!isBlank(normalizeSong(demoSong())), 'the demo isn\'t');
+  console.log('ok — an empty song starts on the sound from Sounds');
+}

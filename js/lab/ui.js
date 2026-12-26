@@ -20,7 +20,7 @@ import { soundReporter } from '../core/sounding.js';
 import { showAudioDelay } from '../core/audiodelay.js';
 import { FACTORY_RACKS, rackPatch } from './racks.js';
 import { FACTORY, TYPES, typeOf, COLLECTIONS, isCollection, collectionFile, CHARACTERS, characterOf, fromOf, FROM_OSTINATO, FROM_YOURS, addedOf } from './sounds.js';
-import { SORTS, cleanSort, sortEntries, libraryState, ratingOf, setRating, syncRatings } from '../core/library.js';
+import { SORTS, cleanSort, sortEntries, libraryState, ratingOf, setRating, syncRatings, familiarRank } from '../core/library.js';
 import { PAD_GROUPS, padParam, KIT_NOTES, DEFAULT_PADS, cleanPad, varyPad, padLength, padSoundKey } from './drums.js';
 import { openSoundPicker, closeSoundPicker, typeIcon } from '../core/soundpicker.js';
 import { openPicker as openLibraryPicker } from '../core/picker.js';
@@ -32,6 +32,7 @@ import { typeRank } from '../core/catalog.js';
 import { makeLimiter } from '../core/masterout.js';
 import { sleepWhenIdle } from '../core/audiosleep.js';
 import { makeAudio } from '../core/audioout.js';
+import { needSound } from '../core/soundblocked.js';
 
 const $ = sel => document.querySelector(sel);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -152,6 +153,7 @@ function load(raw, file, isDirty = false, factory = null) {
   store.set('working', { patch, fileName, factoryName, dirty });
   showNotes(notes);
   renderAll();
+  tellSound();
   if (kept) toast(`Undo brings back "${was}" with its unsaved changes.`);
   return kept;
 }
@@ -211,6 +213,7 @@ function renderFileBar() {
   $('#revert').hidden = !(dirty && (fileName || factoryName));
   $('#origin').textContent = fileName ? '★ My Sounds' : factoryName ? 'Factory sound' : '';
   renderRating();
+  $('#use-in-song').hidden = !!link || patch.kind === 'rack';
   const play = patch.play || 'poly';
   document.querySelectorAll('#play-mode [data-play]').forEach(b => b.classList.toggle('on', b.dataset.play === play));
   $('#glide-field').hidden = play === 'poly';
@@ -330,8 +333,11 @@ function renderLibrary() {
   const listed = [...shown].sort((a, b) => typeRank(a.type) - typeRank(b.type) || a.type.localeCompare(b.type) || (b.mine - a.mine) || a.name.localeCompare(b.name));
   // Sort (beside the search): As listed keeps the type groups; another order is one list.
   const sorted = order === 'listed' ? (prefs.libRate === 'hear' ? sortEntries(listed, 'newest') : listed) : sortEntries(listed, order);
-  const groups = new Map();
-  for (const e of sorted) { const g = order === 'listed' && prefs.libRate !== 'hear' ? e.type : ''; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(e); }
+  const groups = new Map(), searching = !!$('#lib-search').value.trim();
+  // Searching, the well-known instruments that match come first ("piano": the Grand Piano).
+  const best = order === 'listed' && searching && !prefs.libRate ? sorted.filter(e => familiarRank(e.name) < Infinity).sort((a, b) => familiarRank(a.name) - familiarRank(b.name)) : [];
+  if (best.length) groups.set('Best matches', best);
+  for (const e of sorted) { if (best.includes(e)) continue; const g = order === 'listed' && prefs.libRate !== 'hear' ? e.type : ''; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(e); }
   const mineNames = new Set(mySounds().map(x => x.name));
   // Group headings stay at the top while their sounds scroll; a click folds the group (not while
   // searching or showing one type, so a match is never hidden). The open sound's group never folds.
@@ -473,6 +479,7 @@ channel?.addEventListener('message', e => { if (e.data?.type === 'song-made') to
 // plays them. Opening another sound from the library ends the link.
 let link = null; // { id, title, from, rack? }
 function renderLink() {
+  $('#use-in-song').hidden = !!link || patch.kind === 'rack';
   const bar = $('#link-bar');
   bar.hidden = !link;
   if (link?.rack) bar.innerHTML = `<div>🔗 Editing the <b>master effects</b> of <b>${esc(link.title)}</b>: play the song (▶ above) and the song plays your changes as you make them. Add effects with + Add module; they run in the order they're connected. Save keeps the rack for other songs.</div>
@@ -483,6 +490,11 @@ function renderLink() {
   else if (link) bar.innerHTML = `<div>🔗 Editing the sound of <b>${esc(link.title)}</b> in ${esc(FROM_LABEL[link.from] || 'another tab')}: it plays your changes as you make them. Save keeps the sound for other songs too.</div>
     <div class="link-actions"><button class="small" data-link="back">← ${link.from === 'jam' ? 'Jam' : 'Arrange'}</button><button class="ghost small" data-link="end" title="Stop sending changes there (it keeps what it has)">Done</button></div>`;
 }
+// Use in song: a new track in the open song plays this sound, saved or not (seq/ui/start.js).
+$('#use-in-song').onclick = () => {
+  channel?.postMessage({ type: 'use-sound', name: patch.name, patch });
+  parent.postMessage({ type: 'switch-view', view: 'arrange' }, location.origin);
+};
 function endLink() {
   if (!link) return;
   channel?.postMessage({ type: 'edit-ended', link: link.id });
@@ -2299,19 +2311,37 @@ function noteOn(note, vel) {
   flashPad(note);
   for (const m of patch.modules) if (m.zones) drawSample(m);
   document.querySelector(`#kbd [data-n="${note}"]`)?.classList.add('on');
+  if (welcoming) parent.postMessage({ type: 'lab-note', note, on: true }, location.origin);
 }
 function noteOff(note) {
   if (!down.has(note)) return;
   down.delete(note);
   document.querySelector(`#kbd [data-n="${note}"]`)?.classList.remove('on');
+  if (welcoming) parent.postMessage({ type: 'lab-note', note, on: false }, location.origin);
   if (sustain) sustained.add(note); else synth.noteOff(note, ac.currentTime);
 }
 
 const onScreen = () => !window.frameElement || !window.frameElement.hidden;
+// Whose sound the keyboard plays, from index.html: the Lab's on its own page, on the Library when the
+// Lab is where you came from, and on the welcome page (which draws the keys: `welcoming`).
+let keysFor = null, welcoming = false;
+const keysHere = () => (keysFor ? keysFor === 'lab' : onScreen());
+const tellSound = () => { if (welcoming) parent.postMessage({ type: 'lab-sound', name: patch?.name || '' }, location.origin); };
+addEventListener('message', async e => {
+  if (e.origin !== location.origin) return;
+  if (e.data?.type === 'view') { keysFor = e.data.keys || null; welcoming = !!e.data.welcome; tellSound(); }
+  else if (e.data?.type === 'lab-play') { // the welcome page's keys, clicked or typed
+    if (e.data.click) channel?.postMessage({ type: 'played', data: e.data.data, wall: performance.timeOrigin + performance.now() });
+    qwertyNote(e.data.data);
+  } else if (e.data?.type === 'lab-browse') browseSounds($(prefs.libOpen ? '#lib-browse' : '#lib-browse-2'));
+});
 let midi = null;
 function onMidi(e) {
   const d = e.data, type = d[0] & 0xf0;
-  if (!onScreen()) return; // keys played in the other views aren't for the Lab
+  // Keys played in the other views aren't for the Lab, but one let go after leaving ends its note.
+  const up = type === 0x80 || (type === 0x90 && !d[2]) || (type === 0xb0 && d[1] === 64 && d[2] < 64);
+  if (!keysHere() && !up) return;
+  if (type === 0x90 && d[2] > 0) needSound(ac);
   if (type === 0x90 && d[2] > 0) noteOn(d[1], d[2]);
   else if (type === 0x80 || type === 0x90) noteOff(d[1]);
   else if (type === 0xe0) synth.setBend((((d[2] << 7) | d[1]) - 8192) / 8192);
@@ -2458,13 +2488,14 @@ channel?.addEventListener('message', e => { if (e.data?.type === 'qwerty' && e.d
   const w = store.get('working', null);
   let ok = false;
   if (w?.patch) { try { load(w.patch, w.fileName || null, !!w.dirty, w.factoryName || null); ok = true; } catch { /* start fresh */ } }
-  if (!ok) { const first = FACTORY.find(p => p.name === 'Analog Brass'); load(copyPatch(first), null, false, first.name); }
+  if (!ok) { const first = FACTORY.find(p => p.name === 'Grand Piano'); load(copyPatch(first), null, false, first.name); }
   renderKbd();
   if (prefs.viewOpen) drawOutput(false);
   showAudio();
   refreshSaved();
   refreshRecordings();
   initMidi();
+  parent.postMessage({ type: 'view-hello' }, location.origin); // which view is showing, and whose keys play
   const sharedText = takeShared('sound'); // opened from a share link (index.html holds it)
   if (sharedText) openSharedSound(sharedText);
   onShared('sound', openSharedSound);

@@ -182,6 +182,9 @@ export function newSong() {
   };
 }
 
+// Nothing in it to hear yet: no steps in any pattern, no recorded take.
+export const isBlank = song => song.tracks.every(t => !t.takes?.length && Object.values(t.patterns).every(p => !p.steps.length));
+
 // The song's mix settings (see the top of this file), with defaults.
 // The shared reverb's types: the Sound Lab's Reverb module's, plus its Shimmer. The shared delay's
 // modes: 'echo' (Song's own: a feedback line whose echoes sit a little right, the delay songs had
@@ -857,6 +860,15 @@ export function addTrack(song, fields = {}) {
 // test sound, used only for songs saved before tracks had a role.
 export const ROLES = { drums: 'Drums', bass: 'Bass', lead: 'Lead / riff', chords: 'Chords', pad: 'Pad', arp: 'Arpeggio' };
 export const roleOf = track => (ROLES[track.role] ? track.role : guessRole(track));
+// The track your keyboard plays when a song opens: keys before other melodic parts, never the drums
+// unless there's nothing else, and one this computer plays before one that needs a synth connected.
+const PLAY_ORDER = ['chords', 'pad', 'lead', 'arp', 'bass'];
+export function playTrack(song, isDrums = t => roleOf(t) === 'drums') {
+  const score = t => (isDrums(t) ? 100 : (PLAY_ORDER.indexOf(roleOf(t)) + 1 || 6) + (t.out === COMPUTER ? 0 : 10));
+  let best = 0;
+  song.tracks.forEach((t, ti) => { if (score(t) < score(song.tracks[best])) best = ti; });
+  return best;
+}
 // A name not used by another track: "Drums", "Drums 2"…
 export function freeTrackName(song, base) {
   const used = new Set(song.tracks.map(t => t.name));

@@ -82,6 +82,17 @@ export function buildLibrary(raw = {}) {
   return out;
 }
 
+// The instruments most people know by name: a search puts the ones that match before the rest, so
+// "piano" starts with the Grand Piano, not with Frozen Piano. familiarRank: its place here, or Infinity.
+const FAMILIAR = ['Grand Piano', 'Felt Piano', 'FM Electric Piano', 'Tine Piano', 'Wurly', 'Honky-Tonk', 'Harpsichord', 'Clavinet', 'Celesta', 'Church Organ', 'B3 Jazz', 'Drawbar Organ', 'Accordion',
+  'String Ensemble', 'Horn Section', 'Nylon Guitar', 'Steel Guitar', '12-String Guitar', 'Harp', 'Vibraphone', 'Marimba', 'Glockenspiel'];
+export const familiarRank = name => { const i = FAMILIAR.indexOf(name); return i < 0 ? Infinity : i; };
+// Sort order for a search's results: sounds in FAMILIAR first, then `next`.
+export const familiarFirst = next => (a, b) => {
+  const x = a.kind === 'sound' ? familiarRank(a.name) : Infinity, y = b.kind === 'sound' ? familiarRank(b.name) : Infinity;
+  return x === y ? next(a, b) : x - y;
+};
+
 // Search: every word must match the name, type, tags, collections or description.
 export function searchLibrary(entries, q) {
   const terms = String(q || '').toLowerCase().split(/\s+/).filter(Boolean);

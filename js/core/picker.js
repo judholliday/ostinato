@@ -25,7 +25,7 @@
 //     foot()       HTML under the list (buttons with data-foot="…" call onFoot(name))
 //     onPick(entry) a library entry ({ key, kind, name, type, item, ... }) or an extra item
 //     onClose()    after it closes, whichever way
-import { loadLibrary, onLibraryChange, searchLibrary, libraryState, setFavourite, markUsed, recentOf, kindLabel, SORTS, cleanSort, sortEntries } from './library.js';
+import { loadLibrary, onLibraryChange, searchLibrary, familiarFirst, familiarRank, libraryState, setFavourite, markUsed, recentOf, kindLabel, SORTS, cleanSort, sortEntries } from './library.js';
 import { availability, typeRank, instrumentName, INSTRUMENTS } from './catalog.js';
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -214,7 +214,7 @@ function render() {
             : open.side === 'all' ? base : [];
   const sortBy = pickerSort();
   el.querySelector('.sp-sort').value = sortBy;
-  const sorted = sortBy !== 'listed' ? sortEntries([...list].sort(order), sortBy) : open.side === 'recent' && !q ? list : [...list].sort(order);
+  const sorted = sortBy !== 'listed' ? sortEntries([...list].sort(order), sortBy) : open.side === 'recent' && !q ? list : [...list].sort(q ? familiarFirst(order) : order);
   const groups = (q ? extras.map(g => ({ ...g, items: g.items.filter(x => `${x.name} ${x.note || ''}`.toLowerCase().includes(q.toLowerCase())) }))
     : open.side === 'all' ? extras : open.side.startsWith('extra:') ? [extras[+open.side.slice(6)]] : []).filter(g => g?.items.length);
   const row = (e, note, cls = '', tip = '') => {
@@ -235,7 +235,7 @@ function render() {
   const groupBy = kinds.length > 1 ? (e => kindLabel(e.kind)) : types.length > 1 ? (e => opts.typeName?.(e.type) || e.type) : () => '';
   const flat = sortBy !== 'listed' || (!q && (open.side === 'recent' || open.side.startsWith('type:'))) || !groupBy(sorted[0] || {});
   const byGroup = new Map();
-  for (const e of sorted.slice(0, MAX_ROWS)) { const g = flat ? '' : groupBy(e); if (!byGroup.has(g)) byGroup.set(g, []); byGroup.get(g).push(e); }
+  for (const e of sorted.slice(0, MAX_ROWS)) { const g = flat ? '' : q && kinds.length === 1 && e.kind === 'sound' && familiarRank(e.name) < Infinity ? 'Best matches' : groupBy(e); if (!byGroup.has(g)) byGroup.set(g, []); byGroup.get(g).push(e); }
   el.querySelector('.sp-list').innerHTML = `
     ${groups.map(g => `<div class="sp-group">${esc(g.label)}</div><div class="sp-grid">${g.items.map(x => row(x, x.note)).join('')}</div>`).join('')}
     ${open.all === null ? `<div class="hint sp-empty">Loading ${esc(open.noun)}…</div>` : [...byGroup].map(([g, items]) =>

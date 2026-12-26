@@ -2,7 +2,7 @@
 import * as M from '../model.js';
 import * as LP from '../loops.js';
 import * as TK from '../takes.js';
-import { thruOn, keysIn } from '../../core/settings.js';
+import { thruOn, keysIn, snapKeysOn } from '../../core/settings.js';
 import { cut } from '../../rec/audio.js';
 import { changed, engine, jv, latencyMs, song, stop, views } from '../ui.js';
 import { $, COLORS, esc, toast } from './common.js';
@@ -15,7 +15,10 @@ import { saved } from './files.js';
 import { ctxMenu, remapEngineSections, remapTakes } from './actions.js';
 
 // ---- keys in: fill steps, set the note pool, play through ----
-export const held = []; // notes held on the keyboard (snapped to the scale), in the order pressed
+export const held = []; // notes held on the keyboard (as they sound), in the order pressed
+// The note a key plays: itself, or with Snap keys on (beside Scale) the nearest note in the song's scale.
+export const noteOfKey = key => (snapKeysOn() ? M.snapToScale(key, song.scale) : key);
+const pressed = new Map(); // key -> the note it started, so letting go ends that one even if Snap keys or the scale changed
 export const thru = new Map(); // key -> function that stops it
 let entered = false; // notes were entered into a step since all keys were last released
 
@@ -46,7 +49,8 @@ export function onKeys(data, at = performance.now()) {
 let poolHinted = false; // told once per session that the pool needs the track armed
 function keyDown(key, vel, at) {
   if (sustained.delete(key)) releaseKey(key, at); // the same key again while sustained
-  const n = M.snapToScale(key, song.scale);
+  const n = noteOfKey(key);
+  pressed.set(key, n);
   const fresh = held.length === 0;
   if (!held.includes(n)) held.push(n);
   const ti = sel.t, t = song.tracks[ti], v = views[ti];
@@ -74,7 +78,8 @@ function keyDown(key, vel, at) {
 }
 
 function keyUp(key, at) {
-  const n = M.snapToScale(key, song.scale);
+  const n = pressed.get(key) ?? noteOfKey(key);
+  pressed.delete(key);
   const k = held.indexOf(n);
   if (k >= 0) held.splice(k, 1);
   if (sustain) sustained.add(key); else releaseKey(key, at);
@@ -105,7 +110,7 @@ const takeOn = () => rec.on && engine.playing && engine.mode === 'song' && !jv?.
   && !perf && !stem && song.tracks[armed]?.mode === 'steps';
 const heardTick = (ms = performance.now()) => engine.tickAt(ms - latencyMs());
 const beatUnit = () => 384 / M.meterParts(song.meter).d;
-const newTaking = () => ({ ti: armed, notes: [], open: new Map(), passes: new Map(), count: 0 });
+const newTaking = () => ({ ti: armed, notes: [], open: new Map(), passes: new Map(), count: 0, kept: [] });
 function seePass(pass, pos) {
   const e = taking.passes.get(pass);
   if (!e) taking.passes.set(pass, { start: pos, end: pos });
@@ -204,8 +209,9 @@ function closePass(pass, end) {
   if (!take) return;
   const kept = TK.addTake(t, { ...take, made: Date.now(), ...(inR ? { pass: ++tk.count } : {}) });
   for (const p of notes) if (p.off === null) p.ref = kept.notes.find(k => k.note === p.note && k.t === Math.max(-TK.EARLY, Math.round(p.pos - kept.from))) || null;
+  tk.kept.push(kept);
   changed({ coalesce: 'rec' });
-  if (!takeHinted) { takeHinted = true; toast(`Take ${kept.n} kept under ${t.name}${inR ? ' (a take each time round the loop)' : ''}. Click a take to try it; right-click to use or save it.`); }
+  if (!takeHinted && !overSilence(tk.ti, kept)) { takeHinted = true; toast(`Take ${kept.n} kept under ${t.name}${inR ? ' (a take each time round the loop)' : ''}. Click a take to try it; right-click to use or save it.`); }
   renderSong();
 }
 export function endTaking() {
@@ -214,7 +220,14 @@ export function endTaking() {
   for (const pass of [...tk.passes.keys()]) closePass(pass, null);
   taking = null;
   renderSong();
+  // Recorded where the track had nothing: the take (the fullest, of several passes) goes straight into
+  // the song, or Play would be silent after your first recording. Anywhere else, using a take is your choice.
+  const best = tk.kept.reduce((a, b) => (a && a.notes.length > b.notes.length ? a : b), null);
+  if (best && takeOf(tk.ti, best.id) && overSilence(tk.ti, best)) useTake(tk.ti, best.id, 'here',
+    `What you played is in the song. ${rec.on ? 'Click Rec to turn it off, then Play' : 'Press Play'} to hear it. Undo takes it out.`);
 }
+// Whether the track plays nothing anywhere the take covers.
+const overSilence = (ti, x) => TK.takeBoxes(x, songOffs()).every(p => !song.tracks[ti].patterns[song.song[p.si].play[ti]]?.steps.length);
 // Stops trying, and drops a recording under way (the song changed shape: another song, tracks moved).
 export function forgetTakes() { taking = null; jamTaking = null; trying = null; engine.setTrial(null); takeUses.clear(); }
 const takeOf = (ti, id) => song.tracks[ti]?.takes?.find(x => x.id === id) || null;
@@ -251,7 +264,7 @@ function takeEverywhere(ti, x) {
   return name && song.tracks[ti].patterns[name] ? { si: pieces[0].si, name } : null;
 }
 const markPlayed = (t, name) => { if (t.follow) t.patterns[name].asPlayed = true; };
-function useTake(ti, id, mode) {
+function useTake(ti, id, mode, say = null) {
   const t = song.tracks[ti], x = takeOf(ti, id);
   if (!x) return;
   const pieces = TK.takeBoxes(x, songOffs());
@@ -275,7 +288,7 @@ function useTake(ti, id, mode) {
   if (trying?.id === id) { trying = null; engine.setTrial(null); }
   takeUsed(ti, pieces[0].si);
   const where = every ? `wherever ${every.name} plays` : takeWhere(x);
-  toast(mode === 'add' ? `Take ${x.n} added to ${t.name} in ${where}.` : `${t.name} plays take ${x.n} ${every ? where : `in ${where}`} now.`, 'ok');
+  toast(say || (mode === 'add' ? `Take ${x.n} added to ${t.name} in ${where}.` : `${t.name} plays take ${x.n} ${every ? where : `in ${where}`} now.`), 'ok');
 }
 function takeUsed(ti, si) {
   changed();

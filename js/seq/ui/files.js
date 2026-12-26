@@ -1,4 +1,4 @@
-// Song files: saving and opening, shared songs, the first-run welcome.
+// Song files: saving and opening, shared songs.
 import * as M from '../model.js';
 import { openNewSong } from '../newsongui.js';
 import { openPicker } from '../../core/picker.js';
@@ -8,9 +8,10 @@ import { openShareDialog, recordingsIn, decodeShare, openChangesDialog } from '.
 import { songChanges } from '../songdiff.js';
 import { keepVersion } from '../versions.js';
 import { exportBundle } from '../../core/transfer.js';
-import { changed, dirty, engine, fileName, jamSection, load, play, redo, renderFileBar, renderTop, saveWorking, setDirty, setFileName, setKeptAt, setSnapshot, showView, snapshot, song, stop, undo } from '../ui.js';
+import { changed, dirty, engine, fileName, load, redo, renderFileBar, renderTop, saveWorking, setDirty, setFileName, setKeptAt, setSnapshot, snapshot, song, stop, undo } from '../ui.js';
 import { $, toast } from './common.js';
 import { prefs, savePrefs } from './state.js';
+import { emptySong } from './start.js';
 import { openJam } from './recorder.js';
 import { soundChannel } from './sounds.js';
 import { paintSong } from './timeline.js';
@@ -107,33 +108,13 @@ async function songWithId(id, name) {
 export const newSongEnv = () => ({
   dirty: () => dirty, songName: () => song.name, save, toast,
   ai: () => ({ available: aiAvailable, problem: aiProblem }),
-  empty: () => load(M.newSong(), null),
+  empty: () => load(emptySong(), null),
   load(made) {
     stop();
     load(made, null, true);
     prefs.mode = 'song'; savePrefs(); engine.setMode('song'); renderTop(); paintSong();
   },
 });
-
-// First run (nothing kept in this browser yet): the welcome, a kind of music, and the song it makes
-// opens in the Jam view, playing its first section, ready to play along and loop.
-export function welcome() {
-  localStorage.setItem('mkxl.welcomed', '1');
-  parent.postMessage({ type: 'switch-view', view: 'sequencer' }, location.origin);
-  const env = newSongEnv(), made = env.load;
-  openNewSong({
-    ...env, welcome: true,
-    load(s) {
-      made(s);
-      // The fullest section (the most tracks playing), so the whole groove is heard, not the intro.
-      const plays = song.song.map(x => x.play.filter(Boolean).length), si = plays.indexOf(Math.max(...plays));
-      showView('jam');
-      jamSection(si);
-      play({ from: si });
-      setTimeout(() => toast(`${song.name}, ${song.bpm} bpm, is playing. Pick a track (1–8), play along, then press Loop (Enter): what you played repeats. Sections (⇧1–9) are the parts of the song; Arrange shows it all.`, 'ok'), 400);
-    },
-  });
-}
 
 // Wiring, run by ui.js where this part used to be, so start-up happens in the same order.
 export function initFiles() {

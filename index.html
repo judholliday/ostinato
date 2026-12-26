@@ -7,6 +7,8 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
   <meta name="theme-color" content="#161618">
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="welcome.css">
   <style>
     :root { --bg: #111214; color-scheme: dark; }
     @media (prefers-color-scheme: light) { :root { --bg: #bdbcb5; color-scheme: light; } }
@@ -58,6 +60,12 @@
     let sounds = 'lab';
     try { if (localStorage.getItem('mkxl.sounds') === 'instruments' && frames.instruments) sounds = 'instruments'; } catch { /* storage unavailable */ }
 
+    // Whose sound the keyboard plays: the page showing, or on the Library (which has none) the one before
+    // it, or the Sound Lab on the welcome page (js/core/welcome.js), whose piano it is.
+    let keys = 'sequencer', welcome = false;
+    const viewMessage = () => ({ type: 'view', view: current, keys: welcome ? 'lab' : keys, welcome });
+    const tellView = () => { for (const f of Object.values(frames)) f.contentWindow?.postMessage(viewMessage(), location.origin); };
+
     let drawer = false;
     function setDrawer(open) {
       drawer = !!open;
@@ -76,10 +84,11 @@
       if (view === 'lab' || view === 'instruments') { sounds = view; try { localStorage.setItem('mkxl.sounds', view); } catch { /* storage unavailable */ } }
       if (view !== current && current) previous = current;
       current = view;
+      if (view !== 'library') keys = view;
       for (const [name, frame] of Object.entries(frames)) if (name !== 'capture') frame.hidden = name !== view;
       history.replaceState(null, '', `${location.search}#${view}`);
-      if (!drawer) frames[view].contentWindow.focus();
-      for (const f of Object.values(frames)) f.contentWindow?.postMessage({ type: 'view', view }, location.origin);
+      if (!drawer && !welcome) frames[view].contentWindow.focus();
+      tellView();
       syncTitle();
     }
 
@@ -95,11 +104,19 @@
       // toggle: a shortcut that goes there, or back to where you were (⌥R toggles the drawer).
       if (m?.type === 'switch-view' && (ALIASES[m.view] || m.view) === 'capture') setDrawer(m.toggle ? !drawer : true);
       else if (m?.type === 'switch-view') show(m.toggle && (ALIASES[m.view] || m.view) === current ? previous : m.view);
+      else if (m?.type === 'choose-sound') { show('lab'); frames.lab.contentWindow.postMessage({ type: 'lab-browse' }, location.origin); }
       else if (m?.type === 'open-drawer') setDrawer(true);
       else if (m?.type === 'close-drawer') setDrawer(false);
       else if (m?.type === 'toggle-drawer') setDrawer(!drawer);
-      else if (m?.type === 'view-hello') { e.source?.postMessage({ type: 'view', view: current }, location.origin); e.source?.postMessage({ type: 'drawer', open: drawer }, location.origin); } // a page loaded
+      else if (m?.type === 'view-hello') { e.source?.postMessage(viewMessage(), location.origin); e.source?.postMessage({ type: 'drawer', open: drawer }, location.origin); } // a page loaded
     });
+    // For js/core/welcome.js. This browser hasn't shown the welcome page yet. (The number goes up when the page
+    // changes enough for everyone to see it once more; '1' was the choice of a kind of music.)
+    let first = false;
+    try { first = localStorage.getItem('mkxl.welcomed') !== '2' && !/^#(song|sound)=/.test(location.hash); if (first) localStorage.setItem('mkxl.welcomed', '2'); } catch { /* storage unavailable */ }
+    window.welcomeHost = { first, show, openDrawer: () => setDrawer(true), lab: m => frames.lab.contentWindow.postMessage(m, location.origin),
+      setWelcome(on) { welcome = on; if (on && drawer) setDrawer(false); tellView(); if (!on) frames[current].contentWindow.focus(); },
+      wake() { for (const a of window.ostinatoAudio?.values() || []) a.resume(); if (welcome) window.focus(); else frames[current].contentWindow.focus(); } };
     // A share link (#song=… or #sound=…, js/core/share.js): held here until its page takes it
     // (window.takeShared, called by the page when it starts or when told { type: 'shared' }), and the
     // address goes back to the tab's, so a reload doesn't open it again.
@@ -129,6 +146,10 @@
       try { loaded = frames.library.contentWindow.location.pathname.endsWith('library.html') && frames.library.contentDocument.readyState === 'complete'; } catch { /* not yet */ }
       if (loaded) send(); else frames.library.addEventListener('load', send, { once: true });
     });
+  </script>
+  <script type="module">
+    import { attachWelcome } from './js/core/welcome.js';
+    attachWelcome(window.welcomeHost, { first: window.welcomeHost.first });
   </script>
 </body>
 </html>

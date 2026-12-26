@@ -1,5 +1,6 @@
 // Arrange's timeline: sections left to right, a row per track, the ruler and the loop region, and the editor's head.
 import { icon } from '../../core/icons.js';
+import { openSound } from './start.js';
 import * as M from '../model.js';
 import * as synth from '../testsynth.js';
 import { typeOf } from '../../lab/sounds.js';
@@ -454,12 +455,13 @@ function trackHTML(ti) {
 // A Computer track's sound, from the sound picker: an Ostinato Synth sound (factory or yours) or a
 // test voice. Each pick is heard at once; picks while the picker is open are one undo step.
 export function pickTrackSound(ti, anchor) {
-  const t = song.tracks[ti];
+  const t = song.tracks[ti], now = openSound();
   openSoundPicker({
     anchor, title: `Sound for ${t.name}`, instruments: ['synth'], outputs, type: t.inst ? typeOf(t.inst.patch) : undefined,
     current: t.inst ? `inst:${t.inst.name}` : `voice:${t.voice}`,
     isCurrent: e => t.inst && e.name === t.inst.name && JSON.stringify(e.sound.patch) === JSON.stringify(t.inst.patch),
-    extra: [{ label: 'Test voices', items: M.VOICES.map(v => ({ key: `voice:${v}`, name: v, note: 'test sound', sound: { kind: 'voice', voice: v } })) }],
+    extra: [{ label: 'Open in Sounds', items: [{ key: 'open-sound', name: now.name, note: now.changed ? 'with your changes' : '', sound: { kind: 'lab', name: now.name, patch: now.patch } }] },
+      { label: 'Test voices', items: M.VOICES.map(v => ({ key: `voice:${v}`, name: v, note: 'test sound', sound: { kind: 'voice', voice: v } })) }],
     onPick(item) {
       const s = item.sound;
       edit(ti, () => { if (s.kind === 'voice') { t.voice = s.voice; t.inst = null; } else t.inst = M.cleanInst({ name: s.name, patch: s.patch }); }, { coalesce: true });

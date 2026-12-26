@@ -93,8 +93,8 @@
 /* The Jam view inside the Sequencer page (js/seq/jamview.js) */
 .view-seg button { font-weight: 600; min-width: 74px; }
 #jam-view .jam-fit { align-items: flex-start; }
-#jam-view .click-key.on .led { background: var(--lcd-text); box-shadow: 0 0 6px var(--lcd-text); }
-#jam-view .click-key .led { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--led-off); margin-right: 4px; vertical-align: 1px; }
+#jam-view .click-key.on .led, #snap-keys.on .led { background: var(--lcd-text); box-shadow: 0 0 6px var(--lcd-text); }
+#jam-view .click-key .led, #snap-keys .led { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--led-off); margin-right: 4px; vertical-align: 1px; }
 .jloop.plain { opacity: .75; border-style: dashed; cursor: default; }
 #jam-pads-btn.on { background: var(--panel-2); }
 #jam-pads-sum { font: 11px var(--mono, ui-monospace, monospace); color: var(--ok); }

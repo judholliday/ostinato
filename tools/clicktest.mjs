@@ -87,6 +87,18 @@ async function session(VERBOSE) {
   const frame = document.querySelector('iframe#sequencer');
   for (let k = 0; k < 150 && !frame.contentDocument?.querySelector('[data-act="cell"]'); k++) await wait(100);
   await wait(3000); // MIDI access, the simulated XL and the sounds come up after the first drawing
+  // A new browser starts on the welcome page (core/welcome.js), whose piano the Sound Lab plays.
+  {
+    const w = document.querySelector('.welcome');
+    check(w && !w.hidden, 'the welcome page shows in a new browser');
+    check(document.querySelector('.wl-sound')?.textContent === 'Grand Piano', 'its piano is the Grand Piano');
+    document.getElementById('lab').contentWindow.fakeSynth.key(60, 90); await wait(200);
+    check(!!w.querySelector('[data-n="60"].on'), 'a key played on the keyboard lights up on it');
+    w.querySelector('[data-go="close"]').click(); await wait(200);
+    check(w.hidden, 'Close puts the welcome away');
+    const pick = frame.contentDocument.querySelector('.lcd-status')?.textContent || '';
+    check(!/drum/i.test(pick), `the keyboard doesn't start on the drums (${pick.replace(/\s+/g, ' ')})`);
+  }
   const seq = frame.contentWindow, d = seq.document;
   const q = s => d.querySelector(s), qa = s => [...d.querySelectorAll(s)];
   const visible = el => el.getClientRects().length > 0;
@@ -98,6 +110,31 @@ async function session(VERBOSE) {
   const rightClick = async el => { const r = el.getBoundingClientRect(); el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.x + 4, clientY: r.y + 4 })); await wait(80); return menu(); };
 
   check(!!q('[data-act="cell"]'), 'the Song page draws the timeline');
+  // Song starts empty, on the sound open in Sounds, and follows it until it's touched; Use in song adds a track.
+  {
+    const lab = document.getElementById('lab').contentDocument, row = () => q('[data-act="tl-track"]')?.closest('.tl-label, .tl-row, div')?.textContent || '';
+    const go = async view => { [...document.querySelectorAll('iframe')].find(f => !f.hidden).contentDocument.querySelector(`[data-view="${view}"]`).click(); await wait(300); };
+    const choose = async name => { [...lab.querySelectorAll('#lib-list .lib-row')].find(b => b.querySelector('.nm').textContent === name).click(); await wait(300); };
+    check(tracks() === 1 && visible(q('#start-here')) && /Grand Piano/.test(q('#start-here').textContent), 'Song starts empty, playing the Grand Piano');
+    await go('sounds'); await choose('Church Organ'); await go('sequencer');
+    check(tracks() === 1 && /Church Organ/.test(q('#start-here').textContent), 'an empty song takes the sound chosen in Sounds');
+    // A first recording goes straight into the empty song; Undo takes it out again.
+    await click('#rec'); await click('#play', 2700); // past the count-in
+    seq.fakeSynth.key(60, 90); await wait(300); await click('#stop', 400);
+    const steps = () => { const t = JSON.parse(localStorage.getItem('mkxl.seq.working')).song.tracks[0]; return Object.values(t.patterns).reduce((n, p) => n + p.steps.length, 0); };
+    await wait(400); check(steps() > 0, 'a first recording is in the song at once');
+    await click('#rec'); await click('#undo'); await wait(400); check(steps() === 0, 'Undo takes it out');
+    await click('#tl-add-sec');
+    await go('sounds'); await choose('Felt Piano'); lab.querySelector('#use-in-song').click(); await wait(500);
+    check(tracks() === 2 && /Felt Piano/.test(q('#song').textContent) && /Church Organ/.test(q('#song').textContent), 'Use in song adds a track with the sound');
+    check(!frame.hidden, 'Use in song goes to Song');
+    await click('#add-track');
+    check(/Felt Piano/.test(q('#add-track-menu button')?.textContent || ''), '+ Add track offers the sound open in Sounds first');
+    await click('#add-track');
+    await click('[data-start="demo"]', 400);
+    check(!visible(q('#start-here')), 'the demo song puts the strip away');
+    await click('#stop');
+  }
   check(tracks() >= 4 && sections() >= 4, `the demo song has its tracks and sections (${tracks()} tracks, ${sections()} sections)`);
 
   // Every button, menu and slider it can find, a few of each kind (not the AI, recording audio, or other pages).

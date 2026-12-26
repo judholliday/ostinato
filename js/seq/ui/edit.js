@@ -4,7 +4,7 @@ import * as synth from '../testsynth.js';
 import { STARTER_TRACKS, addStarterTrack } from '../putclip.js';
 import { showAudioDelay } from '../../core/audiodelay.js';
 import { closeSoundPicker } from '../../core/soundpicker.js';
-import { soundFollowsOn, keysIn, onSetting, setting, setSettings } from '../../core/settings.js';
+import { soundFollowsOn, snapKeysOn, keysIn, onSetting, setSetting, setting, setSettings } from '../../core/settings.js';
 import { changed, engine, outPort, play, removeSection, renderPorts, renderTop, resetAuto, send, sendVolume, song, stop, updateClockTargets, views } from '../ui.js';
 import { $, esc, onSong, onTracks, toast } from './common.js';
 import { armed, prefs, savePrefs, sel, setArmed, setSel } from './state.js';
@@ -18,6 +18,7 @@ import { autoName, autoPick, cellHTML, edMenu, edSec, insp, openEditor, options,
 import { applyIdea, checkAiStatus, crossIdea, deleteMine, generate, keepIdea, mutateIdea, openPatternLibrary, originalIdea, putIdea, rollDice, starPattern, useLibrary } from './ideas.js';
 import { addSection, chooseSound, clearBox, copyBox, dupSection, moveSection, ownBox, pasteBox, remapTakes, removeTrack, toggleLoop } from './actions.js';
 import { toggleFreeze } from './freeze.js';
+import { openSound, useSound } from './start.js';
 
 
 // ---------------------------------------------------------------------------------------------
@@ -123,18 +124,27 @@ function secSteps(ti, si = edSec) {
   const x = song.song[si], spb = M.stepsPerBar(x?.meter || song.meter, M.RATES[song.tracks[ti].rate]);
   return x && spb ? Math.min(M.MAX_STEPS, x.bars * spb) : 0;
 }
+// A new track's patterns as long as the section in the editor, so what you see is what plays there.
+export function sizeToSection(ti) {
+  const t = song.tracks[ti], len = secSteps(ti);
+  if (len) for (const n of M.patternNames(t)) t.patterns[n].length = len;
+  return len;
+}
 export function addTrackOf(role) {
+  if (role === 'open-sound') { useSound(openSound()); return; }
   const s = STARTER_TRACKS[role], t = addStarterTrack(song, role);
   if (!t) { toast(`Up to ${M.MAX_TRACKS} tracks.`); return; }
   syncViews();
-  // Its patterns as long as the section in the editor, so what you see is what plays there.
-  const ti = song.tracks.length - 1, len = secSteps(ti);
-  if (len) for (const n of M.patternNames(t)) t.patterns[n].length = len;
+  const ti = song.tracks.length - 1, len = sizeToSection(ti);
   setSel({ t: ti, i: 0, open: false });
   changed();
   renderSong(); renderTracks();
   toast(`Added ${t.name}, playing ${s.sound} on the computer${len ? `, ${song.song[edSec].bars} bar${song.song[edSec].bars > 1 ? 's' : ''} long like ${secName(edSec)}` : ''}. It's open in the editor.`);
 }
+
+// + Add track's choices: the sound open in Sounds, then a track of each kind.
+export const addTrackMenuHTML = () => { const s = openSound(); return `<button role="menuitem" data-role="open-sound"><b>${esc(s.name)}</b><span>The sound open in Sounds${s.changed ? ', with your changes' : ''}</span></button>`
+  + Object.entries(STARTER_TRACKS).map(([role, x]) => `<button role="menuitem" data-role="${role}"><b>${esc(M.ROLES[role])}</b><span>${esc(x.blurb)} · starts with ${esc(x.sound)}</span></button>`).join(''); };
 
 // Metronome menu
 const renderClick = () => {
@@ -668,17 +678,16 @@ export function initEdit() {
 
   $('#scale-root').onchange = setScale;
   $('#scale-type').onchange = setScale;
+  $('#snap-keys').onclick = () => setSetting('snapKeys', !snapKeysOn());
   $('#song-col').onclick = () => { prefs.songOpen = !prefs.songOpen; savePrefs(); renderSong(); };
   onSong('keydown', e => { if (e.target.dataset.act === 'sec-name' && e.key === 'Enter') e.target.blur(); });
 
   addEventListener('resize', () => { clearTimeout(songResize); songResize = setTimeout(renderSong, 150); });
 
-  $('#add-track-menu').innerHTML = Object.entries(STARTER_TRACKS).map(([role, s]) =>
-    `<button role="menuitem" data-role="${role}"><b>${esc(M.ROLES[role])}</b><span>${esc(s.blurb)} · starts with ${esc(s.sound)}</span></button>`).join('');
-  $('#add-track').onclick = () => { $('#add-track-menu').hidden = !$('#add-track-menu').hidden; };
+  $('#add-track').onclick = () => { $('#add-track-menu').innerHTML = addTrackMenuHTML(); $('#add-track-menu').hidden = !$('#add-track-menu').hidden; };
   $('#add-track-menu').onclick = e => { const b = e.target.closest('[data-role]'); if (!b) return; $('#add-track-menu').hidden = true; addTrackOf(b.dataset.role); };
   document.addEventListener('pointerdown', e => { if (!e.target.closest('.add-track-wrap')) $('#add-track-menu').hidden = true; });
-  onSetting(name => { if (name === 'keysIn') { held.length = 0; renderPorts(); } if (name === 'clockOut') updateClockTargets(); });
+  onSetting(name => { if (name === 'keysIn') { held.length = 0; renderPorts(); } if (name === 'clockOut') updateClockTargets(); if (name === 'snapKeys') renderTop(); });
   // Keys play the track, Send clock and XL sound follows moved to Setup (shared settings, Nov 2026).
   if (setting('thru') === undefined) setSettings({ thru: prefs.thru !== false, clockOut: prefs.clockOut || [], soundFollows: prefs.soundFollows !== false });
   showAudioDelay($('#audio-delay'), synth.context);

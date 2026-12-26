@@ -3,7 +3,8 @@
 // or a new song), so both do exactly the same thing. No DOM.
 import * as M from './model.js';
 import * as C from './capture.js';
-import { FACTORY } from '../lab/sounds.js';
+import { FACTORY, typeOf } from '../lab/sounds.js';
+import { roleOfType } from './newsong.js';
 import { deviceForOut } from '../core/devices.js';
 
 // + Add track: what each role starts with. Each role gets a fitting Ostinato Synth sound (Out =
@@ -23,6 +24,18 @@ export function addStarterTrack(song, role, name) {
   const s = STARTER_TRACKS[role], patch = FACTORY.find(p => p.name === s.sound);
   return M.addTrack(song, { role, name: M.freeTrackName(song, name || roleName(role)), voice: s.voice, mode: s.mode || 'steps',
     inst: patch ? M.cleanInst({ name: patch.name, patch }) : null });
+}
+
+// A new track playing an Ostinato Synth sound { name, patch }, named and used as its type suggests.
+const soundTrack = ({ name, patch }) => ({ role: roleOfType(typeOf(patch)), mode: 'steps', inst: M.cleanInst({ name, patch }) });
+export function addSoundTrack(song, sound) {
+  return M.addTrack(song, { ...soundTrack(sound), name: M.freeTrackName(song, sound.name.slice(0, 20)) });
+}
+// An empty song with one track, playing that sound.
+export function songWithSound(sound) {
+  const song = M.newSong();
+  song.tracks = [M.newTrack(0, { ...soundTrack(sound), name: sound.name.slice(0, 20) })];
+  return song;
 }
 
 // What kind of output a track plays: 'computer', 'xl' (a device we know in depth) or 'midi'.

@@ -7,14 +7,14 @@
 import * as M from './model.js';
 import { Engine } from './engine.js';
 import * as synth from './testsynth.js';
-import { demoSong } from './demo.js';
 import { sampleClock } from '../core/audioclock.js';
 import { renderSong as songToMidi, writeMidi } from './midifile.js';
 import { portLabel } from '../core/midiports.js';
 import { attachQwerty, QWERTY, qwertyRange, setQwertyScale } from '../core/qwerty.js';
 import { attachJamView } from './jamview.js';
 import * as LP from './loops.js';
-import { clockOuts, keysIn, thruOn, resolveKeysIn } from '../core/settings.js';
+import { clockOuts, keysIn, thruOn, snapKeysOn, resolveKeysIn } from '../core/settings.js';
+import { needSound } from '../core/soundblocked.js';
 import { pushEdit, step, pushSwitch, unsavedText } from '../core/history.js';
 import { takeShared, onShared } from '../core/share.js';
 import { WORKING_MS, keepVersion, loadVersions } from './versions.js';
@@ -25,13 +25,14 @@ import { armed, initState, live, prefs, savePrefs, sel, setArmed, setSel } from 
 import { hasRoll, initEditor, isDrums, pageSize, paintPlayhead, rollKeys, setPicks, syncViews, viewPattern, warnEmptyPools } from './ui/editor.js';
 import { audition, backing, endBacking, later, logBacking, openJam, ownMonitor, ownTap, perf, postSeqState, postTransport, run, saveOwn, sentAnchor, setPerf, setRun, setStem, stamp, startBacking, stem, stopAudition, syncBacking } from './ui/recorder.js';
 import { audioTime, ducksAt, editTrackSound, fxFor, initSounds, isXLOut, labFor, labSynths, liveSound, mixer, mixerOf, noteNow, openSounds, playNote, prepareSounds, preview, refreshInstruments, reportSound, setLiveSound, soundChannel, soundOfTrack, syncFx } from './ui/sounds.js';
-import { endJamTake, endTaking, forgetTakes, held, initRecord, onKeys, poolNotes, rec, releaseKey, setRec, setSustain, setTrying, sustain, sustained, syncTrial, takeUses, thru, trying } from './ui/record.js';
+import { endJamTake, endTaking, forgetTakes, held, initRecord, noteOfKey, onKeys, poolNotes, rec, releaseKey, setRec, setSustain, setTrying, sustain, sustained, syncTrial, takeUses, thru, trying } from './ui/record.js';
 import { initChords, renderChords } from './ui/chords.js';
 import { initMixer, padStop, renderMixer } from './ui/mixer.js';
 import { edSec, initTimeline, loopSec, moveHead, paintSong, pickTrackSound, region, renderSong, renderTrack, renderTracks, setLoopSec, setSongSel, songOffs, songSel, syncLoop } from './ui/timeline.js';
 import { initIdeas, loadClips, loadMine } from './ui/ideas.js';
-import { addNoteAt, addTrackOf, edit, initEdit, select } from './ui/edit.js';
-import { initFiles, openSharedSong, refreshOpenList, save, welcome } from './ui/files.js';
+import { addNoteAt, addTrackOf, addTrackMenuHTML, edit, initEdit, select } from './ui/edit.js';
+import { emptySong, followSounds, initStart, renderStart } from './ui/start.js';
+import { initFiles, openSharedSong, refreshOpenList, save } from './ui/files.js';
 import { addSection, copyBox, dupSection, initActions, pasteBox, remapTakes, toggleLoop } from './ui/actions.js';
 import { frozenPlays, placeFrozen, stopFrozen, syncFrozen } from './ui/freeze.js';
 
@@ -119,7 +120,7 @@ export function restore(entry) {
     if (armed !== null && armed >= song.tracks.length) setArmed(null);
     if (liveSound !== null && liveSound >= song.tracks.length) setLiveSound(null);
   }
-  else { fileName = entry.meta.fileName; dirty = entry.meta.dirty; views = []; setSel({ t: 0, i: 0, open: false }); setLiveSound(null); setArmed(null); }
+  else { fileName = entry.meta.fileName; dirty = entry.meta.dirty; views = []; setSel({ t: M.playTrack(song, isDrums), i: 0, open: false }); setLiveSound(null); setArmed(null); }
   syncViews();
   syncBacking();
   saveWorking();
@@ -146,7 +147,7 @@ export function load(raw, file, isDirty = false) {
   fileName = file;
   dirty = isDirty;
   views = [];
-  setSel({ t: 0, i: 0, open: false });
+  setSel({ t: M.playTrack(song, isDrums), i: 0, open: false });
   // Another song starts from its top: no section looping (the Jam view sets its own when shown).
   setSongSel(0);
   setLoopSec(prefs.view === 'jam' && (jv?.repeat() ?? true) ? 0 : null);
@@ -429,21 +430,32 @@ function wireInputs() {
       const d = e.data;
       if (input.name !== keysIn()) return;
       // Only while the sequencer is on screen: keys played while auditioning in the microKORG XL editor
-      // shouldn't fill in steps behind your back. On Capture they only sound.
-      if (onScreen()) { if (!jv?.padMessage(d, e.timeStamp)) onKeys(d, e.timeStamp); }
-      else if (view === 'capture') thruOnly(d, e.timeStamp);
+      // shouldn't fill in steps behind your back. On the Library they still play the selected track (when
+      // Song is where you came from), but only sound. A key let go after leaving always ends its note.
+      const type = d[0] & 0xf0, up = type === 0x80 || (type === 0x90 && !d[2]) || (type === 0xb0 && d[1] === 64 && d[2] < 64);
+      if (keysHere() && type === 0x90 && d[2]) needSound(synth.wake());
+      if (onScreen() && keysHere()) { if (!jv?.padMessage(d, e.timeStamp)) onKeys(d, e.timeStamp); }
+      else if (up && held.length) onKeys(d, e.timeStamp);
+      else if (keysHere() || up) thruOnly(d, e.timeStamp);
     });
     input.open?.().catch(() => {});
   }
 }
 
 export const onScreen = () => !window.frameElement || !window.frameElement.hidden;
-// Which view index.html shows. While it's Capture, keys play through the selected track (so what
-// you play is heard, and captured with its sound) but don't change any pattern.
+// Which view index.html shows, and whose sound your keyboard plays (`keys`: Song's or the Sound Lab's;
+// the Library has none, so there it's the one you were on last). Off screen, keys play through the
+// selected track (so what you play is heard, and captured with its sound) but don't change any pattern.
 export let view = 'sequencer';
+let keysFor = null;
+const keysHere = () => (keysFor ? keysFor === 'sequencer' : onScreen());
 addEventListener('message', e => {
   if (e.origin !== location.origin) return;
-  if (e.data?.type === 'view') view = e.data.view;
+  if (e.data?.type === 'view') {
+    const came = e.data.view === 'sequencer' && view !== 'sequencer';
+    view = e.data.view; keysFor = e.data.keys || null;
+    if (came || e.data.welcome === false) followSounds();
+  }
   if (e.data?.type === 'song-view') showView(e.data.view); // the host was asked for the Jam (an old link)
 });
 parent.postMessage({ type: 'view-hello' }, location.origin);
@@ -455,7 +467,7 @@ export function thruOnly(data, at) {
     if (sustained.delete(key)) releaseKey(key, at);
     if (!thruOn()) return;
     thru.get(key)?.();
-    thru.set(key, noteNow(sel.t, M.snapToScale(key, song.scale), data[2]));
+    thru.set(key, noteNow(sel.t, noteOfKey(key), data[2]));
     reportSound(soundOfTrack(sel.t));
   } else if (type === 0x80 || type === 0x90) { if (sustain) sustained.add(key); else releaseKey(key, at); }
 }
@@ -506,6 +518,9 @@ export function renderTop() {
   $('#scale-type').value = song.scale ? song.scale.type : '';
   $('#scale-root').value = song.scale ? song.scale.root : 0;
   $('#scale-root').disabled = !song.scale;
+  $('#snap-keys').hidden = !song.scale;
+  $('#snap-keys').classList.toggle('on', snapKeysOn());
+  $('#snap-keys').setAttribute('aria-pressed', snapKeysOn());
   syncFx();
 }
 
@@ -519,6 +534,7 @@ export function renderFileBar() {
   $('#undo').disabled = !undoStack.length;
   $('#redo').disabled = !redoStack.length;
   document.title = `${song.name}${dirty ? ' •' : ''} · Ostinato`;
+  renderStart();
   postSeqState();
 }
 
@@ -672,9 +688,8 @@ jv = attachJamView({
     else toast(`${t.name} plays ${portLabel(outPort(t.out) || { name: t.out })}: choose its program in Arrange.`);
   },
   volumeChanged: ti => { const t = song.tracks[ti]; if (t.out !== M.COMPUTER) sendVolume(t); else if (t.inst) labFor(ti); },
-  addTrackMenu: () => { $('#jam-add-menu').hidden = !$('#jam-add-menu').hidden; },
+  addTrackMenu: () => { $('#jam-add-menu').innerHTML = addTrackMenuHTML(); $('#jam-add-menu').hidden = !$('#jam-add-menu').hidden; },
 });
-$('#jam-add-menu').innerHTML = $('#add-track-menu').innerHTML;
 $('#jam-add-menu').onclick = e => { const b = e.target.closest('[data-role]'); if (!b) return; $('#jam-add-menu').hidden = true; addTrackOf(b.dataset.role); jv.tracksChanged(); jv.render(); };
 document.addEventListener('pointerdown', e => { if (!e.target.closest('.add-track-wrap')) $('#jam-add-menu').hidden = true; });
 export function showView(v) {
@@ -704,11 +719,14 @@ setInterval(() => document.body.classList.toggle('playing', engine.playing), 200
   const w = store.get('working', null);
   const sharedText = takeShared('song'); // opened from a share link (index.html holds it)
   let ok = false;
-  if (w?.song) {
-    try { load(w.song, w.fileName || null, !!w.dirty); ok = true; } catch { /* fall back to the demo */ }
+  // An unchanged, unsaved song kept from before Song started empty is only the demo that used to open by itself.
+  let old = false;
+  try { old = !!window.top.welcomeHost?.first && !w?.dirty && !w?.fileName; } catch { /* on its own */ }
+  if (w?.song && !old) {
+    try { load(w.song, w.fileName || null, !!w.dirty); ok = true; } catch { /* start an empty one */ }
   }
-  if (!ok) load(demoSong(), null);
-  if (!ok && !sharedText && !localStorage.getItem('mkxl.welcomed')) setTimeout(welcome, 300);
+  if (!ok) load(emptySong(), null);
+  initStart(soundChannel);
   refreshOpenList();
   refreshInstruments();
   loadMine();

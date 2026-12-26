@@ -6,7 +6,7 @@
 // sounds show only while the XL is connected and found (its editor's `xl-status` is 'ok').
 //
 // topbar.js loads this on the first ⌘K. paletteResults() has no DOM (tools/selftest.mjs).
-import { loadLibrary, onLibraryChange, searchLibrary, libraryState, markUsed, recentOf, kindLabel, SORTS } from './library.js';
+import { loadLibrary, onLibraryChange, searchLibrary, familiarFirst, libraryState, markUsed, recentOf, kindLabel, SORTS } from './library.js';
 
 const ORDER = ['song', 'jam', 'sound', 'pattern', 'clip', 'recording', 'collection', 'rack'];
 const LABEL = k => (k === 'collection' ? 'Your collections' : kindLabel(k));
@@ -22,7 +22,7 @@ const offered = (e, xl) => (e.kind !== 'collection' || e.source === 'mine') && O
 function ranked(list, q) {
   const ql = q.toLowerCase().trim(), first = ql.split(/\s+/)[0];
   const score = e => (e.source === 'mine' ? 0 : 10) + (!ql || e.name.toLowerCase().split(/[\s\-–:()]+/).some(w => w.startsWith(first)) ? 0 : 2) + (isXL(e) ? 1 : 0) + (ql && !String(e.type).toLowerCase().startsWith(first) ? 0.5 : 0);
-  return list.map(e => [score(e), e]).sort((a, b) => a[0] - b[0] || (!ql && a[1].source === 'mine' ? (b[1].modified || 0) - (a[1].modified || 0) : 0) || az(a[1].name, b[1].name)).map(x => x[1]);
+  return list.map(e => [score(e), e]).sort((a, b) => a[0] - b[0] || (ql ? familiarFirst(() => 0)(a[1], b[1]) : 0) || (!ql && a[1].source === 'mine' ? (b[1].modified || 0) - (a[1].modified || 0) : 0) || az(a[1].name, b[1].name)).map(x => x[1]);
 }
 const cmdMatches = (c, q) => {
   const hay = `${c.name} ${c.words || ''}`.toLowerCase();
