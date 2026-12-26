@@ -2487,7 +2487,10 @@ channel?.addEventListener('message', e => { if (e.data?.type === 'qwerty' && e.d
 {
   const w = store.get('working', null);
   let ok = false;
-  if (w?.patch) { try { load(w.patch, w.fileName || null, !!w.dirty, w.factoryName || null); ok = true; } catch { /* start fresh */ } }
+  // Analog Brass, unchanged, is only what used to open by itself: with the welcome page, start on the piano.
+  let old = false;
+  try { old = !!window.top.welcomeHost?.first && !w?.dirty && !w?.fileName && w?.factoryName === 'Analog Brass'; } catch { /* on its own */ }
+  if (w?.patch && !old) { try { load(w.patch, w.fileName || null, !!w.dirty, w.factoryName || null); ok = true; } catch { /* start fresh */ } }
   if (!ok) { const first = FACTORY.find(p => p.name === 'Grand Piano'); load(copyPatch(first), null, false, first.name); }
   renderKbd();
   if (prefs.viewOpen) drawOutput(false);
